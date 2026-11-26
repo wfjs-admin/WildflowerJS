@@ -7,6 +7,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.5.10] - Unreleased
+
+### Changed
+- [A component that reads another by name reads the next component of that name when the first is destroyed](https://www.wildflowerjs.com/changelog.html#component-reader-follows-name)
+- [`onStoreUpdate` is called for a change below a subscribed path](https://www.wildflowerjs.com/changelog.html#on-store-update-below-path)
+- [Validation on blur and change writes `formValid` and `validationErrors`](https://www.wildflowerjs.com/changelog.html#form-valid-on-blur)
+- [`beforeUpdate` and `onUpdate` run when a store, a prop, or another component the component reads changes](https://www.wildflowerjs.com/changelog.html#update-hooks-outside-changes)
+- [The typings declare the parameters of `onUpdate` as optional, and the API reference shows the hook with none](https://www.wildflowerjs.com/changelog.html#on-update-no-parameters)
+
+### Fixed
+- [A function prop called in a child's computed returns its value on the first render](https://www.wildflowerjs.com/changelog.html#function-prop-in-computed)
+- [A computed that calls `getComponent()` before the component is mounted runs again when it mounts](https://www.wildflowerjs.com/changelog.html#get-component-before-mount)
+- [The record of which components read another is trimmed when a component is destroyed](https://www.wildflowerjs.com/changelog.html#component-read-record-trimmed)
+- [A development build no longer keeps a removed component in memory until its settled-page check has run](https://www.wildflowerjs.com/changelog.html#dev-settle-check-release)
+- [The object form of `data-bind-style`, `data-bind-class`, and `data-bind-attr` works in CSP-safe mode](https://www.wildflowerjs.com/changelog.html#csp-object-literal)
+- [An unquoted hyphenated key in `data-bind-class` and `data-bind-style` works in list rows and pool rows](https://www.wildflowerjs.com/changelog.html#hyphen-key-in-rows)
+- [In CSP-safe mode, an expression reads a state field that shares a browser global's name, such as `open`](https://www.wildflowerjs.com/changelog.html#csp-state-field-names)
+
+
 ## [1.5.9] - 2026-11-24
 
 ### Added
