@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [The object form of `data-bind-style`, `data-bind-class`, and `data-bind-attr` works in CSP-safe mode](https://www.wildflowerjs.com/changelog.html#csp-object-literal)
 - [An unquoted hyphenated key in `data-bind-class` and `data-bind-style` works in list rows and pool rows](https://www.wildflowerjs.com/changelog.html#hyphen-key-in-rows)
 - [In CSP-safe mode, an expression reads a state field that shares a browser global's name, such as `open`](https://www.wildflowerjs.com/changelog.html#csp-state-field-names)
+- [A development build no longer prints WF-509 for a class, style, or render binding in a server-rendered list row](https://www.wildflowerjs.com/changelog.html#wf509-server-rendered-rows)
+- [`beforeUpdate` runs before a write to a list row's field reaches the DOM](https://www.wildflowerjs.com/changelog.html#before-update-row-field)
 
 
 ## [1.5.9] - 2026-11-24
