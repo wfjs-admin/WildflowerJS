@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.5.10] - Unreleased
 
+### Added
+- [Development builds warn when a prop path in a list row matches a name on both the parent and the row's item (WF-523)](https://www.wildflowerjs.com/changelog.html#row-prop-path-warning)
+
 ### Changed
 - [A component that reads another by name reads the next component of that name when the first is destroyed](https://www.wildflowerjs.com/changelog.html#component-reader-follows-name)
 - [`onStoreUpdate` is called for a change below a subscribed path](https://www.wildflowerjs.com/changelog.html#on-store-update-below-path)
