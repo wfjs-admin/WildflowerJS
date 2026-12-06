@@ -67,12 +67,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - [The router leaves a link click alone when an earlier handler has called `preventDefault()` on it](https://www.wildflowerjs.com/changelog.html#router-click-prevented)
+- [A `+` in a router query string reads as a space, so `?q=red+shoes` gives `q: 'red shoes'`](https://www.wildflowerjs.com/changelog.html#router-query-plus-space)
 
 ### Fixed
 - [A write body sets its own `Content-Type`, and one declared for the query is not sent](https://www.wildflowerjs.com/changelog.html#write-content-type)
 - [A `data-query` element in the rows of a list inside another list's rows fetches and shows its rows](https://www.wildflowerjs.com/changelog.html#query-in-nested-list-rows)
 - [A `data-query` element with no `<template>` in a list row fetches and shows its record when the query is declared after the component has scanned](https://www.wildflowerjs.com/changelog.html#query-record-in-row-late-declaration)
-- [A `+` in a router query string reads as a space, so `?q=red+shoes` gives `q: 'red shoes'`](https://www.wildflowerjs.com/changelog.html#router-query-plus-space)
 - [A binding or computed that reads another component's state with `$other.count` or `external()` runs again when that component mounts later](https://www.wildflowerjs.com/changelog.html#external-late-mount)
 
 ## [1.5.7] - 2026-11-15
