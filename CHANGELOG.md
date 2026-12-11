@@ -7,10 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
-## [1.5.10] - Unreleased
+## [1.5.10] - 2026-12-11
 
 ### Added
 - [Development builds warn when a prop path in a list row matches a name on both the parent and the row's item (WF-523)](https://www.wildflowerjs.com/changelog.html#row-prop-path-warning)
+- [A watcher that keeps changing the computed it watches is stopped after 100 calls in a row (WF-240)](https://www.wildflowerjs.com/changelog.html#watcher-loop-limit)
+- [Development builds warn when two items in a list have the same key (WF-419)](https://www.wildflowerjs.com/changelog.html#list-duplicate-key-warning)
 
 ### Changed
 - [A component that reads another by name reads the next component of that name when the first is destroyed](https://www.wildflowerjs.com/changelog.html#component-reader-follows-name)
@@ -18,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [Validation on blur and change writes `formValid` and `validationErrors`](https://www.wildflowerjs.com/changelog.html#form-valid-on-blur)
 - [`beforeUpdate` and `onUpdate` run when a store, a prop, or another component the component reads changes](https://www.wildflowerjs.com/changelog.html#update-hooks-outside-changes)
 - [The typings declare the parameters of `onUpdate` as optional, and the API reference shows the hook with none](https://www.wildflowerjs.com/changelog.html#on-update-no-parameters)
+- [State writes no longer slow down as a component grows once a custom directive is registered on the page](https://www.wildflowerjs.com/changelog.html#directive-update-cost)
 
 ### Fixed
 - [A function prop called in a child's computed returns its value on the first render](https://www.wildflowerjs.com/changelog.html#function-prop-in-computed)
@@ -29,6 +32,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [In CSP-safe mode, an expression reads a state field that shares a browser global's name, such as `open`](https://www.wildflowerjs.com/changelog.html#csp-state-field-names)
 - [A development build no longer prints WF-509 for a class, style, or render binding in a server-rendered list row](https://www.wildflowerjs.com/changelog.html#wf509-server-rendered-rows)
 - [`beforeUpdate` runs before a write to a list row's field reaches the DOM](https://www.wildflowerjs.com/changelog.html#before-update-row-field)
+- [A watcher on a computed is called for a change it causes itself](https://www.wildflowerjs.com/changelog.html#watcher-own-change)
+- [A watcher on an array runs once for a write inside one of its entries](https://www.wildflowerjs.com/changelog.html#array-watcher-once)
+- [A keyed list matches its array after `reverse()` or `sort()` followed by a removal before the page updates](https://www.wildflowerjs.com/changelog.html#list-reorder-and-remove-same-turn)
+- [A keyed list with two items under one key removes the rows of items that leave](https://www.wildflowerjs.com/changelog.html#list-duplicate-keys)
+- [A keyed list stops recording writes to its array when the list is removed](https://www.wildflowerjs.com/changelog.html#list-write-record-released)
+- [`reverse()`, `sort()`, `fill()`, and `copyWithin()` on an array in state return the state array](https://www.wildflowerjs.com/changelog.html#array-method-returns-state)
+- [A frozen array or object in state can be read](https://www.wildflowerjs.com/changelog.html#frozen-values-in-state)
+- [Writing a shorter `length` to an array in state updates what read the removed entries](https://www.wildflowerjs.com/changelog.html#array-length-shrink)
+- [A computed that tests a key with `in` updates when the key is added or removed](https://www.wildflowerjs.com/changelog.html#in-operator-tracked)
+- [Writing `undefined` to a key that an object in state does not have adds the key](https://www.wildflowerjs.com/changelog.html#undefined-write-adds-key)
+- [A string rule that reads a field by a variable in brackets uses that variable](https://www.wildflowerjs.com/changelog.html#rule-bracket-variable)
+- [A component removed during its own `init()` gets no `tick()` calls and no `component:afterInit`](https://www.wildflowerjs.com/changelog.html#removed-during-init)
+- [A pool's `onRemove` hook can clear the pool or add to it](https://www.wildflowerjs.com/changelog.html#pool-onremove-changes-pool)
+- [Transition hooks no longer run for a component removed during the transition](https://www.wildflowerjs.com/changelog.html#transition-after-remove)
+- [In CSP-safe mode, a malformed array literal is reported instead of hanging the page](https://www.wildflowerjs.com/changelog.html#csp-malformed-array)
+- [In CSP-safe mode, `obj[key]` blocks `constructor` and `__proto__` when the key is an array or an object, as it does for a string](https://www.wildflowerjs.com/changelog.html#csp-blocked-key-any-type)
+- [A query whose `select` throws keeps the ETag of the last response it accepted](https://www.wildflowerjs.com/changelog.html#query-select-throw-validator)
+- [`abortNavigation()` during an async guard leaves the router on the route it was on](https://www.wildflowerjs.com/changelog.html#router-abort-during-guard)
+- [`navigate()` to a path no route matches goes to the default route](https://www.wildflowerjs.com/changelog.html#router-default-route)
+- [SSR adoption leaves a nested component's list out of the outer component's state](https://www.wildflowerjs.com/changelog.html#ssr-nested-component-list)
+- [SSR adoption reads the value of a form control that has `data-type`](https://www.wildflowerjs.com/changelog.html#ssr-typed-form-control)
+- [A plugin that declares `computed` and no `state` has its computed properties on `wildflower.$name`](https://www.wildflowerjs.com/changelog.html#plugin-computed-only)
+- [Computeds and bindings that read a plugin follow the plugin that replaces it](https://www.wildflowerjs.com/changelog.html#plugin-replaced-readers)
+- [`data-model` in portaled content honors `data-model-lazy`, `data-model-trim`, and `data-model-number`](https://www.wildflowerjs.com/changelog.html#portal-model-modifiers)
 
 
 ## [1.5.9] - 2026-11-24

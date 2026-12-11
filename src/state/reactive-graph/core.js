@@ -1086,21 +1086,38 @@ function keptOwners(cur, own) {
 
 // Mark a raw array as operation-recording: subsequent bare index writes through
 // the tree set trap append (index, newValue, oldValue) to its log so the
-// structural effect's fastPath can classify a targeted operation. Idempotent;
-// pass the RAW array (unwrap proxies first). The facade arms the array each time
-// its full reconcile runs, so a replaced array re-arms on the first full pass.
+// structural effect's fastPath can classify a targeted operation. Pass the RAW
+// array (unwrap proxies first). A list arms the array its full reconcile reads,
+// once for as long as it reads that one, so a replaced array arms on the first
+// full pass over it.
 // Shared frozen empty list returned for an absent op channel, so matchers can
 // read `.length`/index uniformly without a null check. Never mutated.
 const EMPTY_OPS = [];
 
+// The log counts the lists that armed it (`users`): each one releases it
+// (releaseArrayOps) when it stops reading the array, and the log is dropped
+// with the last, so writes to an array no list renders are not kept. Returns
+// whether the array is armed for the caller, which then owes the release.
 function enableArrayOps(rawArray) {
-  if (!__FEATURE_LISTS__) return;
-  if (rawArray === null || typeof rawArray !== 'object') return;
-  if (rawArray[ARR_OPS]) return;
+  if (!__FEATURE_LISTS__) return false;
+  if (rawArray === null || typeof rawArray !== 'object') return false;
+  const log = rawArray[ARR_OPS];
+  if (log) { log.users++; return true; }
   // A frozen array (a shared Object.freeze([]) constant) cannot be mutated, so
   // there is nothing to record, and defining the log on it would throw.
-  if (!Object.isExtensible(rawArray)) return;
-  Object.defineProperty(rawArray, ARR_OPS, { value: { writes: [], mutators: [] }, enumerable: false, configurable: true, writable: true });
+  if (!Object.isExtensible(rawArray)) return false;
+  Object.defineProperty(rawArray, ARR_OPS, { value: { writes: [], mutators: [], users: 1 }, enumerable: false, configurable: true, writable: true });
+  return true;
+}
+
+// One list's hold on a raw array's log, given back. The slot is set to
+// undefined when no list holds it, which is what the write sites test for.
+// An array frozen since it was armed keeps its slot: it cannot be written
+// to, the slot included, and nothing more can be recorded on it.
+function releaseArrayOps(rawArray) {
+  if (!__FEATURE_LISTS__) return;
+  const log = rawArray[ARR_OPS];
+  if (log && --log.users === 0 && !Object.isFrozen(rawArray)) rawArray[ARR_OPS] = undefined;
 }
 
 // Append one bare-index write to a managed array's log. No-op (one property
@@ -1115,11 +1132,12 @@ function recordArrayWrite(target, index, nv, ov) {
 // Record one normalized structural mutator as a flat [kind, start, deleteCount,
 // addCount] tuple. Every supported mutator (splice/shift/pop/push/unshift)
 // normalizes to splice semantics (kind 0); reverse/sort/copyWithin/fill record
-// nothing, so the fastPath declines and the full reconcile runs.
-function recordArrayMutator(target, start, deleteCount, addCount) {
+// kind 1, which no fastPath matcher takes, so the full reconcile runs for the
+// turn, whatever else the turn recorded beside it.
+function recordArrayMutator(target, start, deleteCount, addCount, kind) {
   if (!__FEATURE_LISTS__) return;
   const log = target[ARR_OPS];
-  if (log !== undefined) log.mutators.push(0, start, deleteCount, addCount);
+  if (log !== undefined) log.mutators.push(kind | 0, start, deleteCount, addCount);
 }
 
 // Normalize a structural mutator call into a splice descriptor and record it.
@@ -1139,7 +1157,7 @@ function recordMutatorFor(target, key, args, oldLen) {
   else if (key === 'pop') { start = oldLen > 0 ? oldLen - 1 : 0; dc = oldLen > 0 ? 1 : 0; add = 0; }
   else if (key === 'push') { start = oldLen; dc = 0; add = args.length; }
   else if (key === 'unshift') { start = 0; dc = 0; add = args.length; }
-  else return; // reverse/sort/copyWithin/fill: no targeted descriptor
+  else return recordArrayMutator(target, 0, 0, 0, 1); // reverse/sort/copyWithin/fill: no targeted descriptor
   recordArrayMutator(target, start, dc, add);
 }
 
@@ -1176,6 +1194,30 @@ function toRaw(x) {
   return v;
 }
 
+// Wake what reads an array's entries by index, from index `from` up: every
+// index after a mutator moved the entries, and the indices past the new end
+// after a write to length made the array shorter (those entries are gone).
+function wakeIndexReaders(target, from) {
+  const nmap = arrayNodeTable.get(target);
+  if (nmap === undefined) return;
+  for (const k of nmap.keys()) {
+    if (typeof k === 'string') { const ix = +k; if (ix >= from && (ix | 0) === ix) notifyNode(target, k); }
+  }
+}
+
+// A slot that can no longer change (an entry of a frozen array, a locked
+// field of an object) has to read as the object it holds: a proxy whose get
+// gives anything else for it, the object's own proxy included, is a
+// TypeError. That is a data property that is neither writable nor
+// configurable; a getter's result is no such slot, and is wrapped as usual.
+// Only an object that takes no new keys is asked for the descriptor, so a
+// read of ordinary state pays one isExtensible call.
+function isFixedSlot(target, key) {
+  if (Object.isExtensible(target)) return false;
+  const d = Object.getOwnPropertyDescriptor(target, key);
+  return d !== undefined && d.writable === false && d.configurable === false;
+}
+
 const handlers = {
   get(target, key) {
     if (key === RAW) return target;
@@ -1191,7 +1233,8 @@ const handlers = {
       devCountRead(target, key); // WF-216: sustained hot-loop read detection
     }
     // Wrap nested objects so deep reads track too (one proxy per raw object).
-    if (value !== null && typeof value === 'object') return reactive(value);
+    // A fixed slot gives the object it holds, as it must (isFixedSlot).
+    if (value !== null && typeof value === 'object' && !isFixedSlot(target, key)) return reactive(value);
     return value;
   },
 
@@ -1201,7 +1244,9 @@ const handlers = {
     if (value !== null && typeof value === 'object' && value[RAW]) value = value[RAW];
     if (__DEV__) warnFacadeElements(value, key);
     const old = target[key];
-    if (Object.is(old, value)) return true; // no-op writes are free
+    // No-op writes are free. Writing undefined to a key that is not there is
+    // no no-op: it adds the key, as on a plain object.
+    if (Object.is(old, value) && (old !== undefined || hasOwnProp.call(target, key))) return true;
     if (__DEV__ && activeObserver !== null) warnComputedWrite('wrote to reactive state ("' + String(key) + '")');
     const wasArray = Array.isArray(target);
     const oldLen = wasArray ? target.length : -1;
@@ -1209,12 +1254,16 @@ const handlers = {
     // checked only when old === undefined, so existing-field writes pay nothing.
     const isAdd = old === undefined && !hasOwnProp.call(target, key);
     target[key] = value;
+    if (wasArray && key === 'length' && value < oldLen) wakeIndexReaders(target, value);
     notifyNode(target, key); // wakes observers if this leaf has a node
     // Index writes that extend (or implicitly resize) an array auto-change its
     // length without an explicit length set; pulse the length node so structural
     // readers (mapArray, list effects) wake. This covers index writes that extend
     // an array without an explicit length set (no intercepted array mutator here).
-    if (wasArray && key !== 'length' && target.length !== oldLen) {
+    // A write that fills a hole adds a key and leaves the length as it was:
+    // whoever lists the array's keys reads the length node, so it is pulsed
+    // for that too.
+    if (wasArray && key !== 'length' && (target.length !== oldLen || (isAdd && typeof key === 'string'))) {
       notifyNode(target, 'length');
     }
     // New key: wake iteration readers (Object.keys / for...in / spread).
@@ -1225,7 +1274,10 @@ const handlers = {
     return true;
   },
 
+  // `key in state` is a read of that key: a write that adds it, or a delete
+  // that removes it, wakes whoever asked.
   has(target, key) {
+    if (activeObserver && !suppressTracking) trackRead(target, key);
     return key in target;
   },
 
@@ -1516,12 +1568,7 @@ function wrapTree(obj, prefix, notify, computedResolver) {
             // exist. Post-untracked-structural-reads these are rare (the structural
             // effect no longer creates them), so this walk is cheap; a spuriously
             // pulsed unchanged index re-evaluates to the same value and stops.
-            const nmap = arrayNodeTable.get(target);
-            if (nmap !== undefined) {
-              for (const k of nmap.keys()) {
-                if (typeof k === 'string') { const ix = +k; if (ix >= 0 && (ix | 0) === ix) notifyNode(target, k); }
-              }
-            }
+            wakeIndexReaders(target, 0);
             // Wake structural readers (the list effect, length computeds) once,
             // then emit the single coalesced onStateChange for the array.
             notifyNode(target, 'length');
@@ -1529,7 +1576,9 @@ function wrapTree(obj, prefix, notify, computedResolver) {
             // Record a normalized splice descriptor so the structural fastPath can
             // classify a targeted op (remove-one, append-k). Managed arrays only.
             if (__FEATURE_LISTS__ && target[ARR_OPS] !== undefined) recordMutatorFor(target, key, args, oldLen);
-            return result;
+            // reverse/sort/fill/copyWithin return the array they ran on: the
+            // caller gets the state array it called, never the raw one.
+            return result === target ? receiver : result;
           };
         }
         return value;
@@ -1554,6 +1603,7 @@ function wrapTree(obj, prefix, notify, computedResolver) {
       }
       if (value !== null && typeof value === 'object' && isTreeModelled(value)) {
         if (typeof key === 'symbol') return value; // Symbol-keyed internals are not path-observable
+        if (isFixedSlot(target, key)) return value; // a fixed slot gives the object it holds
         // On a cache HIT, return the existing child proxy WITHOUT building the
         // `prefix + key + '.'` path string; wrapTree would only use that string to
         // construct a NEW proxy on a miss, and discards it on a hit (it caches by raw
@@ -1591,7 +1641,8 @@ function wrapTree(obj, prefix, notify, computedResolver) {
         if (__DEV__) warnFacadeElements(value, key);
       }
       const old = target[key];
-      if (Object.is(old, value)) return true;
+      // undefined written to a key that is not there adds it (see the core set trap).
+      if (Object.is(old, value) && (old !== undefined || hasOwnProp.call(target, key))) return true;
       if (__DEV__ && activeObserver !== null) warnComputedWrite('wrote to reactive state ("' + prefix + String(key) + '")');
       const wasArray = Array.isArray(target);
       const oldLen = wasArray ? target.length : -1;
@@ -1599,6 +1650,7 @@ function wrapTree(obj, prefix, notify, computedResolver) {
       // old === undefined, so existing-field writes pay nothing.
       const isAdd = old === undefined && !hasOwnProp.call(target, key);
       target[key] = value;
+      if (wasArray && key === 'length' && value < oldLen) wakeIndexReaders(target, value);
       // A directWriter handling the write (DIRECT_HANDLED) already updated its one
       // bound text node and no graph observer reads the field. Whether the
       // onStateChange dispatch can ALSO be skipped is the OWNING entity's call,
@@ -1608,7 +1660,8 @@ function wrapTree(obj, prefix, notify, computedResolver) {
       // A store is never quiet, so an item of a store listed by some component
       // still saves, watches and notifies.
       if (notifyNode(target, key) === DIRECT_HANDLED && notify._wfQuiet === true) return true;
-      if (wasArray && key !== 'length' && target.length !== oldLen) {
+      // A longer array, or a hole filled (see the core set trap).
+      if (wasArray && key !== 'length' && (target.length !== oldLen || (isAdd && typeof key === 'string'))) {
         notifyNode(target, 'length');
       }
       // New key: wake iteration readers (Object.keys / for...in / spread).
@@ -1644,7 +1697,14 @@ function wrapTree(obj, prefix, notify, computedResolver) {
       }
       return true;
     },
-    has(target, key) { return key in target; },
+    has(target, key) {
+      // As the core has trap, for an object or array inside the state. The
+      // state's own top level is left out: the framework asks it for a name
+      // on every `this.name` it resolves, a method's or a hook's included,
+      // and those lookups are not reads of state.
+      if (prefix !== '' && activeObserver && !suppressTracking) trackRead(target, key);
+      return key in target;
+    },
     ownKeys(target) {
       // Key iteration registers an iteration dependency (see the core
       // handlers' ownKeys). Arrays alias to their 'length' node.
@@ -1808,6 +1868,7 @@ export {
   releaseListTag,
   runInListFrame,
   enableArrayOps,
+  releaseArrayOps,
   consumeArrayOps,
   toRaw,
   isTreeModelled,

@@ -91,11 +91,10 @@ export const PortalSystemMethods = {
         const portalElements = element.querySelectorAll(this._attrSelector('portal'));
         // Cache the discovery result so _scheduleComponentRender can skip the
         // per-state-change querySelectorAll inside _updatePortalVisibility for
-        // components that have no portals. PM-demo profile (2026-05-16) showed
-        // 38% of main-thread time in that querySelectorAll across components
-        // that had zero portals. Flag is true only when portals exist; absent
-        // / false means the per-state-change call is a no-op and can be
-        // elided entirely.
+        // components that have no portals, where that query is a large share
+        // of the work of a state change. Flag is true only when portals
+        // exist; absent / false means the per-state-change call is a no-op
+        // and can be elided entirely.
         instance._hasPortals = portalElements.length > 0;
         if (portalElements.length === 0) return;
 
@@ -849,11 +848,12 @@ export const PortalSystemMethods = {
         const modelPath = this._getAttr(modelEl, 'model');
         if (!modelPath) return;
 
-        // Determine the appropriate event type
+        // The event a control in place writes on: change for a checkbox, a
+        // radio, a select, and a control marked data-model-lazy; input for
+        // the rest.
         let eventType = 'input';
-        if (modelEl.type === 'checkbox' || modelEl.type === 'radio') {
-            eventType = 'change';
-        } else if (modelEl.tagName === 'SELECT') {
+        if (modelEl.type === 'checkbox' || modelEl.type === 'radio' || modelEl.tagName === 'SELECT'
+            || this._hasAttr(modelEl, 'model-lazy')) {
             eventType = 'change';
         }
 
@@ -869,21 +869,13 @@ export const PortalSystemMethods = {
             }
         }
 
-        // Create handler
+        // Create handler. The value is read as it is for a control in place
+        // (_getInputValue): a checkbox's checked state, a number for a number
+        // input, data-model-trim and data-model-number applied, and nothing
+        // for a radio that is not the checked one.
         const handler = (_event) => {
-            let newValue;
-
-            if (modelEl.type === 'checkbox') {
-                newValue = modelEl.checked;
-            } else if (modelEl.type === 'radio') {
-                if (modelEl.checked) {
-                    newValue = modelEl.value;
-                } else {
-                    return; // Don't update if radio not checked
-                }
-            } else {
-                newValue = modelEl.value;
-            }
+            const newValue = this._getInputValue(modelEl);
+            if (newValue === undefined) return;
 
             // Set the value in state using shared pathResolver utility
             pathResolver.set(instance.state, modelPath, newValue);

@@ -29,6 +29,8 @@ const OBRACK_CODE = 91; // [
 const CBRACK_CODE = 93; // ]
 const QUMARK_CODE = 63; // ?
 const COLON_CODE = 58;  // :
+const OBRACE_CODE = 123; // {
+const CBRACE_CODE = 125; // }
 
 // Binary operation precedences
 const binaryPrecedence = {
@@ -88,7 +90,7 @@ function parseExpression(expr) {
         if (typeof __DEV__ !== 'undefined' && __DEV__) {
             wfError(WF_ERRORS.CSP_SYNTAX, {
                 context: `"${expr}", position ${index}: ${message}`,
-                suggestion: 'CSP mode supports identifiers, member access, arithmetic, comparisons, logical operators, ternary, and external() calls. Arrow functions, template literals, destructuring, spread, async/await are not supported.'
+                suggestion: 'CSP mode supports identifiers, member access, arithmetic, comparisons, logical operators, ternary, array and object literals, and external() calls. Arrow functions, template literals, destructuring, spread, async/await are not supported.'
             });
         }
         return null;
@@ -358,6 +360,11 @@ function parseExpression(expr) {
             return gobbleArrayLiteral();
         }
 
+        // Object literal
+        if (ch === OBRACE_CODE) {
+            return gobbleObjectLiteral();
+        }
+
         // Grouped expression
         if (ch === OPAREN_CODE) {
             index++;
@@ -451,16 +458,19 @@ function parseExpression(expr) {
         gobbleSpaces();
 
         const elements = [];
+        // Each element is an expression, followed by a comma or the closing
+        // bracket. An element that is none ends the parse: it may have read
+        // nothing, and the loop would then never move past it.
         while (index < length && charCodeAt(index) !== CBRACK_CODE) {
             const element = gobbleExpression();
-            if (element) {
-                elements.push(element);
+            if (!element) {
+                return throwError('Expected an expression in an array literal');
             }
+            elements.push(element);
             gobbleSpaces();
-            if (charCodeAt(index) === COMMA_CODE) {
-                index++;
-                gobbleSpaces();
-            }
+            if (charCodeAt(index) !== COMMA_CODE) break;
+            index++;
+            gobbleSpaces();
         }
 
         if (charCodeAt(index) !== CBRACK_CODE) {
@@ -472,6 +482,42 @@ function parseExpression(expr) {
             type: 'ArrayExpression',
             elements
         };
+    }
+
+    // Object literal. A key is a name, a whole number or a quoted string
+    // (the empty string included); a value is any expression. No shorthand,
+    // computed keys, spread or methods.
+    function gobbleObjectLiteral() {
+        index++; // Skip {
+        const properties = [];
+        for (;;) {
+            gobbleSpaces();
+            const ch = charCodeAt(index);
+            if (ch === CBRACE_CODE) {
+                index++;
+                return { type: 'ObjectExpression', properties };
+            }
+            let key = null;
+            if (ch === SQUOTE_CODE || ch === DQUOTE_CODE) {
+                const literal = gobbleStringLiteral();
+                if (literal) key = literal.value;
+            } else {
+                const start = index;
+                while (index < length && isIdentifierPart(charCodeAt(index))) index++;
+                const bare = expr.slice(start, index);
+                if (bare && (isIdentifierStart(ch) || /^(0|[1-9]\d*)$/.test(bare))) key = bare;
+            }
+            gobbleSpaces();
+            if (key === null || BLOCKED_PROPERTIES.has(key) || charCodeAt(index) !== COLON_CODE) break;
+            index++;
+            const value = gobbleExpression();
+            if (!value) break;
+            properties.push({ key, value });
+            gobbleSpaces();
+            if (charCodeAt(index) === COMMA_CODE) index++;
+            else if (charCodeAt(index) !== CBRACE_CODE) break;
+        }
+        return throwError('Expected key: value pairs in an object literal');
     }
 
     // Identifier
@@ -547,36 +593,23 @@ const BLOCKED_PROPERTIES = new Set([
 ]);
 
 /**
- * Global objects that should never be accessible from expressions
- * Users should use external() for controlled cross-component access
+ * Names an expression never reads, whatever its data holds. The default
+ * mode refuses the first five too, so a field with one of these names
+ * behaves the same in both modes.
+ *
+ * No other browser global needs a place here: an identifier is read from
+ * the data the expression was given (an argument or a property of the
+ * context object) and never from the page, so `open`, `location` or
+ * `fetch` is the component's own field of that name, or undefined.
  */
 const BLOCKED_GLOBALS = new Set([
     'window',
     'document',
     'globalThis',
     'self',
-    'top',
-    'parent',
     'frames',
-    'location',
-    'navigator',
-    'localStorage',
-    'sessionStorage',
-    'indexedDB',
-    'fetch',
-    'XMLHttpRequest',
-    'WebSocket',
     'eval',
-    'Function',
-    'setTimeout',
-    'setInterval',
-    'requestAnimationFrame',
-    'importScripts',
-    'alert',
-    'confirm',
-    'prompt',
-    'open',
-    'close'
+    'Function'
 ]);
 
 // =============================================================================
@@ -673,6 +706,12 @@ function evaluateAST(node, context) {
         case 'ArrayExpression':
             return node.elements.map(el => evaluateAST(el, context));
 
+        case 'ObjectExpression': {
+            const out = {};
+            for (const p of node.properties) out[p.key] = evaluateAST(p.value, context);
+            return out;
+        }
+
         default:
             if (typeof __DEV__ !== 'undefined' && __DEV__) {
                 wfError(WF_ERRORS.CSP_UNSUPPORTED, {
@@ -694,7 +733,7 @@ function evaluateAST(node, context) {
 function evaluateIdentifier(node, context) {
     const name = node.name;
 
-    // Block access to dangerous globals
+    // The refused names read undefined even when the context holds them
     if (BLOCKED_GLOBALS.has(name)) {
         if (typeof __DEV__ !== 'undefined' && __DEV__) {
             wfError(WF_ERRORS.CSP_SECURITY, {
@@ -711,6 +750,23 @@ function evaluateIdentifier(node, context) {
 }
 
 /**
+ * The key a bracket read uses for a computed value. A read turns an object
+ * or a function into a property key (['constructor'] reads 'constructor',
+ * and an object may turn into a symbol), so it is turned into that key here,
+ * once, and the blocked-property check and the read then see the same key.
+ * The conversion is the read's own: the value is used as a key on an empty
+ * object and the key is read back. Strings, numbers and symbols pass as
+ * given.
+ */
+function memberKey(value) {
+    const kind = typeof value;
+    if ((kind !== 'object' || value === null) && kind !== 'function') return value;
+    const holder = Object.create(null);
+    holder[value] = 0;
+    return Reflect.ownKeys(holder)[0];
+}
+
+/**
  * Evaluate a member expression (dot or bracket notation)
  * @param {Object} node - The member expression node
  * @param {Object} context - The context object
@@ -722,8 +778,8 @@ function evaluateMember(node, context) {
 
     // Get property name
     const prop = node.computed
-        ? evaluateAST(node.property, context)  // items[0] or items[variable]
-        : node.property.name;                   // user.name
+        ? memberKey(evaluateAST(node.property, context))  // items[0] or items[variable]
+        : node.property.name;                              // user.name
 
     // Security check for blocked properties
     if (BLOCKED_PROPERTIES.has(prop)) {
@@ -863,7 +919,7 @@ function compileNode(node, resolveIdentifier) {
                 return (v) => {
                     const obj = objC(v);
                     if (obj == null) return undefined;
-                    const prop = propC(v);
+                    const prop = memberKey(propC(v));
                     if (BLOCKED_PROPERTIES.has(prop)) {
                         if (typeof __DEV__ !== 'undefined' && __DEV__) {
                             wfError(WF_ERRORS.CSP_SECURITY, {
@@ -951,6 +1007,15 @@ function compileNode(node, resolveIdentifier) {
         case 'ArrayExpression': {
             const elems = node.elements.map((el) => compileNode(el, resolveIdentifier));
             return (v) => elems.map((c) => c(v));
+        }
+
+        case 'ObjectExpression': {
+            const props = node.properties.map((p) => [p.key, compileNode(p.value, resolveIdentifier)]);
+            return (v) => {
+                const out = {};
+                for (const [key, read] of props) out[key] = read(v);
+                return out;
+            };
         }
 
         default:
@@ -1055,8 +1120,10 @@ function getCSPSafeMergedContextEvaluator(expression, varNames, astCache, cacheP
 }
 
 /**
- * Collect the identifier names an AST reads. Member expressions contribute
- * only their base object, so `form.w` yields `form`. Lives here rather than
+ * Collect the identifier names an AST reads. A member expression contributes
+ * its base object, so `form.w` yields `form`, and, when the member is in
+ * brackets, the names its key reads: `plans[selected]` yields `plans` and
+ * `selected`. Lives here rather than
  * with any one consumer because relations, validation rules, and checked
  * facts all need it, and they ship in different build tiers.
  * @param {Object} node - AST node
@@ -1066,7 +1133,11 @@ function getCSPSafeMergedContextEvaluator(expression, varNames, astCache, cacheP
 function extractIdentifiers(node, out) {
     if (!node || typeof node !== 'object') return out;
     if (node.type === 'Identifier') { out.add(node.name); return out; }
-    if (node.type === 'MemberExpression') { extractIdentifiers(node.object, out); return out; }
+    if (node.type === 'MemberExpression') {
+        extractIdentifiers(node.object, out);
+        if (node.computed) extractIdentifiers(node.property, out);
+        return out;
+    }
     for (const k of Object.keys(node)) {
         const v = node[k];
         if (Array.isArray(v)) v.forEach(c => extractIdentifiers(c, out));

@@ -3487,7 +3487,14 @@ export const QuerySystemMethods = {
                         return JSON.parse(text);
                     });
                 return body.then((data) => {
-                    // Stored once the body PARSED, and before it is applied.
+                    // The select runs first: a body it cannot read is a
+                    // response nothing applies, as one that does not parse
+                    // is, and its validator must not be kept either (the
+                    // throw goes to applyError with the last accepted
+                    // validator still in place).
+                    const rows = wf._querySelect(controller, data);
+                    // Stored once the body PARSED and was selected, and before
+                    // it is applied.
                     //
                     // After the parse, because a validator vouches for content.
                     // Storing it beside the header read left it vouching for a
@@ -3521,7 +3528,7 @@ export const QuerySystemMethods = {
                     // superseded-run early return above guarantees this is
                     // the current run.)
                     controller.lastUrl = url;
-                    applyRows(wf._querySelect(controller, data));
+                    applyRows(rows);
                     wf._querySnapshotSave(controller, url, id);
                 });
             })

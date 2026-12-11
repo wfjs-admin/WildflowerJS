@@ -287,6 +287,9 @@ export const ListExpressionMethods = {
             return;
         }
 
+        // An unquoted hyphenated class key ({ is-big: up }) gets its quotes.
+        expression = this._quoteHyphenKeys(expression);
+
         // Normalize $store.path shorthand to external() calls early,
         // so all downstream external() detection and handling works correctly
         if (expression.includes('$') && this._normalizeStoreShorthands) {
@@ -428,12 +431,10 @@ export const ListExpressionMethods = {
     _processObjectBinding(type, element, item, expression, itemIndex, context = null) {
         if (!expression) return;
 
-        // Pre-process attr expressions to quote unquoted hyphenated keys
-        // e.g., { data-item-id: id } → { 'data-item-id': id } (valid JS).
-        // Shared regex lives in TemplateSystem._quoteHyphenKeys.
-        if (type === 'attr') {
-            expression = this._quoteHyphenKeys(expression);
-        }
+        // Quote unquoted hyphenated keys so the object is valid JS:
+        // { data-item-id: id } → { 'data-item-id': id },
+        // { background-color: c } → { 'background-color': c }.
+        expression = this._quoteHyphenKeys(expression);
 
         // Normalize $store.path shorthand to external() calls early
         if (expression.includes('$') && this._normalizeStoreShorthands) {
@@ -1184,6 +1185,9 @@ export const ListExpressionMethods = {
      * to avoid expensive object spread merging on every item
      */
     _applyCompiledClassBinding(element, item, expression, itemIndex, context = null) {
+        // An unquoted hyphenated class key ({ is-big: up }) gets its quotes.
+        expression = this._quoteHyphenKeys(expression);
+
         // Normalize $store.path shorthand to external() calls early
         if (expression.includes('$') && this._normalizeStoreShorthands) {
             expression = this._normalizeStoreShorthands(expression);

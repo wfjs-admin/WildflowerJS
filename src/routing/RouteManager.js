@@ -1121,6 +1121,10 @@ export class RouteManager {
                 });
 
                 if (defaultRouteExists) {
+                    // The redirect is a navigation of its own: this one gives
+                    // up the lock first, as the other redirects do, or the
+                    // new one would wait for it until its retries ran out.
+                    this.isNavigating = false;
                     return redirect(this.options.defaultRoute);
                 } else {
                     if (__DEV__) wfWarn('Default route not registered, cannot redirect');
@@ -1245,6 +1249,15 @@ export class RouteManager {
             )) return;
         }
 
+        // An abort asked for while a guard was deciding ends the navigation
+        // here, before the address or the current route is written, as a
+        // guard that says no does. Nothing below this point awaits before
+        // the handlers run.
+        if (this._navigationAborted) {
+            this._navigationAborted = false;
+            return stay();
+        }
+
         // Take the place of the entry the browser is on. For navigate() it
         // is the entry being left, and the number is already this._pos. For
         // the first load, Back, Forward and a hash link it is the entry
@@ -1307,12 +1320,6 @@ export class RouteManager {
         // Update current route
         this.previousRoute = this.currentRoute;
         this.currentRoute = to;
-
-        // Check abort flag before executing handlers
-        if (this._navigationAborted) {
-            this._navigationAborted = false;
-            return;
-        }
 
         // Execute handlers with optional view transition
         await this._executeWithViewTransition(

@@ -29,9 +29,9 @@ import {
   F_REENTERED,
   F_PULL,
 } from './core.js';
-// The two codes by name, not the WF_ERRORS table: a headless bundle of this
+// The codes by name, not the WF_ERRORS table: a headless bundle of this
 // facade (the thread extension's worker half) must not carry every code.
-import { wfError, WF_ERR_CIRCULAR_DEPENDENCY, WF_ERR_HOT_LOOP_FACADE_READS, COMPUTED_EVAL, wfLocalStorage } from '../../core/wfUtils.js';
+import { wfError, WF_ERR_CIRCULAR_DEPENDENCY, WF_ERR_HOT_LOOP_FACADE_READS, WF_ERR_WATCHER_LOOP, COMPUTED_EVAL, wfLocalStorage } from '../../core/wfUtils.js';
 import { recording as __tlOn, timelineNoteFlush as __tlFlush } from '../TimelineRecorder.js';
 import { reconcile } from './list-reconciler.js';
 
@@ -275,8 +275,8 @@ class EntityHandle {
       const stored = storage.getItem(this.storageKey);
       if (!stored) return;
       const state = JSON.parse(stored);
-      // A value an earlier version saved carries the store's _internal
-      // record (see _saveToStorage); it is not loaded.
+      // A stored value that carries a store's _internal record is loaded
+      // without it (_saveToStorage leaves the record out of what it writes).
       if (isStore(this) && state && typeof state === 'object') delete state._internal;
       this.updateState(state);
     } catch (_) { /* corrupt/unreadable storage: keep initial state */ }
@@ -676,8 +676,31 @@ class EntityHandle {
       this.createEffect(() => {
         let v = getter();
         if (v === COMPUTED_ERROR) v = undefined;
-        if (lastNotified !== NO_VALUE && !Object.is(v, lastNotified)) {
-          this.onStateChange('computed:' + name, v, lastNotified);
+        // A watcher may write something the computed reads ("when this
+        // changes, set that"). This effect is the one running, so the graph
+        // cannot wake it for that write: the computed is read again after
+        // each delivery, and a change the delivery caused is delivered in
+        // turn. The value is recorded before the watcher is called, so the
+        // watcher's own write is compared with what it was just given.
+        // A watcher that changes the computed every time would never let
+        // this end: after 100 deliveries in a row it stops, with the value
+        // as it is now recorded, so a later change is delivered as usual.
+        let turns = 0;
+        while (lastNotified !== NO_VALUE && !Object.is(v, lastNotified)) {
+          if (++turns > 100) {
+            if (__DEV__) {
+              wfError(WF_ERR_WATCHER_LOOP, {
+                context: `computed '${name}': its watcher changed it 100 times in a row; the watcher was stopped for this change`,
+                suggestion: 'Make the watcher stop writing once the value is where it should be (compare before writing), or move the rule into the computed itself'
+              });
+            }
+            break;
+          }
+          const previous = lastNotified;
+          lastNotified = v;
+          this.onStateChange('computed:' + name, v, previous);
+          v = getter();
+          if (v === COMPUTED_ERROR) v = undefined;
         }
         lastNotified = v;
       }, { name: 'computedNotifier:' + name });

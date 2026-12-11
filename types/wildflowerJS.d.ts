@@ -2,7 +2,7 @@
  * WildflowerJS TypeScript Definitions
  * A lightweight reactive framework with no build step required
  *
- * @version 1.5.9
+ * @version 1.5.10
  * @license MIT
  *
  * The script-tag bundles assign `window.wildflower`. The ESM bundles export
@@ -152,8 +152,13 @@ export interface ComponentDefinition<TState extends ComponentState = ComponentSt
   /** Lifecycle: called when component is initialized */
   init?: (this: ComponentContext<TState>) => void;
 
-  /** Lifecycle: called when component state updates */
-  onUpdate?: (this: ComponentContext<TState>, path: string, newValue: any, oldValue: any) => void;
+  /**
+   * Lifecycle: called after the DOM has been updated for a change. Do not
+   * rely on the parameters. A write to the component's own state may pass
+   * them, and a store or prop change passes none. Read what the hook needs
+   * from `this`, or use `watch` to act on one value's change.
+   */
+  onUpdate?: (this: ComponentContext<TState>, path?: string, newValue?: any, oldValue?: any) => void;
 
   /** Lifecycle: called before component is destroyed (while bindings still active) */
   beforeDestroy?: (this: ComponentContext<TState>) => void;

@@ -8,7 +8,7 @@ import { WF_ERRORS, objectUtils, wfError, definitionSignature, validateEntityDef
 // (validateEntityDefinition allowlist — keep in sync with createStoreComponent).
 const STORE_CONTRACT_KEYS = ['state', 'computed', 'subscribe', 'storageKey', 'autoSave', 'pools', 'watch'];
 import { createStateManager } from './createStateManager.js';
-import { reactive as rgReactive } from './reactive-graph/core.js';
+import { reactive as rgReactive, isTracking } from './reactive-graph/core.js';
 import { createContextProxy, patchSelfReferences, warnCollisions, RAW_TARGET } from './ContextProxy.js';
 
 // One graph source per entity name (a store, a plugin, a query's store, a
@@ -18,9 +18,11 @@ import { createContextProxy, patchSelfReferences, warnCollisions, RAW_TARGET } f
 // registers, and exactly those run again. A lookup that hits never reads it.
 const arrivals = rgReactive({});
 let arrivalSeq = 0;
-// The names a lookup has missed and that have not arrived since.
+// The names a lookup has missed and that have not arrived since. A name is
+// kept only for a lookup made by something that can run again, an effect or
+// a computed: a lookup from ordinary code has nothing waiting on the arrival.
 const missed = new Set();
-export const entityMissed = (name) => { missed.add(name); void arrivals[name]; };
+export const entityMissed = (name) => { if (isTracking()) { missed.add(name); void arrivals[name]; } };
 // A component instance is ready under its name. Components mount far more
 // often than anything waits for one, so the arrival runs only for a name
 // that something missed.
@@ -156,7 +158,9 @@ export class StoreManager {
      * @param {string} computedName - Name of the computed property that needs re-evaluation
      */
     registerPendingStoreDependency(storeName, componentId, computedName) {
-        entityMissed(storeName);
+        // Kept whoever is asking: the entry below waits on the arrival.
+        missed.add(storeName);
+        void arrivals[storeName];
         if (!this._pendingStoreDependencies.has(storeName)) {
             this._pendingStoreDependencies.set(storeName, new Set());
         }
@@ -1197,13 +1201,25 @@ export class StoreManager {
         // registered under the name by then is the one they read; until one
         // is, they miss, and the miss follows the name's arrival
         // (entityMissed). Without this they stayed on the discarded instance.
-        readers.forEach((id) => {
-            const inst = fw.componentInstances.get(id);
+        this._wakeReaders(readers);
+        return true;
+    }
+
+    /**
+     * The entity these components read is gone (a store unregistered, a
+     * component destroyed): each one still registered drops its computeds
+     * and runs its effects again, so it reads the name again.
+     *
+     * @param {Set<string>} ids - Component ids
+     * @private
+     */
+    _wakeReaders(ids) {
+        ids.forEach((id) => {
+            const inst = this.framework.componentInstances.get(id);
             if (!inst || !inst.stateManager) return;
             this._wakeComponentForLateEntity(inst);
             inst.stateManager._effects.forEach((effect) => { effect.dirty = true; });
         });
-        return true;
     }
 
     /**

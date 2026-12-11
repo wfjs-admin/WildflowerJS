@@ -17,7 +17,20 @@ You write 100% standard HTML, JavaScript, and CSS.
 There is no build step, virtual DOM, or template syntax to learn.
 One script tag loads it, and the npm package is optional.
 
-**[Documentation](https://www.wildflowerjs.com)** | **[Quick Start](https://www.wildflowerjs.com/getting-started/quickstart/)** | **[Demos](https://www.wildflowerjs.com/demos/)** | **[Patterns](https://www.wildflowerjs.com/patterns/)** | **[Changelog](https://www.wildflowerjs.com/changelog.html)**
+Three extensions build on the framework, and each is one more script tag.
+[Kinetic](https://kinetic.wildflowerjs.com) turns a page into a video, [Trillium](https://www.wildflowerjs.com/docs/three/) draws your data with three.js, and [Threads](https://www.wildflowerjs.com/docs/threads/) runs a store on a Web Worker.
+
+**[Documentation](https://www.wildflowerjs.com)** | **[Quick Start](https://www.wildflowerjs.com/getting-started/quickstart/)** | **[Demos](https://www.wildflowerjs.com/demos/)** | **[Extensions](https://www.wildflowerjs.com/docs/extensions/)** | **[Patterns](https://www.wildflowerjs.com/patterns/)** | **[Changelog](https://www.wildflowerjs.com/changelog.html)**
+
+## Guiding Principles
+
+WildflowerJS is built on five principles:
+
+- No build step
+- No virtual DOM
+- No mashups: you write 100% standards-compliant HTML, JavaScript, and CSS
+- Robust and performant as major frameworks
+- The ease-of-use of jQuery
 
 ## Quick Start
 
@@ -62,7 +75,7 @@ A page that keeps its code in a separate file loads the framework and that file 
 ```
 
 `wildflowerjs@1` always loads the newest 1.x release.
-Pin an exact version, such as `wildflowerjs@1.5.9`, for production.
+Pin an exact version, such as `wildflowerjs@1.5.10`, for production.
 
 To install it from npm instead:
 
@@ -159,6 +172,38 @@ An action inside a list receives the item of the row it came from as `details.it
 - **A component's methods are its actions.** Inside a method, `this` is the component, and state fields are read and assigned on it directly. See [Components](https://www.wildflowerjs.com/docs/components/).
 - **Develop on a `.dev.js` build and ship the `.min.js`.** The dev build reports a mistake in the console with a `WF-` code, the cause, and a link to its entry in the [error-code reference](https://www.wildflowerjs.com/docs/error-codes/). The production build does not include these diagnostics.
 
+## Extensions
+
+An extension is a separate file, loaded with its own script tag after the framework.
+It uses only the framework's public API, so it works with any tier that has the features it needs.
+The tiers are the framework's seven builds, listed in the next section.
+
+### Kinetic
+
+[`@wildflowerjs/kinetic`](https://kinetic.wildflowerjs.com) turns a WildflowerJS page into a video.
+What a scene shows is computed from the current time, so the page can be drawn at any moment of the video.
+You preview it, check it for mistakes, and render it to MP4, all in the browser.
+The same page can also run as an interactive lesson that plays one step at a time and waits for the learner.
+It works with every tier.
+
+### Trillium
+
+[`@wildflowerjs/three`](https://www.wildflowerjs.com/docs/three/) draws stores, pools, and queries into a three.js scene.
+Each three.js view is a store, so what the pointer is over, what is selected, and the canvas size are state you bind in markup.
+It suits data shown in 3D, such as markers on a globe, a molecule, or thousands of moving points.
+It needs a tier with entity pools (mini-pool, lite, core, spa, or full), and you load three.js yourself.
+
+### Threads
+
+[`@wildflowerjs/threads`](https://www.wildflowerjs.com/docs/threads/) runs a store on a Web Worker.
+The store's state and computed properties run in the worker, so heavy work does not block the page.
+The page gets a store of the same name that the worker keeps up to date, and bindings and methods use it like any other store.
+It suits filtering a large dataset on every keystroke, parsing a big file, or a simulation with an expensive step.
+It works with every tier.
+
+Each extension is its own npm package with its own version number and changelog.
+[Extensions](https://www.wildflowerjs.com/docs/extensions/) has the overview, and the [demos](https://www.wildflowerjs.com/demos/) have pages built on each one.
+
 ## Features by Tier
 
 WildflowerJS ships as seven tiers, each one file.
@@ -213,31 +258,12 @@ Give an assistant [`llms.txt`](https://www.wildflowerjs.com/llms.txt) before it 
 It is the condensed reference and covers every attribute, the component and store patterns, and the common mistakes with their corrections.
 [`llms-full.txt`](https://www.wildflowerjs.com/llms-full.txt) is the whole documentation in one file, and [WildflowerJS for AI Code Assistants](https://www.wildflowerjs.com/docs/ai-assistant/) is the same guidance as a docs page.
 
-## Guiding Principles
-
-- No build step
-- No virtual DOM
-- No mashups: 100% standards-compliant HTML, CSS, JS
-- Robust and performant as major frameworks
-- The ease-of-use of jQuery
 
 ## Supply Chain
 
 A page that loads WildflowerJS from a script tag runs no `npm install` and no install script.
 The framework's own build uses three SHA-512-pinned tarballs and has no transitive dependencies.
 See [PROVENANCE.md](./PROVENANCE.md).
-
-## Extensions
-
-Extensions are separate files, loaded with their own script tag after the framework. They use only the framework's public API, so they work with any tier that has the features they need.
-
-| Package | What it does | Tiers |
-|---------|--------------|-------|
-| [`@wildflowerjs/threads`](https://www.wildflowerjs.com/docs/threads/) | Runs a store on a Web Worker. The page binds to a mirror of it, and writes and method calls cross to the worker. | All |
-| [`@wildflowerjs/three`](https://www.wildflowerjs.com/docs/three/) (Trillium) | Draws stores and pools with three.js. A view is a store: pools bind to instanced meshes, and picking, selection and frame cost are state you can bind in markup. | mini-pool, lite, core, spa, full |
-| [`@wildflowerjs/kinetic`](https://kinetic.wildflowerjs.com) (Kinetic) | Turns a page into a video that you preview, check, and render to MP4 in the browser. | All |
-
-See [Extensions](https://www.wildflowerjs.com/docs/extensions/) for the overview.
 
 ## Web Components
 

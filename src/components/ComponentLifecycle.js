@@ -6,6 +6,7 @@
 
 import { createStateManager } from '../state/createStateManager.js';
 import { componentArrived } from '../state/StoreManager.js';
+import { microtask } from '../state/reactive-graph/core.js';
 import { RAW_TARGET, getContextMethod } from '../state/ContextProxy.js';
 import { objectUtils, pathResolver, wfError, WF_ERRORS, COMPUTED_EVAL, wfYield } from '../core/wfUtils.js';
 
@@ -931,6 +932,14 @@ export const ComponentLifecycleMethods = {
             }
         }
 
+        // init() or a replayed action may have removed this component. Nothing
+        // below is done for an instance that is gone: no tick, no portals, no
+        // render effect, no afterInit hook.
+        if (!this.componentInstances.has(instance.id)) {
+            if (initWork) await initWork;
+            return;
+        }
+
         // Register tick lifecycle hook if defined (shared with the page-load
         // no-init branch in ComponentScanning, which never reaches this method).
         this._registerTickHook(instance);
@@ -1047,6 +1056,43 @@ export const ComponentLifecycleMethods = {
             this._callOnUpdateHook(instance, instance._lastChangeInfo);
             instance._lastChangeInfo = null; // consumed, release oldValue
         });
+    },
+    /**
+     * Run a component's update hooks for a change that did not come from its
+     * own state: a store or component it reads was written, or a prop
+     * changed. Called before the component's bindings follow the change, so
+     * beforeUpdate sees the DOM as it was; onUpdate runs in the next frame.
+     *
+     * The component's own two methods only. A 'component:beforeUpdate' or
+     * 'component:afterUpdate' listener is told about writes to the
+     * component's own state, with the path that changed there.
+     *
+     * Returns true when the component defines either hook, so a caller that
+     * can reach one component twice for one write runs them once.
+     * @private
+     */
+    _runOutsideUpdateHooks(instance) {
+        // The definition is read first: a store write reaches every reader,
+        // and most define neither hook.
+        const def = instance.definition;
+        if (!def) return false;
+        const hasOnUpdate = typeof def.onUpdate === 'function';
+        if (!hasOnUpdate && typeof def.beforeUpdate !== 'function') return false;
+        // A store has no element. A component whose init() has not run yet
+        // has not shown anything, and one whose teardown has begun is
+        // leaving: neither is told of an update.
+        if (!instance.element || !instance._initReady || instance._retiring) return false;
+        // A row write may have run the hook already (_beforeRowWrite).
+        if (__FEATURE_LISTS__) this._beforeUpdateOnce(instance);
+        else this._callBeforeUpdateHook(instance);
+        if (hasOnUpdate) requestAnimationFrame(() => {
+            // Destroyed or taken out of the page since the write: nothing
+            // of its DOM is left to act on.
+            if (this.componentInstances.has(instance.id) && instance.element.isConnected) {
+                this._callOnUpdateHook(instance);
+            }
+        });
+        return true;
     },
     /**
      * Call the beforeDestroy lifecycle hook (before cleanup starts)
@@ -2679,6 +2725,11 @@ export const ComponentLifecycleMethods = {
             });
         }
 
+        // From here the component is leaving. A store it reads, written
+        // from one of its own destroy hooks, does not run its update hooks
+        // (_runOutsideUpdateHooks).
+        instance._retiring = true;
+
         // Trigger plugin beforeDestroy hook (only if plugin system is loaded)
         if (this._triggerHook) {
             this._triggerHook('component:beforeDestroy', instance);
@@ -2819,6 +2870,26 @@ export const ComponentLifecycleMethods = {
             });
         }
 
+        // Reads between components ($name.path, external(), getComponent()):
+        // drop the record of who read this component, and this component
+        // from the record of each one it read. An id is never given out twice
+        // and a read is recorded again each time it happens, so neither part
+        // is needed. The readers are kept for the end of this function. A
+        // store's readers under _entityDependents are unregisterStore's.
+        const readers = new Set();
+        for (const map of [this._externalDependencies, instance.isVirtual ? null : this._entityDependents]) {
+            const ids = map && map.get(componentId);
+            if (ids) {
+                ids.forEach((id) => readers.add(id));
+                map.delete(componentId);
+            }
+        }
+        if (this._externalDependencies) {
+            this._externalDependencies.forEach((dependents) => {
+                dependents.delete(componentId);
+            });
+        }
+
         // Purge cross-store tracking-proxy cache entries involving this entity
         // (as reader: outer key; as read store: inner key of other readers)
         if (this._trackingProxyCache) {
@@ -2839,6 +2910,9 @@ export const ComponentLifecycleMethods = {
         if (instance._itemTemplates) {
             instance._itemTemplates.clear();
         }
+
+        // Give up any transition still under way (only if transitions are loaded)
+        if (this._cancelTransitions) this._cancelTransitions(instance);
 
         // Clean up custom directives (only if plugin system is loaded)
         if (instance.element && this._cleanupCustomDirectivesInSubtree) {
@@ -2898,6 +2972,12 @@ export const ComponentLifecycleMethods = {
         // An init sequence still waiting (on a store that may never be ready)
         // stops holding whenInitialized() now.
         if (instance._initCountDown) instance._initCountDown();
+
+        // Whatever read this component reads its name again: another
+        // component of that name if one is mounted, and nothing if none is,
+        // in which case the miss follows the name's arrival. After this
+        // turn, so a reader destroyed in the same pass is not run.
+        if (!instance.isVirtual && readers.size) microtask(() => this.storeManager._wakeReaders(readers));
 
         return true;
     },
@@ -3236,6 +3316,7 @@ export const ComponentLifecycleMethods = {
         // Clear all collections
         this.componentInstances.clear();
         this.componentDefinitions.clear();
+        this._updateHookDefs = 0;
         this.componentParents.clear();
         this.componentChildren.clear();
         this._pendingParentLinks = null;

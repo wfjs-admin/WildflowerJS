@@ -1221,9 +1221,9 @@ export const TemplateSystemMethods = {
                 modelPath: rootHasModel ? this._getAttr(queryRoot, 'model') : null,
                 showPath: rootHasShow ? this._getAttr(queryRoot, 'show') : null,
                 renderPath: rootHasRender ? this._getAttr(queryRoot, 'render') : null,
-                bindClassExpr: rootHasBindClass ? this._getAttr(queryRoot, 'bind-class') : null,
-                bindStyleExpr: rootHasBindStyle ? this._getAttr(queryRoot, 'bind-style') : null,
-                bindAttrExpr: rootHasBindAttr ? this._getAttr(queryRoot, 'bind-attr') : null
+                bindClassExpr: rootHasBindClass ? this._quoteHyphenKeys(this._getAttr(queryRoot, 'bind-class')) : null,
+                bindStyleExpr: rootHasBindStyle ? this._quoteHyphenKeys(this._getAttr(queryRoot, 'bind-style')) : null,
+                bindAttrExpr: rootHasBindAttr ? this._quoteHyphenKeys(this._getAttr(queryRoot, 'bind-attr')) : null
             }
         };
 
@@ -1418,6 +1418,7 @@ export const TemplateSystemMethods = {
             // Extract data-bind-class metadata (support both prefixes)
             let bindClassExpr = this._getAttr(el, 'bind-class');
             if (bindClassExpr) {
+                bindClassExpr = this._quoteHyphenKeys(bindClassExpr);
                 // Normalize $store.path shorthand to external() calls at compile time
                 if (bindClassExpr.includes('$') && this._normalizeStoreShorthands) {
                     bindClassExpr = this._normalizeStoreShorthands(bindClassExpr);
@@ -1456,6 +1457,7 @@ export const TemplateSystemMethods = {
             // Extract data-bind-style metadata (support both prefixes)
             let bindStyleExpr = this._getAttr(el, 'bind-style');
             if (bindStyleExpr) {
+                bindStyleExpr = this._quoteHyphenKeys(bindStyleExpr);
                 // Normalize $store.path shorthand to external() calls at compile time
                 if (bindStyleExpr.includes('$') && this._normalizeStoreShorthands) {
                     bindStyleExpr = this._normalizeStoreShorthands(bindStyleExpr);
@@ -1490,6 +1492,7 @@ export const TemplateSystemMethods = {
             // Extract data-bind-attr metadata (support both prefixes)
             let bindAttrExpr = this._getAttr(el, 'bind-attr');
             if (bindAttrExpr) {
+                bindAttrExpr = this._quoteHyphenKeys(bindAttrExpr);
                 // Normalize $store.path shorthand to external() calls at compile time
                 if (bindAttrExpr.includes('$') && this._normalizeStoreShorthands) {
                     bindAttrExpr = this._normalizeStoreShorthands(bindAttrExpr);
@@ -1943,16 +1946,14 @@ export const TemplateSystemMethods = {
             let evalFn = null;
             const allVars = [...new Set(attrBinding.expressionVars || [])];
             if (allVars.length > 0) {
-                evalFn = this._compileMergedCtxEvaluator(
-                    this._quoteHyphenKeys(expr), allVars, 'attr-eval', false);
+                evalFn = this._compileMergedCtxEvaluator(expr, allVars, 'attr-eval', false);
             }
             attrEvaluators.push({ index: attrBinding.index, elementPath: attrBinding.elementPath, evaluator: evalFn, expression: expr, isComputed: false });
         }
         if (metadata.rootBindings.hasBindAttr && metadata.rootBindings.bindAttrExpr) {
             const expr = metadata.rootBindings.bindAttrExpr;
-            const safeExpr = this._quoteHyphenKeys(expr);
             const evalFn = this._compileMergedCtxEvaluator(
-                safeExpr, this._extractExpressionVars(safeExpr), 'root-attr-eval', false);
+                expr, this._extractExpressionVars(expr), 'root-attr-eval', false);
             attrEvaluators.unshift({ elementPath: [], evaluator: evalFn, expression: expr, isRoot: true, isComputed: false });
         }
         metadata.attrEvaluators = attrEvaluators;
@@ -2001,15 +2002,20 @@ export const TemplateSystemMethods = {
     // list renderer, so a tier with neither lists nor pools (nano) leaves them out.
     ...((__FEATURE_LISTS__ || __FEATURE_POOLS__) && {
     /**
-     * Quote bare hyphenated object keys so attr expressions are valid JS:
-     * { data-item-id: id } → { 'data-item-id': id }
-     * Shared by the attr evaluator builders here and the list attr-binding
-     * path in ListExpressionEval.
+     * Quote bare hyphenated object keys so a class, style or attr expression
+     * is valid JS: { data-item-id: id } → { 'data-item-id': id }
+     * Shared by the row template compiler here and the class, style and attr
+     * binding paths in ListExpressionEval.
+     * A quoted string in the expression is matched first and put back as it
+     * was written, so text that looks like a key ('{font-size:12px}') is not
+     * touched; only the code between the strings is searched for bare keys.
      * @private
      */
     _quoteHyphenKeys(expr) {
-        return expr.replace(/(\{|,)\s*([a-zA-Z_$][a-zA-Z0-9_$]*(?:-[a-zA-Z0-9_$]+)+)\s*:/g,
-            (match, prefix, key) => `${prefix} '${key}':`);
+        return expr.includes('-')
+            ? expr.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`|(\{|,)\s*([a-zA-Z_$][a-zA-Z0-9_$]*(?:-[a-zA-Z0-9_$]+)+)\s*:/g,
+                (match, open, key) => (key ? `${open} '${key}':` : match))
+            : expr;
     },
     /**
      * Compile a merged-context evaluator for a binding expression: the shared
@@ -2018,7 +2024,7 @@ export const TemplateSystemMethods = {
      * list context vars merged) and destructures the expression's variables
      * from it. Returns null when compilation isn't possible (CSP parse failure,
      * unsafe expression, syntax error); callers fall back to standard evaluation.
-     * @param {string} expr - Final expression source (pre-quoted for attr)
+     * @param {string} expr - Final expression source (hyphenated keys quoted)
      * @param {string[]} allVars - Variables to destructure from ctx
      * @param {string} cacheTag - AST-cache tag for the CSP path
      * @param {boolean} wrapObjectLiteral - Paren-wrap a `{...}` expression so

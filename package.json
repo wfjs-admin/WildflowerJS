@@ -1,7 +1,7 @@
 {
   "name": "wildflowerjs",
-  "version": "1.5.9",
-  "description": "Lightweight reactive JavaScript framework with no build step and no virtual DOM",
+  "version": "1.5.10",
+  "description": "A no-build reactive JavaScript framework as fast and robust as compiled frameworks",
   "type": "module",
   "main": "dist/wildflower.min.js",
   "browser": "dist/wildflower.min.js",

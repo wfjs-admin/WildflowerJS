@@ -181,6 +181,8 @@
     "_storeWatchSpecs",
     "_storeWatchPending",
     "_queueReattach",
+    "_wakeReaders",
+    "_storeFormValidity",
     "_reportInitError",
     "_extractExpressionVars",
     "_invokeActionHandler",

@@ -852,7 +852,7 @@ export const ListRendererMethods = {
      * ==================
      * Primary list rendering using the mapArray primitive from ReactiveStateManager.
      * Uses SolidJS-inspired approach:
-     * - ONE structural Effect watches array via PatternTrie
+     * - ONE structural Effect watches the array through its length
      * - Keyed diffing for minimal DOM operations (add/remove/reorder)
      * - Per-item Effects for property change reactivity
      *
@@ -1565,6 +1565,9 @@ export const ListRendererMethods = {
             // upgrade every per-frame write re-pays the full per-write
             // onStateChange dispatch the sink's fall-through triggers.
             const _safe = compiledMetadata ? self._retireSafe(sm, instance) : false;
+            // The rendering component's beforeUpdate runs ahead of a row
+            // write, which reaches the DOM with the write.
+            const _before = !!(instance && instance.definition && typeof instance.definition.beforeUpdate === 'function');
             // Applies the one targeted DOM write; returns the written element,
             // or null when the leaf can't be handled (unresolvable/custom/multi
             // target) and the caller must fall through to the full-row apply.
@@ -1721,6 +1724,7 @@ export const ListRendererMethods = {
                 if (!rowEl.isConnected && !rowEl._renderContexts) return;
                 const rowProxy = rowEl._itemData;
                 if (!rowProxy) return;
+                if (_before) self._beforeRowWrite(instance);
                 // Kind-pure leaf: one targeted DOM write, skip the full-row
                 // re-apply, and upgrade the leaf to a SUPPRESSING direct writer
                 // (dual-stamp: the sink stays for self-heal, so a stale writer
@@ -2143,7 +2147,14 @@ export const ListRendererMethods = {
                 // row from the rows-Map and re-stamps; the dispatcher-native
                 // self-heal that replaces the per-row effect's edge wake.
                 const baseSink = dispatcher.sink;
+                // As in the computed dispatcher: beforeUpdate runs ahead of
+                // the row's write.
+                const _hook = !!(instance && instance.definition && typeof instance.definition.beforeUpdate === 'function');
                 dispatcher.sink = (rawItem, key) => {
+                    if (_hook) {
+                        const live = dispatcher.rows.get(rawItem);
+                        if (live && live.isConnected) self._beforeRowWrite(instance);
+                    }
                     baseSink(rawItem, key);
                     if (_safe) {
                         const entry = leafKinds.get(key);
@@ -2472,6 +2483,21 @@ export const ListRendererMethods = {
                 rowFits: isPolymorphic && ((rowEl, item) => !rowEl || rowEl._templateType === typeOf(item)),
                 // The list's path, for the reconciler's error message.
                 name: listPath,
+                // Two items under one key both render, and each keeps its
+                // own row; a development build says so, once for the list,
+                // since a key is meant to tell the items apart.
+                onDuplicateKey: __DEV__ ? (key) => {
+                    // The key as text, whatever it is: a report must not
+                    // throw (a BigInt has no JSON form, a symbol no implicit
+                    // string, an object may refuse to be one).
+                    let shown;
+                    try { shown = String(key); } catch (_) { shown = 'of type ' + typeof key; }
+                    wfError(WF_ERRORS.LIST_DUPLICATE_KEY, {
+                        warn: true,
+                        context: `List "${listPath}" in component "${instance && instance.name}": two items have the key ${shown} in their "${keyProp}" field`,
+                        suggestion: `Give each item its own value in "${keyProp}", or name a field that is unique with data-key`
+                    });
+                } : undefined,
                 // OPTIMIZATION: bulk create fast path; clone a cached row prototype
                 // + direct textContent setter writes (see _buildRowsCloneSetter),
                 // instead of N cloneNode calls or a serialize+reparse. Non-qualifying
@@ -4665,6 +4691,40 @@ export const ListRendererMethods = {
             if (safe && sm && sm.setDispatchQuiet) sm.setDispatchQuiet(true);
         }
         return safe;
+    },
+
+    /**
+     * Run a component's beforeUpdate ahead of a write to a field of a row it
+     * renders. A row's field reaches the DOM with the write, before the
+     * write is dispatched, so this is the last point at which the row still
+     * shows the old value. The component is remembered until the dispatch of
+     * the same write, which then leaves the hook alone; a second list over
+     * the same row finds it remembered too.
+     * @private
+     */
+    _beforeRowWrite(instance) {
+        let early = this._earlyBefore;
+        if (early !== null && early.has(instance)) return;
+        // Only while the component is up, as for any outside write
+        // (_runOutsideUpdateHooks).
+        if (!instance.element || !instance._initReady || instance._retiring) return;
+        if (early === null) early = this._earlyBefore = new Set();
+        // The write and its dispatch run in one turn, so anything left
+        // after the turn belongs to no write.
+        if (early.size === 0) queueMicrotask(() => early.clear());
+        early.add(instance);
+        this._callBeforeUpdateHook(instance);
+    },
+
+    /**
+     * Call beforeUpdate from a dispatch, unless it has run ahead of a row
+     * write for the same write.
+     * @private
+     */
+    _beforeUpdateOnce(instance) {
+        const early = this._earlyBefore;
+        if (early !== null && early.delete(instance)) return;
+        this._callBeforeUpdateHook(instance);
     },
 
     /**

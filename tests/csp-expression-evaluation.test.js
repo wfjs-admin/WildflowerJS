@@ -569,6 +569,35 @@ describe('Security Blocklists', () => {
             const ast = parseExpression('Function');
             expect(evaluateAST(ast, {})).toBe(undefined);
         });
+
+        const refused = ['window', 'document', 'globalThis', 'self', 'frames', 'eval', 'Function'];
+        const shared = ['open', 'close', 'top', 'parent', 'location', 'navigator', 'fetch', 'alert', 'setTimeout', 'localStorage'];
+
+        it('lists the refused names and no others', () => {
+            expect([...BLOCKED_GLOBALS].sort()).toEqual([...refused].sort());
+        });
+
+        it.each(refused)('"%s" reads undefined even when the context holds it', (name) => {
+            const cache = new Map();
+            expect(evaluateAST(parseExpression(name), { [name]: 7 })).toBe(undefined);
+            expect(getCSPSafeEvaluatorWithArgs(name, [name], cache)(7)).toBe(undefined);
+            expect(getCSPSafeMergedContextEvaluator(name, [name], cache)({ [name]: 7 })).toBe(undefined);
+        });
+
+        it.each(shared)('"%s" reads the context\'s field of that name', (name) => {
+            const cache = new Map();
+            const expr = `${name} + 1`;
+            expect(evaluateAST(parseExpression(expr), { [name]: 7 })).toBe(8);
+            expect(getCSPSafeEvaluatorWithArgs(expr, [name], cache)(7)).toBe(8);
+            expect(getCSPSafeMergedContextEvaluator(expr, [name], cache)({ [name]: 7 })).toBe(8);
+        });
+
+        it.each(shared)('"%s" reads undefined, not the browser\'s own, when the context has no such field', (name) => {
+            const cache = new Map();
+            expect(evaluateAST(parseExpression(name), {})).toBe(undefined);
+            expect(getCSPSafeEvaluatorWithArgs(name, [], cache)()).toBe(undefined);
+            expect(getCSPSafeMergedContextEvaluator(name, [], cache)({})).toBe(undefined);
+        });
     });
 });
 

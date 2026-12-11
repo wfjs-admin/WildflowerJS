@@ -188,6 +188,13 @@ export class WildflowerJS
         // Track which specific components are currently initializing (defers reactive updates during init)
         this._initializingComponentIds = new Set();
 
+        // Components whose beforeUpdate has run ahead of a row write in the
+        // write now in progress (see _beforeRowWrite).
+        if (__FEATURE_LISTS__) this._earlyBefore = null;
+
+        // How many registered components define beforeUpdate or onUpdate.
+        this._updateHookDefs = 0;
+
         // Queue for deferred reactive updates during component initialization
         this._deferredReactiveUpdates = new Map(); // componentId -> Array of {path, newValue, oldValue}
 

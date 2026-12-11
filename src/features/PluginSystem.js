@@ -40,6 +40,14 @@ function stopStoreWatchers(inst) {
 function retirePlugin(fw, name) {
     const entityKey = `plugin:${name}`;
     const previous = fw.componentInstances.get(entityKey);
+    // Whatever read this instance (a store's computed, a component's page):
+    // returned, for the caller to wake once the plugin that takes its place
+    // is set up, so they read the name again and find that one.
+    const readers = new Set();
+    for (const map of [fw._entityDependents, fw._externalDependencies]) {
+        const ids = map && map.get(entityKey);
+        if (ids) ids.forEach((id) => readers.add(id));
+    }
     if (previous) {
         fw._callBeforeDestroyHook(previous);
         if (typeof previous.context.destroy === 'function') {
@@ -56,6 +64,7 @@ function retirePlugin(fw, name) {
     const info = fw._pluginsByName.get(name);
     const idx = info ? fw._plugins.indexOf(info) : -1;
     if (idx !== -1) fw._plugins.splice(idx, 1);
+    return readers;
 }
 
 /**
@@ -202,8 +211,10 @@ export const PluginSystemMethods = {
                 options
             };
 
+            // The readers of a plugin this one replaces, woken below.
+            let readers = null;
             if (metadata?.name != null && this._pluginsByName.has(metadata.name)) {
-                retirePlugin(this, metadata.name);
+                readers = retirePlugin(this, metadata.name);
             }
 
             this._plugins.push(pluginInfo);
@@ -236,6 +247,10 @@ export const PluginSystemMethods = {
                         suggestion: `wildflower.$${metadata.name} will be undefined. Add a state/computed/methods block, or declare functions at the top level of the plugin definition.`
                     });
                 }
+                // Whatever read the plugin this one replaced reads the name
+                // again, as the readers of an unregistered store do. After
+                // the setup above, so what they find is the new plugin.
+                if (readers && readers.size && this.storeManager) this.storeManager._wakeReaders(readers);
             }
         } catch (error) {
             console.error(`[WF] Plugin installation failed:`, error);
@@ -248,11 +263,11 @@ export const PluginSystemMethods = {
     _setupPluginState(name, metadata)
     {
         const framework = this;
-        // tick, pools, watch and the destroy hooks are set up only on the
-        // reactive path, so a plugin with any of them and no state takes it
-        // with empty state rather than the lightweight path.
+        // computed, tick, pools, watch and the destroy hooks are set up only
+        // on the reactive path, so a plugin with any of them and no state
+        // takes it with empty state rather than the lightweight path.
         const initialState = metadata.state ? { ...metadata.state }
-            : ((typeof metadata.tick === 'function' || metadata.pools || metadata.watch ||
+            : ((metadata.computed || typeof metadata.tick === 'function' || metadata.pools || metadata.watch ||
                 typeof metadata.destroy === 'function' || typeof metadata.beforeDestroy === 'function') ? {} : null);
 
         // If plugin has state, use ReactiveStateManager for full reactivity

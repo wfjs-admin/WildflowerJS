@@ -620,7 +620,13 @@ class PoolHandle {
         if (!entry) return false;
 
         // Lifecycle hook: before removal, item still accessible
-        if (this._onRemove) this._onRemove(entry.item);
+        if (this._onRemove) {
+            this._onRemove(entry.item);
+            // The hook may have changed this pool: a clear() or a remove() of
+            // this key has taken the entity out already, and whatever it added
+            // since is not this entity's to take away.
+            if (this._entities.get(key) !== entry) return true;
+        }
 
         // Detach from DOM and recycle if free list has capacity
         if (entry.el) {
@@ -1480,9 +1486,8 @@ class PoolHandle {
  * the drawn path fires it.
  *
  * A subclass rather than a branch in PoolHandle._addBulk: that branch, never
- * taken by a drawn pool, still cost drawn pools about 45 ns per row, and
- * choosing between the two in add() moved a similar cost to append (Krausest
- * 02_replace1k and 08_create1k-after1k_x2 script, rotated A/B, 2026-09-28).
+ * taken by a drawn pool, still costs drawn pools about 45 ns per row, and
+ * choosing between the two in add() moves a similar cost to append.
  */
 class DataPoolHandle extends PoolHandle {
     _addBulk(items) {

@@ -5,6 +5,10 @@
  */
 
 import { wfError, WF_ERRORS, definitionSignature } from '../core/wfUtils.js';
+import { entityMissed } from '../state/StoreManager.js';
+
+// Whether a definition has a hook for changes from outside its component.
+const hearsOutside = (definition) => typeof definition.beforeUpdate === 'function' || typeof definition.onUpdate === 'function';
 
 /**
  * Methods to be mixed into WildflowerJS.prototype
@@ -37,7 +41,8 @@ export const ComponentRegistryMethods = {
      *
      * **Computed Properties:**
      * - Automatically cached until dependencies change
-     * - Dependencies tracked via PatternTrie for O(log n) lookups
+     * - Dependencies tracked by the reactive graph: a computed is linked to
+     *   each value it reads, and runs again after one of them changes
      * - Access via `data-bind="computed:propertyName"` in templates
      *
      * @param {string} name - Component name (must match data-component attribute value)
@@ -131,6 +136,11 @@ export const ComponentRegistryMethods = {
         // to avoid shadowing user state properties named 'name'
         this.componentDefinitions.set(name, definition);
 
+        // The registered components that want to hear of changes from
+        // outside them. While there are none, a write does not look for
+        // readers further off than its own (_handleEntityStateChange).
+        if (hearsOutside(definition)) this._updateHookDefs++;
+
         if (this._hasInitialized)
         {
             this._initializeComponentElements(name);
@@ -155,12 +165,19 @@ export const ComponentRegistryMethods = {
     unregisterComponent(name)
     {
         if (!name || !this.componentDefinitions.has(name)) return false;
+        const definition = this.componentDefinitions.get(name);
         const ids = [];
         this.componentInstances.forEach((inst, id) => {
             if (inst && inst.name === name && !inst.isVirtual) ids.push(id);
         });
         ids.forEach(id => this._destroyComponentQuiet(id));
-        this.componentDefinitions.delete(name);
+        // A destroy hook may have unregistered the name itself, or put
+        // another definition under it: only the one this call found is
+        // taken out and counted.
+        if (this.componentDefinitions.get(name) === definition) {
+            if (hearsOutside(definition)) this._updateHookDefs--;
+            this.componentDefinitions.delete(name);
+        }
         return true;
     },
 
@@ -191,6 +208,9 @@ export const ComponentRegistryMethods = {
                 return instance.context;
             }
         }
+        // A computed or an effect that asked for it runs again when a
+        // component of this name mounts.
+        entityMissed(name);
         return null;
     },
     /**

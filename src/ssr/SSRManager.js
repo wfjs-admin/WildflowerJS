@@ -793,6 +793,15 @@ export class SSRManager {
             if (query && element.contains(query) && query.querySelector(':scope > template')) {
                 return;
             }
+            // A list in a nested component's markup is that component's own
+            // state, as its bindings are (_parseSSRState). A list on a nested
+            // component's own root reads the component around it, so it is
+            // this one's when that is us.
+            const owner = listEl.closest(this._sel('component'));
+            if (owner && owner !== element
+                && !(owner === listEl && this.wildflower._rootOwnerElement(listEl) === element)) {
+                return;
+            }
             pathResolver.set(state, this._listPath(listEl), this._parseListElement(listEl, deferred));
         });
     }
@@ -962,7 +971,13 @@ export class SSRManager {
      */
     _parseValueFromElement(element) {
         const dataType = this._attr(element, 'type');
-        const content = element.textContent.trim();
+        // A form control holds its value in .value; its text is empty (an
+        // input) or beside the point (a select's option labels). Every
+        // data-type below reads that value for a control, and the text for
+        // any other element.
+        const tag = element.tagName;
+        const control = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') && 'value' in element;
+        const content = (control ? element.value : element.textContent).trim();
 
         // Handle different data types
         if (dataType === 'number') {
@@ -987,15 +1002,16 @@ export class SSRManager {
             }
         }
 
+        // A control's markup is in its value, as written; any other
+        // element's is its own content.
         if (dataType === 'html') {
-            return element.innerHTML;
+            return control ? element.value : element.innerHTML;
         }
 
         // For form inputs, textContent is always empty; read .value instead
         // so SSR-rendered <input value="..."> survives hydration rather than
         // clobbering the component's default state with ''.
-        const tag = element.tagName;
-        if ((tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') && 'value' in element) {
+        if (control) {
             return element.value;
         }
 

@@ -13,7 +13,7 @@ import {
   toRaw as mToRaw,
   reactive as mReactive,
   untrack as mUntrack,
-  enableArrayOps as mEnableArrayOps, consumeArrayOps as mConsumeArrayOps,
+  enableArrayOps as mEnableArrayOps, releaseArrayOps as mReleaseArrayOps, consumeArrayOps as mConsumeArrayOps,
 } from './core.js';
 
 // Longest strictly-increasing subsequence of `arr`, returned as the Set of
@@ -64,6 +64,10 @@ export function reconcile(arrayFn, mapFn, options = {}) {
     // entries: { key, element, itemProxy, disposeEffect }; mapFn returns
     // { element, disposeEffect }, and the DOM callbacks take .element.
     let prev = [];
+    // The raw array this list holds armed for operation recording, or null.
+    let armed = null;
+    // Whether a development build has reported a duplicate key for this list.
+    let saidDuplicate = false;
 
     // Structural fast paths apply only to keyed lists that can move rows: a
     // keyless (index-keyed) list treats an in-place value change as a same-key
@@ -87,7 +91,11 @@ export function reconcile(arrayFn, mapFn, options = {}) {
       // mutation (e.g. a swap) is captured for the structural fastPath. Runs each
       // full reconcile, so a replaced array re-arms here on its first full pass.
       // Only when a fastPath exists to drain the log (else it would grow unbounded).
-      if (useFastPaths) mEnableArrayOps(rawArr);
+      // The array read before, when it is another one, is released.
+      if (useFastPaths && rawArr !== armed) {
+        if (armed) mReleaseArrayOps(armed);
+        armed = mEnableArrayOps(rawArr) ? rawArr : null;
+      }
       const items = new Array(n);
       const keys = new Array(n);
       // Read indices UNTRACKED. The effect's single structural signal is `length`
@@ -108,6 +116,15 @@ export function reconcile(arrayFn, mapFn, options = {}) {
       mUntrack(() => {
         for (let i = 0; i < n; i++) { items[i] = rawArr[i]; keys[i] = keyOf(rawArr[i], i); }
       });
+      // A development build tells the list's owner the first time two items
+      // share a key (options.onDuplicateKey), once for the list.
+      if (__DEV__ && keyProp && options.onDuplicateKey && !saidDuplicate) {
+        const seen = new Set();
+        for (let i = 0; i < n; i++) {
+          if (seen.has(keys[i])) { saidDuplicate = true; options.onDuplicateKey(keys[i]); break; }
+          seen.add(keys[i]);
+        }
+      }
 
       const oldByKey = new Map();
       const oldIndexByKey = new Map();
@@ -118,6 +135,31 @@ export function reconcile(arrayFn, mapFn, options = {}) {
         for (let i = 0; i < prev.length; i++) { oldByKey.set(prev[i].key, prev[i]); oldIndexByKey.set(prev[i].key, i); }
       }
       const used = new Set();
+      // Two old rows under one key: the key alone cannot say which row a new
+      // entry keeps, so the rows are claimed one by one. An entry keeps the
+      // row that shows the same item (`mine`); failing that, the latest row
+      // with its key that nothing has claimed (`rowsOfKey`). A row left
+      // unclaimed is removed. Built only for a list that has such a pair.
+      let claimed = null, mine = null, rowsOfKey = null, oldIndexOfRow = null;
+      if (n !== 0 && oldByKey.size !== prev.length) {
+        claimed = new Set(); mine = new Array(n); rowsOfKey = new Map(); oldIndexOfRow = new Map();
+        const rowOfItem = new Map();
+        for (let i = 0; i < prev.length; i++) {
+          const e = prev[i];
+          rowOfItem.set(mToRaw(e.itemProxy), e);
+          oldIndexOfRow.set(e, i);
+          const rows = rowsOfKey.get(e.key);
+          if (rows) rows.push(e); else rowsOfKey.set(e.key, [e]);
+        }
+        for (let i = 0; i < n; i++) {
+          const same = rowOfItem.get(items[i]);
+          if (same && same.key === keys[i] && !claimed.has(same)) { mine[i] = same; claimed.add(same); }
+        }
+      }
+      // A row's place in the old order, or -1 for one made in this pass.
+      const oldIndexOf = (e) => (oldIndexOfRow
+        ? (oldIndexOfRow.has(e) ? oldIndexOfRow.get(e) : -1)
+        : (oldIndexByKey.has(e.key) ? oldIndexByKey.get(e.key) : -1));
       const next = new Array(n);
       const oldLen = prev.length;
       let anyCreated = false;
@@ -252,8 +294,18 @@ export function reconcile(arrayFn, mapFn, options = {}) {
         }
         for (let i = 0; i < n; i++) {
           const k = keys[i];
-          const ex = oldByKey.get(k);
-          if (ex && !used.has(k) && (!fits || fits(ex.element, items[i]))) {
+          let ex;
+          if (claimed) {
+            ex = mine[i];
+            const rows = ex ? null : rowsOfKey.get(k);
+            while (rows && rows.length) {
+              const e = rows.pop();
+              if (!claimed.has(e)) { ex = e; claimed.add(e); break; }
+            }
+          } else if (!used.has(k)) {
+            ex = oldByKey.get(k);
+          }
+          if (ex && (!fits || fits(ex.element, items[i]))) {
             used.add(k);
             if (ex.itemProxy !== items[i]) {
               // Same key, new object (e.g. whole-array replace): onItemUpdate
@@ -276,6 +328,8 @@ export function reconcile(arrayFn, mapFn, options = {}) {
             ex.itemProxy = items[i];
             next[i] = ex;
           } else {
+            // A claimed row that cannot show the item is given up, to be removed.
+            if (claimed && ex) claimed.delete(ex);
             anyCreated = true;
             const res = mapFn(mReactive(items[i]), i, false) || {};
             next[i] = { key: k, element: res.element, itemProxy: items[i], disposeEffect: res.disposeEffect };
@@ -284,7 +338,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
         }
         for (let i = 0; i < prev.length; i++) {
           const e = prev[i];
-          if (!used.has(e.key)) {
+          if (claimed ? !claimed.has(e) : !used.has(e.key)) {
             if (options.onRemove) options.onRemove(e.element, e.key);
             _disposeRow(e);
           }
@@ -313,7 +367,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
           if (!anyCreated) {
             const oldOrder = new Array(n);
             for (let i = 0; i < n; i++) {
-              oldOrder[i] = oldIndexByKey.has(next[i].key) ? oldIndexByKey.get(next[i].key) : -1;
+              oldOrder[i] = oldIndexOf(next[i]);
             }
             keepInPlace = _lisKeepSet(oldOrder);
           }
@@ -322,7 +376,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
             const el = e.element;
             if (!el) continue;
             const ref = (i + 1 < n) ? next[i + 1].element : null;
-            const oldIdx = oldIndexByKey.has(e.key) ? oldIndexByKey.get(e.key) : -1;
+            const oldIdx = oldIndexOf(e);
             if (oldIdx === -1) continue; // freshly inserted: already placed by onInsert
             const inPlace = keepInPlace ? keepInPlace.has(i) : (el.nextSibling === ref);
             // Fully unchanged row: same index value AND already in the right DOM slot.
@@ -535,6 +589,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
     // disposed exactly once over the mapping's lifetime.
     const stop = () => {
       dispose();
+      if (armed) { mReleaseArrayOps(armed); armed = null; }
       for (let i = 0; i < prev.length; i++) {
         _disposeRow(prev[i]);
       }

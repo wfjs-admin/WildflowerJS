@@ -283,13 +283,12 @@ export const FormHandlingMethods = {
      * own root element), a child component in a row, portaled content, a
      * slot. It is a capture listener on the document, so it runs first.
      *
-     * It used to be one of three. Each list had its own submit listener and
-     * every (re)bind of a component's actions attached a direct listener to
-     * each form, and the three each did a different part of the job: one
-     * validated, one built `details`, none chose the action declared for
-     * submit. Where two claimed the same form the handler ran twice; where
-     * only the list's ran there was no validation and, in a nested row, no
-     * input sync.
+     * One listener does the whole job, so each part is done once: it
+     * validates, builds `details`, and chooses the action declared for
+     * submit. A second listener on a form would run the handler twice, and
+     * one that did only part of the job would skip validation or, in a
+     * nested row, the input sync. Lists and component action binding attach
+     * no submit listener of their own.
      * @param {Event} e - The form submission event
      */
     _handleFormSubmit(e)
@@ -1070,27 +1069,31 @@ export const FormHandlingMethods = {
             hasErrors = true;
         }
 
-        // Store validation results in component state
-        if (instance.state)
+        // Schedule a render if state changed (form validity or error messages)
+        if (this._storeFormValidity(instance, !hasErrors, validationErrors) && elementsToUpdate.length > 0)
         {
-            const formValidChanged = instance.state.formValid !== !hasErrors;
-            const errorsChanged = JSON.stringify(instance.state.validationErrors || {}) !==
-                JSON.stringify(validationErrors);
-
-            if (formValidChanged || errorsChanged)
-            {
-                instance.state.formValid = !hasErrors;
-                instance.state.validationErrors = validationErrors;
-
-                // Schedule a render if state changed (form validity or error messages)
-                if (elementsToUpdate.length > 0)
-                {
-                    this._scheduleRender();
-                }
-            }
+            this._scheduleRender();
         }
 
         return !hasErrors;
+    },
+    /**
+     * Write a validation pass's result to the component's state, when it
+     * differs from what the state holds.
+     * @param {Object} instance - The component instance
+     * @param {boolean} valid - Whole-form validity
+     * @param {Object} validationErrors - { [modelPath or rule name]: message }
+     * @returns {boolean} True when either value was written
+     * @private
+     */
+    _storeFormValidity(instance, valid, validationErrors)
+    {
+        const state = instance.state;
+        if (!state || (state.formValid === valid &&
+            JSON.stringify(state.validationErrors || {}) === JSON.stringify(validationErrors))) return false;
+        state.formValid = valid;
+        state.validationErrors = validationErrors;
+        return true;
     },
     /**
      * Validate a single input element
@@ -1221,14 +1224,31 @@ export const FormHandlingMethods = {
             }
         }
 
-        // Cross-field rules: live status on blur/change. data-model has
-        // already synced this input to state on the input event, so rules
-        // read current values. Visual pass only — formValid and
-        // validationErrors are rebuilt by the next full validation.
         const componentElement = this._getComponentElement(form);
         const componentId = componentElement && componentElement.dataset.componentId;
         const instance = componentId ? this.componentInstances.get(componentId) : null;
-        if (instance) this._applyComponentRules(form, instance, null, null);
+        if (!instance) return;
+
+        // formValid is the validity of the whole form, read from every input
+        // without marking one the user has not reached. validationErrors
+        // lists the failing fields that are marked: the one just left and
+        // the ones already listed.
+        const listed = (instance.state && instance.state.validationErrors) || {};
+        const validationErrors = {};
+        let valid = true;
+        form.querySelectorAll(this._attrSelector('model')).forEach((el) => {
+            const message = el.validity && this._validateInput(el);
+            if (!message) return;
+            valid = false;
+            const path = this._getAttr(el, 'model');
+            if (el === input || path in listed) validationErrors[path] = message;
+        });
+
+        // Cross-field rules: live status on blur/change. data-model has
+        // already synced this input to state on the input event, so rules
+        // read current values.
+        if (this._applyComponentRules(form, instance, validationErrors, null)) valid = false;
+        this._storeFormValidity(instance, valid, validationErrors);
     },
 
     // #endregion FEATURE_VALIDATION

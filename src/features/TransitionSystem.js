@@ -71,11 +71,39 @@ export const TransitionSystemMethods = {
         // Set new target BEFORE starting transition
         element._transitionTarget = isVisible;
         element._transitionInProgress = true;
+        // The elements this component has a transition under way on, for its
+        // teardown (_cancelTransitions); each leaves the set when its
+        // transition ends.
+        if (instance) (instance._transitionEls || (instance._transitionEls = new Set())).add(element);
 
         if (isVisible) {
             this._runEnterTransition(element, transitionName, context, instance);
         } else {
             this._runLeaveTransition(element, transitionName, context, instance);
+        }
+    },
+    /**
+     * A component being removed gives up its transitions: a frame or a timer
+     * still pending is cancelled, so no hook runs for a component that is
+     * gone, and each element it ran a transition on is left with no
+     * transition class and no record of one. The next component to take the
+     * element shows or hides it as on a first render.
+     * @param {Object} instance - Component instance
+     * @private
+     */
+    _cancelTransitions(instance)
+    {
+        const elements = instance._transitionEls;
+        if (!elements) return;
+        instance._transitionEls = null;
+        for (const element of elements) {
+            if (element._transitionRAF) cancelAnimationFrame(element._transitionRAF);
+            if (element._transitionTimeout) clearTimeout(element._transitionTimeout);
+            element._transitionRAF = element._transitionTimeout = null;
+            const transitionName = this._getAttr(element, 'transition');
+            if (transitionName) this._cleanupTransitionClasses(element, transitionName);
+            element._transitionTarget = undefined;
+            element._transitionInProgress = false;
         }
     },
     /**
@@ -100,11 +128,15 @@ export const TransitionSystemMethods = {
             } finally {
                 element._transitionLock = false;
             }
+            // The hook removed its own component: the transition was given
+            // up there (_cancelTransitions), and nothing more is done.
+            if (element._transitionTarget !== true) return;
         }
 
         // For render mode, we need to insert the element first
         if (context.mode === 'render') {
             // Save transition state from templateClone before inserting
+            const template = element;
             const savedTransitionTarget = element._transitionTarget;
             const savedTransitionInProgress = element._transitionInProgress;
 
@@ -118,6 +150,12 @@ export const TransitionSystemMethods = {
             // (cloneNode doesn't copy custom JS properties)
             element._transitionTarget = savedTransitionTarget;
             element._transitionInProgress = savedTransitionInProgress;
+            // The frame and the timer belong to the inserted element, so it
+            // is the one the component keeps for its teardown.
+            if (instance && instance._transitionEls) {
+                instance._transitionEls.delete(template);
+                instance._transitionEls.add(element);
+            }
         }
 
         // Step 1: Add enter class (sets initial state like opacity:0, transform, etc.)
@@ -150,6 +188,8 @@ export const TransitionSystemMethods = {
                 } finally {
                     element._transitionLock = false;
                 }
+                // Given up inside the hook: no timer, no onAfterEnter.
+                if (element._transitionTarget !== true) return;
             }
 
             // Step 5: Wait for transition to complete, then clean up
@@ -159,6 +199,7 @@ export const TransitionSystemMethods = {
                 element.classList.remove(enterActiveClass);
                 element._transitionTimeout = null;
                 element._transitionInProgress = false;
+                if (instance && instance._transitionEls) instance._transitionEls.delete(element);
 
                 // Call JS hook: onAfterEnter
                 if (hookContext?.onAfterEnter) {
@@ -194,6 +235,8 @@ export const TransitionSystemMethods = {
             } finally {
                 element._transitionLock = false;
             }
+            // The hook removed its own component: nothing more is done.
+            if (element._transitionTarget !== false) return;
         }
 
         // Step 1: Add leave class (captures current/initial state for leave)
@@ -219,6 +262,9 @@ export const TransitionSystemMethods = {
                 } finally {
                     element._transitionLock = false;
                 }
+                // Given up inside the hook: no timer, no hiding, no
+                // onAfterLeave.
+                if (element._transitionTarget !== false) return;
             }
 
             // Step 4: Wait for transition to complete, then hide/remove
@@ -226,6 +272,7 @@ export const TransitionSystemMethods = {
             element._transitionTimeout = setTimeout(() => {
                 element._transitionTimeout = null;
                 element._transitionInProgress = false;
+                if (instance && instance._transitionEls) instance._transitionEls.delete(element);
 
                 // Hide FIRST (before removing classes) to prevent the
                 // element's base CSS from triggering a reverse transition

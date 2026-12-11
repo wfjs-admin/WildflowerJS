@@ -1,15 +1,9 @@
 /**
- * A9 (DX diagnostics sweep): the loud-but-cryptic failures get corrections.
- * wildflower.createStore() and this.getStore() have never existed — in dev
- * builds they throw the correction instead of a bare "not a function"
- * (production keeps the plain TypeError; the stubs are dead-code-eliminated).
+ * Two ways to reach a store that can look like mistakes and are supported:
+ * this.getStore('name') on a component's context returns the store, and a
+ * store's state reads as store.value and as store.state.value.
  *
- * A9c verification (ground truth for the docs table): store.state.value was
- * listed as an anti-pattern, but contexts DO carry .state — the assertion
- * below pins that both forms work, so the docs row is an idiom preference,
- * not a failure mode.
- *
- * __DEV__-gated; skipped on min variants.
+ * Skipped on minified builds.
  */
 
 import { describe, it, expect, beforeEach, beforeAll, afterEach } from 'vitest'
@@ -21,7 +15,7 @@ function ensureComponentScanning(wildflower) {
     }
 }
 
-describe.skipIf(isMinifiedBuild())('Dev-mode cryptic-failure upgrades (A9)', () => {
+describe.skipIf(isMinifiedBuild())('store access forms that are supported', () => {
     let testContainer
 
     beforeAll(async () => {
@@ -41,17 +35,9 @@ describe.skipIf(isMinifiedBuild())('Dev-mode cryptic-failure upgrades (A9)', () 
         testContainer = null
     })
 
-    // A9a (createStore stub) was DROPPED 2026-07-12: the rename to
-    // store() predates the public launch by three months, so no human or
-    // model ever saw createStore as WildflowerJS API — a diagnostic for it
-    // defends against an audience that cannot exist. The remaining tests pin
-    // GROUND TRUTH for two anti-pattern-table rows the sweep falsified.
-
-    it('A9b ground truth: this.getStore() EXISTS on component contexts (docs row was stale)', async () => {
-        // The anti-pattern table claimed this.getStore is a mistake; the
-        // context factory (ComponentLifecycle) provides it as a working
-        // delegate to the global store registry. Pin the truth so the docs
-        // correction (Phase C) has a test behind it.
+    it('this.getStore() on a component context returns the store', async () => {
+        // The context provides getStore() as a delegate to the global
+        // store registry.
         window.wildflower.store('cu-target', { state: { hello: 'yes' } })
         let got = null
         window.wildflower.component('cu-getstore', {
@@ -67,7 +53,7 @@ describe.skipIf(isMinifiedBuild())('Dev-mode cryptic-failure upgrades (A9)', () 
         expect(got.hello).toBe('yes')
     })
 
-    it('A9c ground truth: store.value and store.state.value BOTH work (idiom, not failure)', () => {
+    it('store.value and store.state.value both read the state and follow a write', () => {
         window.wildflower.store('cu-shape', { state: { count: 7 } })
         const s = window.wildflower.getStore('cu-shape')
         expect(s.count).toBe(7)

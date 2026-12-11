@@ -4,7 +4,7 @@
  * @module
  */
 
-import { wfError, WF_ERRORS } from '../core/wfUtils.js';
+import { wfError, WF_ERRORS, COMPUTED_EVAL } from '../core/wfUtils.js';
 
 // Mirrors STORE_SHORTHAND_REGEX in ExpressionEvaluator.js. Anchored, entity name
 // may contain hyphens (component names do), and a dotted path is required — so
@@ -120,6 +120,76 @@ const PropsSystemDevMethods = {
             }
         }
         return out;
+    },
+
+    // Dev-only (WF-507): re-verify each suspect against the parent once the
+    // init window has drained. Existence-based (state keys, computed names,
+    // methods), not value-based, so a key that exists with value undefined
+    // stays silent. The waiting timer is made here, in a scope that holds the
+    // two ids and no part of either component, so a component removed in the
+    // meantime can be collected.
+    _checkPropPathsWhenSettled(childId, parentId, childName, suspects)
+    {
+        setTimeout(() => {
+            const child = this.componentInstances.get(childId);
+            const parent = this.componentInstances.get(parentId);
+            if (!child || !parent || !child.element || !child.element.isConnected) return;
+            for (const s of suspects)
+            {
+                const guardKey = `${childName}:${s.propName}:${s.path}`;
+                if (_warnedPropPaths.has(guardKey)) continue;
+                if (this._devPropPathResolvable(parent, s.path)) continue;
+                _warnedPropPaths.add(guardKey);
+                const candidates = this._devPropPathCandidates(parent);
+                const bare = s.path.replace(/^(?:state\.|computed:)/, '');
+                const similar = this._findSimilarPropertyNames(bare, candidates);
+                const keyList = candidates.slice(0, 8).map(k => `'${k}'`).join(', ') || '(nothing declared)';
+                // A component in a list row whose item has the path's first
+                // name: the row is the likely source the author meant.
+                let rowHint = '';
+                if (bare === s.path)
+                {
+                    const item = this._getListItemData(child.element, parent);
+                    const dot = bare.indexOf('.');
+                    const head = dot > 0 ? bare.slice(0, dot) : bare;
+                    if (item !== null && typeof item === 'object' && Object.prototype.hasOwnProperty.call(item, head))
+                    {
+                        rowHint = `The row's item has a field "${head}", and a prop path never reads from the row's item. To get the row, pass "." as the prop's value and read props.${s.propName}.${head}, or read this.listItem in the component. `;
+                    }
+                }
+                wfError(WF_ERRORS.PROP_PATH_UNRESOLVED, {
+                    warn: true,
+                    context: `prop '${s.propName}' of component '${childName}' takes its value from path "${s.path}", which is still unresolvable in parent '${parent.name}' after init settled`,
+                    suggestion: `${rowHint}${similar.length ? `Did you mean '${similar[0]}'? ` : ''}Prop paths are looked up in the parent's state, computed properties, and methods (parent has: ${keyList}). If the parent provides '${s.path}' later by design, ignore this note.`
+                });
+            }
+        }, this._devPropsSettleMs ?? 1500);
+    },
+
+    // Dev-only (WF-523): a prop path that resolved on the parent, on a
+    // component in a list row whose item has a field with the path's first
+    // name. Every row then receives the parent's value. A path written with
+    // the state. or computed: prefix asks for the parent, so it is not
+    // reported.
+    _devCheckRowField(childName, parent, element, propName, path)
+    {
+        if (!__FEATURE_LISTS__ || !/^[a-zA-Z_][a-zA-Z0-9_$.]*$/.test(path) || path.startsWith('state.')) return;
+        const guardKey = `row:${childName}:${propName}:${path}`;
+        if (_warnedPropPaths.has(guardKey)) return;
+        const row = this._findListItemAncestor(element);
+        const item = row ? this._getListItemData(element, parent) : null;
+        if (item === null || typeof item !== 'object') return;
+        const dot = path.indexOf('.');
+        const head = dot > 0 ? path.slice(0, dot) : path;
+        if (!Object.prototype.hasOwnProperty.call(item, head)) return;
+        _warnedPropPaths.add(guardKey);
+        const listEl = row.parentElement && row.parentElement.closest(this._attrSelector('list'));
+        const listName = listEl ? this._getAttr(listEl, 'list') : '';
+        wfError(WF_ERRORS.PROP_PATH_ROW_FIELD, {
+            warn: true,
+            context: `prop '${propName}' of component '${childName}', in a row of list "${listName}", takes its value from the path "${path}", which is read from the parent '${parent.name}'. The row's own "${head}" is not read`,
+            suggestion: `A prop path is read from the parent component in a list row too. To give the component its row, pass "." as the prop's value and read props.${propName}.${head}, or read this.listItem in the component. If the parent's value is the one you want, write the path as "state.${path}", or "computed:${path}" for a computed property, and this note stops.`
+        });
     },
 };
 
@@ -476,8 +546,20 @@ export const PropsSystemMethods = {
                     const parentContext = parentInstance.context;
                     if (parentContext && typeof parentContext[valuePath] === 'function')
                     {
-                        // Bind the method to the parent context so 'this' works correctly
-                        resolvedValue = parentContext[valuePath].bind(parentContext);
+                        // The parent's method, with the parent as 'this'. A
+                        // call made while one of the child's own computeds is
+                        // evaluating is owed its value now, so for that call
+                        // the parent counts as evaluating too and its method
+                        // runs at once, before the parent's init() if need
+                        // be. Any other call takes the method's usual path.
+                        const method = parentContext[valuePath];
+                        const owners = COMPUTED_EVAL.owners;
+                        resolvedValue = (...args) => {
+                            const owed = owners.lastIndexOf(childInstanceId) !== -1;
+                            if (owed) owners.push(parentInstance.id);
+                            try { return method.apply(parentContext, args); }
+                            finally { if (owed) owners.pop(); }
+                        };
                     }
                     // Also check the definition for methods
                     else if (parentInstance.definition && typeof parentInstance.definition[valuePath] === 'function')
@@ -616,6 +698,10 @@ export const PropsSystemMethods = {
                     {
                         (devSuspects || (devSuspects = [])).push({ propName, path: attrValue });
                     }
+                    else if (value !== undefined && !usedDefault && parentInstance && typeof attrValue === 'string')
+                    {
+                        this._devCheckRowField(instance.name, parentInstance, element, propName, attrValue);
+                    }
                 }
 
                 // Keep the path so the prop follows the parent. A prop at its
@@ -683,34 +769,7 @@ export const PropsSystemMethods = {
 
         if (__DEV__ && devSuspects)
         {
-            // WF-507 settle check: re-verify each suspect against the parent
-            // once the init window has drained. Existence-based (state keys,
-            // computed names, methods), not value-based, so a key that exists
-            // with value undefined stays silent.
-            const settleMs = this._devPropsSettleMs ?? 1500;
-            const childId = instance.id;
-            const parentId = parentInstance.id;
-            setTimeout(() => {
-                if (!this.componentInstances.has(childId) || !this.componentInstances.has(parentId)) return;
-                if (!element.isConnected) return;
-                const parent = this.componentInstances.get(parentId);
-                for (const s of devSuspects)
-                {
-                    const guardKey = `${instance.name}:${s.propName}:${s.path}`;
-                    if (_warnedPropPaths.has(guardKey)) continue;
-                    if (this._devPropPathResolvable(parent, s.path)) continue;
-                    _warnedPropPaths.add(guardKey);
-                    const candidates = this._devPropPathCandidates(parent);
-                    const bare = s.path.replace(/^(?:state\.|computed:)/, '');
-                    const similar = this._findSimilarPropertyNames(bare, candidates);
-                    const keyList = candidates.slice(0, 8).map(k => `'${k}'`).join(', ') || '(nothing declared)';
-                    wfError(WF_ERRORS.PROP_PATH_UNRESOLVED, {
-                        warn: true,
-                        context: `prop '${s.propName}' of component '${instance.name}' takes its value from path "${s.path}", which is still unresolvable in parent '${parent.name}' after init settled`,
-                        suggestion: `${similar.length ? `Did you mean '${similar[0]}'? ` : ''}Prop paths are looked up in the parent's state, computed properties, and methods (parent has: ${keyList}). If the parent provides '${s.path}' later by design, ignore this note.`
-                    });
-                }
-            }, settleMs);
+            this._checkPropPathsWhenSettled(instance.id, parentInstance.id, instance.name, devSuspects);
         }
     },
     /**

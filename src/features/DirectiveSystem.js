@@ -238,16 +238,17 @@ export const DirectiveSystemMethods = {
     },
     /**
      * Apply a callback to every element in a subtree (root + all descendants).
-     * Shared traversal for process/update/cleanup directive operations. Given
-     * the component, only the elements whose directives it reads: its own,
-     * and the roots of the components directly inside it, whose tags it wrote
-     * (the rule bindings follow, _bindingScopeElement). A nested component's
-     * inside is that component's, and its own root is its owner's unless it
-     * is top-level; an update still visits it for its root: block. Cleanup
-     * passes no component and reaches every element.
+     * Shared traversal for the process and cleanup directive operations (an
+     * update needs none: it goes by the elements the component already runs a
+     * directive on). Given the component, only the elements whose directives
+     * it reads: its own, and the roots of the components directly inside it,
+     * whose tags it wrote (the rule bindings follow, _bindingScopeElement). A
+     * nested component's inside is that component's, and its own root is its
+     * owner's unless it is top-level. Cleanup passes no component and reaches
+     * every element.
      * @private
      */
-    _forEachDirectiveElement(rootElement, callback, component, updating) {
+    _forEachDirectiveElement(rootElement, callback, component) {
         if (this._customDirectives.size === 0) return;
         const own = component && component.element;
         // Document order: a skipped element's descendants follow it.
@@ -264,7 +265,7 @@ export const DirectiveSystemMethods = {
                 }
                 if (this._hasAttr(element, 'component')) {
                     if (element !== own) skip = element;
-                    if (!(updating && element === own) && this._bindingScopeElement(element) !== own) continue;
+                    if (this._bindingScopeElement(element) !== own) continue;
                 }
             }
             callback(element);
@@ -284,10 +285,6 @@ export const DirectiveSystemMethods = {
         const entries = this._directiveContexts.get(el);
         if (entries) for (const data of entries.values()) if (data.context.component === component) return true;
         return false;
-    },
-    /** @private */
-    _updateCustomDirectivesInSubtree(rootElement, component, changedPath) {
-        this._forEachDirectiveElement(rootElement, el => this._updateCustomDirectives(el, component, changedPath), component, true);
     },
     /**
      * A destroyed component's root still in the page keeps the directives

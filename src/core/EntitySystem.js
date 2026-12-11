@@ -552,6 +552,10 @@ export const EntitySystemMethods = {
      * a store change can move a dependent's COMPUTEDS, and children may
      * receive those computeds as props (the passthrough pattern), so both
      * sweeps must cascade to children through the same code.
+     *
+     * A child whose prop changed has its update hooks run: beforeUpdate
+     * ahead of its bindings, onUpdate scheduled for after. Returns true when
+     * it defines one and they ran.
      * @private
      */
     _refreshChildProps(childInstance, propsChangeInfo, seen) {
@@ -573,6 +577,7 @@ export const EntitySystemMethods = {
         // Props changed - invalidate props-dependent computeds so they
         // recalculate (props access is untracked). Core props reactivity,
         // not list-specific — ships in every tier incl. nano.
+        const hooksRan = this._runOutsideUpdateHooks(childInstance);
         this._updatePropsBindingsForComponent(childInstance);
 
         // If the child lacks an effect (e.g., batch didn't flush), create one now.
@@ -616,6 +621,7 @@ export const EntitySystemMethods = {
                 if (__DEV__) console.error(`[WF] Error in onPropsChange for ${childInstance.name}:`, error);
             }
         }
+        return hooksRan;
     },
 
     /**
@@ -711,6 +717,8 @@ export const EntitySystemMethods = {
         // === SHARED: Notify all dependent entities ===
         // This ensures stores/plugins notify their dependent components
         const dependents = this._getEntityDependents(entityId);
+        // The dependents whose update hooks this write has run.
+        let hooked = null;
         dependents.forEach(componentId => {
             const dependentInstance = this.componentInstances.get(componentId);
             if (!dependentInstance || !dependentInstance.stateManager) {
@@ -732,8 +740,9 @@ export const EntitySystemMethods = {
             // changed entity ($store.path props). A component takes the full
             // follow-up, as a child does on a parent change: a new value
             // repaints its bindings, computeds and props lists.
+            let hooksRan = false;
             if (dependentInstance.isVirtual) this._updateComponentProps(dependentInstance);
-            else this._refreshChildProps(dependentInstance, { parentPath: path, newValue, oldValue, viaEntity: entityId });
+            else hooksRan = this._refreshChildProps(dependentInstance, { parentPath: path, newValue, oldValue, viaEntity: entityId });
 
             // A store change can move this dependent's COMPUTEDS, and its
             // children may receive those computeds as props (the passthrough
@@ -755,6 +764,13 @@ export const EntitySystemMethods = {
             // mutations to paths it actually reads. Unprovable cases fall
             // back to blanket invalidation (see _entityPathAffectsDependent).
             const pathRelevant = this._entityPathAffectsDependent(dependentInstance, entityId, path);
+
+            // The dependent's bindings follow this write in the coming
+            // flush, so its DOM still shows the old value here: the point
+            // its beforeUpdate is for.
+            if (hooksRan || (pathRelevant && this._runOutsideUpdateHooks(dependentInstance))) {
+                (hooked || (hooked = new Set())).add(componentId);
+            }
 
             // ReactiveGraph wakes exactly the affected computeds via the graph
             // edges a computed's store reads form, so no eager dependent sweep
@@ -808,6 +824,31 @@ export const EntitySystemMethods = {
             }
         });
 
+        // Components that read this entity through another one: a store
+        // whose computed reads it, and whatever reads that store in turn.
+        // The sweep above does nothing for them, and the graph brings their
+        // bindings up to date in the coming flush, so their update hooks
+        // run here, each component once for this write. Every reader found
+        // this way is told, whether or not the value it shows moved, as a
+        // direct reader is. Skipped when no component defines a hook.
+        if (this._updateHookDefs !== 0 && dependents.size !== 0) {
+            const seen = new Set(dependents);
+            seen.add(entityId);
+            const pending = Array.from(dependents);
+            while (pending.length !== 0) {
+                const beyond = this._entityDependents.get(pending.pop());
+                if (beyond) beyond.forEach((readerId) => {
+                    if (seen.has(readerId)) return;
+                    seen.add(readerId);
+                    pending.push(readerId);
+                    const reader = this.componentInstances.get(readerId);
+                    if (reader && this._runOutsideUpdateHooks(reader)) {
+                        (hooked || (hooked = new Set())).add(readerId);
+                    }
+                });
+            }
+        }
+
         // === STORE-ONLY: Notify path subscribers (subscribe: {} feature) ===
         // Call onStoreUpdate() on components that declared subscribe: { storeName: ['path'] }
         if (!isComponent && instance.name && this.storeManager) {
@@ -820,7 +861,22 @@ export const EntitySystemMethods = {
 
             // Fast check using V8-optimized flag
             if (this.storeManager.hasPathSubscribers(storeName)) {
-                const subscribers = this.storeManager.getPathSubscribers(storeName, path);
+                const byPath = this.storeManager.getPathSubscriberMap(storeName);
+                let subscribers = this.storeManager.getPathSubscribers(storeName, path);
+
+                // Subscribers above the changed path hear it too, as a watcher
+                // and subscribe() do: 'items' hears items.length (a push) and
+                // items.0.id. Each is told the path that changed, once: the
+                // two sets are joined in a copy.
+                let joined = null;
+                for (let at = path.lastIndexOf('.'); at > 0; at = path.lastIndexOf('.', at - 1)) {
+                    const above = byPath && byPath.get(path.slice(0, at));
+                    if (above && above.size > 0) {
+                        joined = joined || new Set(subscribers);
+                        above.forEach((subscriber) => joined.add(subscriber));
+                    }
+                }
+                if (joined) subscribers = joined;
 
                 if (subscribers && subscribers.size > 0) {
                     this._dispatchPathSubscribers(storeName, path, newValue, oldValue, subscribers);
@@ -838,7 +894,6 @@ export const EntitySystemMethods = {
 
                 // Subscribers below a replaced object: obj = {...} with a
                 // subscription on obj.a, each told about its own path.
-                const byPath = this.storeManager.getPathSubscriberMap(storeName);
                 const below = byPath && changedBelow(byPath.keys(), path, newValue, oldValue);
                 if (below) {
                     for (const [childPath, childNew, childOld] of below) {
@@ -863,6 +918,12 @@ export const EntitySystemMethods = {
                 // Force re-render of the component's lists that use external()
                 const dependentInstance = this.componentInstances.get(componentId);
                 if (dependentInstance && dependentInstance.element) {
+                    // A reader whose update hooks the sweep above ran has
+                    // had them; one that reads itself has them from its own
+                    // write.
+                    if (componentId !== entityId && !(hooked && hooked.has(componentId))) {
+                        this._runOutsideUpdateHooks(dependentInstance);
+                    }
                     // Effect-backed components: effects re-run automatically when external() deps change.
                     // Without lists the walk below finds nothing to refresh.
                     if (__FEATURE_LISTS__ && !dependentInstance._renderEffect) {
@@ -936,7 +997,9 @@ export const EntitySystemMethods = {
             // Trigger beforeUpdate lifecycle hook
             instance._lastChangeInfo = changeInfo;
             if (this._triggerHook) this._triggerHook('component:beforeUpdate', instance, changeInfo);
-            this._callBeforeUpdateHook(instance);
+            // A row write may have run the hook already (_beforeRowWrite).
+            if (__FEATURE_LISTS__) this._beforeUpdateOnce(instance);
+            else this._callBeforeUpdateHook(instance);
 
             // Handle DOM updates (bindings, contexts, path tracking)
             this._handleComponentDOMUpdates(instance, path, newValue, oldValue);
@@ -1336,18 +1399,15 @@ export const EntitySystemMethods = {
         // effect-driven, so the path-string conditional iteration that used to live
         // here is gone; every component carries a render effect.
 
-        // Update custom directives (only when plugin system is available)
-        if (this._customDirectives && this._customDirectives.size > 0 && instance.element) {
-            this._updateCustomDirectivesInSubtree(instance.element, instance, path);
-            // Content the component's portals moved is still its own.
-            const portals = __FEATURE_PORTALS__ && this._activePortals && this._activePortals.get(instance.id);
-            if (portals) {
-                for (const record of portals) {
-                    for (const el of record.content) {
-                        this._updateCustomDirectivesInSubtree(el, instance, path);
-                    }
-                }
-            }
+        // Update the custom directives this component runs. It keeps the
+        // elements it runs one on (_directiveEls, added to when a directive
+        // starts and taken from when it is cleaned up), wherever they are
+        // now: in its markup, on a child's root, in content its portal moved.
+        // Only those are visited, so a write costs nothing for a component
+        // with no directive, and nothing for the rest of its subtree.
+        const directiveEls = instance._directiveEls;
+        if (directiveEls && directiveEls.size > 0 && this._updateCustomDirectives) {
+            for (const el of directiveEls) this._updateCustomDirectives(el, instance, path);
         }
     },
     /**
@@ -1415,24 +1475,9 @@ export const EntitySystemMethods = {
             }
         }
 
-        // Check for array index changes
-        // e.g., if path is 'tasks.0.completed', notify watchers for 'tasks'
-        if (/\.\d+($|\.)/.test(path))
-        {
-            const arrayPath = path.replace(/\.\d+($|\.).*/, '');
-
-            if (instance._watcherHandlers.has(arrayPath))
-            {
-                try
-                {
-                    const arrayValue = instance.stateManager.getValue(arrayPath);
-                    instance._watcherHandlers.get(arrayPath)(arrayValue, arrayValue, path);
-                } catch (error)
-                {
-                    this._handleError(`Error in array watcher for ${arrayPath}`, error, instance);
-                }
-            }
-        }
+        // A write inside an array entry ('tasks.0.completed') reaches the
+        // array's watcher ('tasks') through the walk above, as every path
+        // above the write does, once each.
 
         // Check for wildcard watchers
         if (instance._watcherHandlers.has('*'))

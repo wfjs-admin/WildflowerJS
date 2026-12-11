@@ -256,14 +256,15 @@ export const wfYield = (() => {
  * Every code that can fire needs an entry on that page — it is the surface
  * the printed docs URL points at.
  */
-// The two codes the reactive graph's facade (entity-handle.js) raises, hoisted
+// The codes the reactive graph's facade (entity-handle.js) raises, hoisted
 // out of the table so a headless bundle of the graph (the thread extension's
-// worker half) imports these two definitions and not the whole registry: any
+// worker half) imports these definitions and not the whole registry: any
 // import of the table ships every code in it. The entries below point at
 // these same objects; the ledger check reads codes textually and sees them
 // either way.
 export const WF_ERR_CIRCULAR_DEPENDENCY = { code: 'WF-202', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Circular dependency detected' }) };
 export const WF_ERR_HOT_LOOP_FACADE_READS = { code: 'WF-216', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A state property is read thousands of times per frame through the reactive facade (sustained hot loop)' }) };
+export const WF_ERR_WATCHER_LOOP = { code: 'WF-240', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A watcher on a computed keeps triggering itself' }) };
 
 // The table is two objects. WF_ERRORS_PROD holds the entries production code
 // raises; WF_ERRORS_DEV_ONLY holds the rest, which only __DEV__-folded
@@ -350,6 +351,7 @@ const WF_ERRORS_DEV_ONLY = {
     ITEM_COMPUTED_THIS_MISS: { code: 'WF-214', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Zero-arg computed referenced in a list row reads a property via `this` that is undefined on the component but present on the list item; item-level computeds receive the item as their first argument' }) },
     DUPLICATE_REGISTRATION_CONFLICT: { code: 'WF-215', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A component or store is being re-registered under a name that already exists with a DIFFERENT definition; the new definition is ignored and the original is kept. Unregister the existing one first (wildflower.unregister(name)) or use a distinct name' }) },
     HOT_LOOP_FACADE_READS: WF_ERR_HOT_LOOP_FACADE_READS,
+    WATCHER_LOOP: WF_ERR_WATCHER_LOOP,
     COMPUTED_WRITE_IN_EVAL: { code: 'WF-217', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Computed wrote to reactive state during its own evaluation' }) },
     NAME_COLLISION: { code: 'WF-218', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'The same name is defined in more than one definition bucket' }) },
     DEFINITION_KEY_IGNORED: { code: 'WF-219', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Definition key is not part of the contract and was ignored' }) },
@@ -389,6 +391,7 @@ const WF_ERRORS_DEV_ONLY = {
     POOL_DECLARED_NO_CONTAINER: { code: 'WF-416', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A pool declared in a component\'s pools block has no data-pool container, so there is no handle for it' }) },
     POOL_KEY_MISMATCH: { code: 'WF-417', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A pool\'s data-key attribute and the key in its pools block disagree; data-key is used' }) },
     POOL_KEY_INVALID: { code: 'WF-418', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A pool\'s key in its pools block is not a non-empty string, so it is ignored' }) },
+    LIST_DUPLICATE_KEY: { code: 'WF-419', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Two items in a list have the same key' }) },
 
     // Binding errors (500-599)
     BINDING_EVAL_ERROR: { code: 'WF-501', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error evaluating binding expression' }) },
@@ -418,6 +421,7 @@ const WF_ERRORS_DEV_ONLY = {
     ROOT_BLOCK_CONFLICT: { code: 'WF-520', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A component\'s tag and its root: block set the same attribute, style property or directive; the tag\'s value is used' }) },
     ROOT_BINDING_CHILD_SCOPE: { code: 'WF-521', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding on a nested component\'s root element reads the component around it, and names a value only the nested component has' }) },
     BINDING_METHOD: { code: 'WF-522', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding names a component method, calls a computed, or shows a function; bindings read state and computeds' }) },
+    PROP_PATH_ROW_FIELD: { code: 'WF-523', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A data-prop path on a component in a list row is read from the parent, and the row has a field with that name too' }) },
 
     // Action/event errors (600-699)
     ACTION_HANDLER_ERROR: { code: 'WF-601', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error in action handler' }) },

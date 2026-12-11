@@ -186,10 +186,21 @@ const RenderingCoreDevMethods = {
                 return true;
             };
 
+            // An element inside a list's rows reads the row, so the
+            // component's state cannot judge its bindings. Rows sent by the
+            // server are in the DOM when this check runs.
+            const readsRow = (el) => {
+                for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+                    if (this._hasAttr(parent, 'list')) return true;
+                    if (parent === componentElement) break;
+                }
+                return false;
+            };
+
             // Validate data-render bindings
             const renderElements = componentElement.querySelectorAll(this._attrSelector('render'));
             renderElements.forEach(el => {
-                if (!isOwnedByThisComponent(el)) return;
+                if (!isOwnedByThisComponent(el) || readsRow(el)) return;
                 const path = this._getAttr(el, 'render');
                 if (path) {
                     this._validateBindingPath(path, stateKeys, componentName, 'data-render', state, names);
@@ -199,7 +210,7 @@ const RenderingCoreDevMethods = {
             // Validate data-bind-class expressions
             const classBindingElements = componentElement.querySelectorAll(this._attrSelector('bind-class'));
             classBindingElements.forEach(el => {
-                if (!isOwnedByThisComponent(el)) return;
+                if (!isOwnedByThisComponent(el) || readsRow(el)) return;
                 if (__FEATURE_QUERY__ && el._wfRecordQuery) return;   // reads the row; see the collection loop
                 const expression = this._getAttr(el, 'bind-class');
                 if (expression) {
@@ -210,7 +221,7 @@ const RenderingCoreDevMethods = {
             // Validate data-bind-style expressions
             const styleBindingElements = componentElement.querySelectorAll(this._attrSelector('bind-style'));
             styleBindingElements.forEach(el => {
-                if (!isOwnedByThisComponent(el)) return;
+                if (!isOwnedByThisComponent(el) || readsRow(el)) return;
                 if (__FEATURE_QUERY__ && el._wfRecordQuery) return;   // reads the row; see the collection loop
                 const expression = this._getAttr(el, 'bind-style');
                 if (expression) {
@@ -263,25 +274,37 @@ const RenderingCoreDevMethods = {
             }
         }
 
-        // A $name no store, query, plugin, or component answers to, once
-        // the page has had time to register everything.
-        if (names.entities.size) {
-            setTimeout(() => {
-                if (!this.componentInstances.has(componentId) || !componentElement || !componentElement.isConnected) return;
-                for (const [entity, binding] of names.entities) {
-                    if (this._externalFindTarget(entity) || (this._pluginStates && this._pluginStates.has(entity))) continue;
-                    const stores = this.storeManager && this.storeManager._virtualComponents
-                        ? Array.from(this.storeManager._virtualComponents.values(), store => String(store.name).replace(/^store-/, ''))
-                        : [];
-                    const similar = this._findSimilarPropertyNames(entity, stores);
-                    wfError(WF_ERRORS.BINDING_VALIDATION, {
-                        warn: true,
-                        context: `${binding} in component "${componentName}" reads $${entity}, and no store, query, plugin, or component has that name after the page settled. The binding stays empty`,
-                        suggestion: `${similar.length ? `Did you mean $${similar[0]}? ` : ''}Stores registered: ${stores.join(', ') || '(none)'}. If "${entity}" is registered later by design, ignore this note.`
-                    });
-                }
-            }, this._devPropsSettleMs ?? 1500);
-        }
+        if (names.entities.size) this._checkEntityNamesWhenSettled(componentId, componentName, names.entities);
+    },
+    /**
+     * Report a $name no store, query, plugin, or component answers to, once
+     * the page has had time to register everything. The waiting timer is made
+     * here, in a scope that holds the component's id and no part of the
+     * component, so a component removed in the meantime can be collected.
+     * @param {string} componentId
+     * @param {string} componentName
+     * @param {Map<string, string>} entities - each $name with the first binding that reads it
+     * @private
+     */
+    _checkEntityNamesWhenSettled(componentId, componentName, entities) {
+        if (!__DEV__) return;
+        setTimeout(() => {
+            const instance = this.componentInstances.get(componentId);
+            const element = instance && instance.element;
+            if (!element || !element.isConnected) return;
+            for (const [entity, binding] of entities) {
+                if (this._externalFindTarget(entity) || (this._pluginStates && this._pluginStates.has(entity))) continue;
+                const stores = this.storeManager && this.storeManager._virtualComponents
+                    ? Array.from(this.storeManager._virtualComponents.values(), store => String(store.name).replace(/^store-/, ''))
+                    : [];
+                const similar = this._findSimilarPropertyNames(entity, stores);
+                wfError(WF_ERRORS.BINDING_VALIDATION, {
+                    warn: true,
+                    context: `${binding} in component "${componentName}" reads $${entity}, and no store, query, plugin, or component has that name after the page settled. The binding stays empty`,
+                    suggestion: `${similar.length ? `Did you mean $${similar[0]}? ` : ''}Stores registered: ${stores.join(', ') || '(none)'}. If "${entity}" is registered later by design, ignore this note.`
+                });
+            }
+        }, this._devPropsSettleMs ?? 1500);
     },
     /**
      * Record each $name a binding reads, for the settled-page check.
