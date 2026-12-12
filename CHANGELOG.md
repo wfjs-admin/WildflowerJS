@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.5.11] - UNRELEASED (queued; set the date at release)
+
+### Fixed
+- [A nested object in a server-rendered component keeps the fields the page does not bind](https://www.wildflowerjs.com/changelog.html#ssr-nested-state-fields)
+
+
 ## [1.5.10] - 2026-12-11
 
 ### Added
