@@ -116,6 +116,18 @@ describeIfSSR('SSR: nested state keeps its declared fields', () => {
         expect(inst.state.editing).toEqual({ open: false, id: 5, name: 'Ada', email: '' })
     })
 
+    it('a data-seed object with nothing bound keeps the declared fields it does not give', async () => {
+        const inst = await mount('nested-seed-unbound', {
+            state: { filters: { status: 'all', tag: 'x' } },
+        }, `
+            <div data-component="nested-seed-unbound" data-ssr="true" data-seed='{"filters":{"status":"open"}}'>
+                <p>Filters</p>
+            </div>
+        `)
+
+        expect(inst.state.filters).toEqual({ status: 'open', tag: 'x' })
+    })
+
     it('a data-seed value wins over the page for the same nested field', async () => {
         const inst = await mount('nested-seed-wins', {
             state: { stats: { count: 0, label: '' } },

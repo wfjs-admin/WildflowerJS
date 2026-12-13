@@ -1075,6 +1075,27 @@ export function mergeData(target) {
     return target;
 }
 
+const isPlainObject = (v) => {
+    const p = v !== null && typeof v === 'object' && Object.getPrototypeOf(v);
+    return p === Object.prototype || p === null;
+};
+
+/**
+ * mergeData one level at a time: where `target` and `src` both hold a plain
+ * object, `target` gets a copy of its object with `src`'s fields merged in the
+ * same way, so a nested object keeps the fields `src` does not carry. Arrays
+ * and every other value are replaced. Writes into `target` itself and never
+ * into an object nested in it, which may be shared (a definition's state).
+ * An own `__proto__` key in `src` is skipped, as mergeData skips it.
+ */
+export function mergeNested(target, src) {
+    for (const k of Object.keys(src)) {
+        if (k === '__proto__') continue;
+        target[k] = isPlainObject(target[k]) && isPlainObject(src[k]) ? mergeNested({ ...target[k] }, src[k]) : src[k];
+    }
+    return target;
+}
+
 /**
  * A list element's template identity: '|' plus a short hash of its own
  * template markup, or '' when it carries no template. The list template cache

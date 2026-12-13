@@ -167,28 +167,7 @@ export const SSRPhase = {
  */
 
 import { ssrAdoptedElements, ssrAllowActionsElements, boundActionsCache } from '../core/DomMetadata.js';
-import { pathResolver, mergeData } from '../core/wfUtils.js';
-
-const isPlainObject = (v) => {
-    const p = v !== null && typeof v === 'object' && Object.getPrototypeOf(v);
-    return p === Object.prototype || p === null;
-};
-
-/**
- * `{ ...base, ...over }`, one level at a time: where both sides hold a plain
- * object, the result merges the two, so a nested object keeps the fields
- * `over` does not carry. Arrays and every other value are replaced. Returns
- * new objects and never writes into `base`, which a definition's instances
- * share. An own `__proto__` key in `over` is skipped, as mergeData skips it.
- */
-function mergeNested(base, over) {
-    const out = { ...base };
-    for (const k of Object.keys(over)) {
-        if (k === '__proto__') continue;
-        out[k] = isPlainObject(out[k]) && isPlainObject(over[k]) ? mergeNested(out[k], over[k]) : over[k];
-    }
-    return out;
-}
+import { pathResolver, mergeNested } from '../core/wfUtils.js';
 
 export class SSRManager {
     constructor(wildflower) {
@@ -429,7 +408,7 @@ export class SSRManager {
         // the declared fields the page does not show.
         const enhanced = {
             ...originalDefinition,
-            state: mergeNested(originalDefinition.state || {}, parsedState),
+            state: mergeNested({ ...originalDefinition.state }, parsedState),
             _ssrPhase: this.getPhase(element),
             _ssrElement: element
         };
@@ -952,10 +931,11 @@ export class SSRManager {
                 else pathResolver.set(itemState, ownList, rows);
             }
 
-            // data-seed on the item root: unrendered item fields (ids, flags).
+            // data-seed on the item root: unrendered item fields (ids, flags),
+            // field by field in a nested object.
             const itemSeed = this._readSeedAttribute(itemEl);
             if (itemSeed) {
-                mergeData(itemState, itemSeed);
+                mergeNested(itemState, itemSeed);
                 for (const name in itemSeed) seeded.add(name);
             }
 

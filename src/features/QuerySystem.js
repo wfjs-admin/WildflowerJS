@@ -19,7 +19,7 @@
  *   hard/transient error split.
  */
 
-import { QUERY_ENGINE_WRITE, WF_ERRORS, wfError, mergeData, wfLocalStorage, errorDocUrl } from '../core/wfUtils.js';
+import { QUERY_ENGINE_WRITE, WF_ERRORS, wfError, mergeData, mergeNested, wfLocalStorage, errorDocUrl } from '../core/wfUtils.js';
 import { toRaw as rgToRaw, isObserved as rgIsObserved } from '../state/reactive-graph/core.js';
 
 const QUERY_STATE = () => ({
@@ -1733,7 +1733,7 @@ export const QuerySystemMethods = {
                     : text);
             }
             const seed = readSeed(root);
-            if (seed) mergeData(into, seed);
+            if (seed) mergeNested(into, seed);
             return into;
         };
 
