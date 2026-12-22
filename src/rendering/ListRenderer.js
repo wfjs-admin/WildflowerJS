@@ -722,6 +722,74 @@ export const ListRendererMethods = {
 
     },
     /**
+     * Take a mounted list's container back after another library changed its
+     * children: a morph (Livewire, Turbo, idiomorph, LiveView, Datastar,
+     * Blazor) lays the server's markup over the rendered rows, template
+     * included, so the rows the renderer holds are gone or out of place. The
+     * renderer is disposed and the list mounted again. A query list in a
+     * server-rendered component adopts the rows now in the container as a new
+     * server render and keeps them as the same nodes, as at first load; any
+     * other list goes back to its template and renders from state. The rows it
+     * discards, and those the morph already took out, leave with their
+     * components and nested lists, as a clear's rows do.
+     * @param {HTMLElement} el - The list container
+     * @param {Element[]} [gone] - Rows the morph removed from the container
+     * @private
+     */
+    _retakeList(el, gone) {
+        const host = el.isConnected ? this._getComponentElement(el) : null;
+        const instance = host && this.componentInstances.get(host.dataset.componentId);
+        // Disposing a list takes only its rows' effects.
+        const release = (rows) => {
+            for (const row of rows) {
+                const ids = [];
+                if (row.dataset && row.dataset.componentId) ids.push(row.dataset.componentId);
+                row.querySelectorAll('[data-component-id]').forEach((n) => ids.push(n.dataset.componentId));
+                for (const id of ids) this._destroyComponentQuiet(id);
+                this._disposeNestedListsInItem(row, instance);
+            }
+        };
+        // Even a nested list that left with an outer list's rows lets go of
+        // the rows the morph took out of it.
+        if (gone) release(gone);
+        if (!el.isConnected || !el._listContext) return;
+        const path = this._getAttr(el, 'list');
+        if (!instance || !path) return;
+        if (el._disposeMapArray) {
+            try { el._disposeMapArray(); } catch (e) { /* already gone */ }
+            el._disposeMapArray = null;
+        }
+        el._mapArrayInitialized = false;
+        el._initialRenderDone = false;
+        el._lastDataFingerprint = undefined;
+        el._ssrAdoptedByKey = undefined;
+        let templates = [...el.querySelectorAll(':scope > template')];
+        if (__FEATURE_QUERY__ && __FEATURE_SSR__ && el._wfQueryBound && templates.length > 0
+            && el.closest(this._attrSelector('ssr', 'true'))) {
+            const controller = this._queryControllers && this._queryControllers.get(this._getAttr(el, 'query'));
+            if (controller) this._queryAdoptSSRContent(controller, el, true, instance, true);
+            // The adopted rows reached the store, and the list mounted again
+            // from them, taking the rows over by key.
+            if (el._mapArrayInitialized) return;
+        }
+        if (!el._ssrAdoptedByKey) {
+            release([...el.children].filter((child) => child.tagName !== 'TEMPLATE'));
+            if (templates.length === 0) {
+                const one = storedTemplateCache.get(el);
+                templates = one ? [one] : (storedTemplatesCache.get(el) || []);
+            }
+            el.replaceChildren(...templates);
+        }
+        // The templates the renderer puts back are its own, not another
+        // library's change.
+        el._wfOwnTemplates = templates;
+        // Mounted and rendered from its data directly: a list adopted from
+        // server rows was diffed against them (_ssrListDiff), and those rows
+        // are gone; from here it is a rendered list like any other.
+        const context = this.mountList(el, path, instance);
+        if (context) this._renderList(el, this._resolveListSourceData(path, instance), context, instance);
+    },
+    /**
      * Main list rendering orchestrator - initializes mapArray for reactive list rendering.
      *
      * This function is the core entry point for all list rendering operations.
@@ -768,18 +836,26 @@ export const ListRendererMethods = {
                 this._templateCache.templateNames.delete(cacheKey);
                 this._templateCache.templateNames.delete(legacyKey);
             }
-            // Clear existing items to force full re-render
+            // Clear existing items to force full re-render, their components
+            // and nested lists with them, as a clear's rows.
+            const oldRows = [...element.children].filter((child) => child.tagName !== 'TEMPLATE');
+            if (oldRows.length > 0) {
+                this._batchCleanupListItemsWithNestedComponents(oldRows, true);
+                for (const row of oldRows) this._disposeNestedListsInItem(row, instance);
+            }
             // Restore stored template(s) so _renderListWithMapArray can re-extract
             element.innerHTML = '';
+            const own = element._wfOwnTemplates = [];
             const storedTemplate = storedTemplateCache.get(element);
             if (storedTemplate) {
                 element.appendChild(storedTemplate);
+                own.push(storedTemplate);
                 storedTemplateCache.delete(element);
             }
             // Restore polymorphic templates
             const storedTemplates = storedTemplatesCache.get(element);
             if (storedTemplates) {
-                for (const t of storedTemplates) element.appendChild(t);
+                for (const t of storedTemplates) { element.appendChild(t); own.push(t); }
                 storedTemplatesCache.delete(element);
             }
             delete element._forceTemplateRerender;
@@ -1117,6 +1193,9 @@ export const ListRendererMethods = {
             ssrAdoptedSweepSkip = new Set(element._ssrAdoptedByKey.values());
             if (!isPolymorphic) ssrPlace = { last: null };
         }
+        // Whether this list took over server rows: only those can be waiting
+        // for a store (_ssrRowMetadata).
+        const ssrRows = __FEATURE_SSR__ && ssrPlace !== null;
         // Adopted elements whose keys are gone from the data were not reused
         // by mapFn: remove them (their nested lists with them, as on a client
         // row's removal) and drop the map so later renders never consult it.
@@ -1614,7 +1693,8 @@ export const ListRendererMethods = {
                 // Polymorphic rows carry their own compiled metadata; a row
                 // without any metadata has nothing to apply (parity with the
                 // effect path's `if (effectMeta)` gate).
-                const md = (isPolymorphic && rowEl._compiledMetadata) || compiledMetadata;
+                const md = __FEATURE_SSR__ && ssrRows && rowEl._ssrLate ? self._ssrRowMetadata(rowEl, compiledMetadata)
+                    : (isPolymorphic && rowEl._compiledMetadata) || compiledMetadata;
                 if (!md) return;
                 const idx = rowEl._listIndex | 0;
                 const dataLen = element.children.length;
@@ -2291,15 +2371,26 @@ export const ListRendererMethods = {
             // arrays, initial bind, decor, contexts) runs identically on it,
             // repainting any stale server values from the current item.
             let itemEl = null;
+            let adoptedRow = false;
             if (__FEATURE_SSR__ && !isPolymorphic && element._ssrAdoptedByKey && element._ssrAdoptedByKey.size) {
                 // Key fallback mirrors _trySSRHydrationForMapArray exactly:
                 // keyless rows were mapped by index at hydration, so they must
                 // be looked up by index here or keyless lists never reuse.
-                const adoptKey = itemProxy && itemProxy[keyProp] !== undefined ? itemProxy[keyProp] : index;
-                const adopted = element._ssrAdoptedByKey.get(adoptKey);
+                let adoptKey = itemProxy && itemProxy[keyProp] !== undefined ? itemProxy[keyProp] : this._ssrIndexKey(index);
+                let adopted = element._ssrAdoptedByKey.get(adoptKey);
+                // A key the page showed as text ("1") is the same key read
+                // back as a number (1), and the reverse, as the server-row
+                // pairing matches keys. A position's key is never a number
+                // or a numeric string.
+                if (!adopted) {
+                    const other = typeof adoptKey === 'number' ? String(adoptKey)
+                        : typeof adoptKey === 'string' && adoptKey.trim() !== '' && !isNaN(adoptKey) ? Number(adoptKey) : undefined;
+                    if (other !== undefined && (adopted = element._ssrAdoptedByKey.get(other))) adoptKey = other;
+                }
                 if (adopted) {
                     element._ssrAdoptedByKey.delete(adoptKey);
                     itemEl = adopted;
+                    adoptedRow = true;
                 }
             }
 
@@ -2311,9 +2402,13 @@ export const ListRendererMethods = {
 
             if (!itemEl) return { element: null };
 
-            // Only clear display:none (from hidden templates), preserve intentional values like flex/grid
-            if (itemEl.style.display === 'none') itemEl.style.display = '';
-            itemEl.classList.remove('hidden');
+            // Only clear display:none (from hidden templates), preserve intentional values like flex/grid.
+            // A server row hidden by a data-show whose store is missing stays hidden.
+            const rowShowWaits = __FEATURE_SSR__ && adoptedRow && self._ssrRowWaits(itemEl, self._getAttr(itemEl, 'show'));
+            if (!rowShowWaits) {
+                if (itemEl.style.display === 'none') itemEl.style.display = '';
+                itemEl.classList.remove('hidden');
+            }
 
             // Strip data-cloak from the freshly cloned item (root + descendants).
             // The cached template (innerHTMLParts in TemplateSystem) already
@@ -2368,8 +2463,11 @@ export const ListRendererMethods = {
                 // Text + generic bindings; the decor sequence below owns every
                 // style/attr binding (evaluator coverage is total; see
                 // _applyRowDecor).
-                self._bindWithCompiledMetadata(itemEl, itemProxy, itemCompiledMetadata, context, index, context);
-                self._applyRowDecor(itemEl, itemProxy, itemCompiledMetadata, index, data?.length || 0,
+                self._bindWithCompiledMetadata(itemEl, itemProxy,
+                    __FEATURE_SSR__ && adoptedRow ? self._ssrRowMetadata(itemEl, itemCompiledMetadata) : itemCompiledMetadata,
+                    context, index, context);
+                self._applyRowDecor(itemEl, itemProxy,
+                    __FEATURE_SSR__ && adoptedRow ? itemEl._compiledMetadata : itemCompiledMetadata, index, data?.length || 0,
                     componentState, instance, context);
             }
 
@@ -2381,7 +2479,7 @@ export const ListRendererMethods = {
             // come back empty).
             const rb = itemCompiledMetadata && itemCompiledMetadata.rootBindings;
             if (!rb || rb.hasModel || rb.hasShow) {
-                const ds = { model: self._getAttr(itemEl, 'model'), show: self._getAttr(itemEl, 'show') };
+                const ds = { model: self._getAttr(itemEl, 'model'), show: rowShowWaits ? null : self._getAttr(itemEl, 'show') };
                 const rootContext = itemCompiledMetadata ? { ...context, componentInstance: instance, listLength: data?.length || 0 } : context;
                 self._bindRootElementModelShow(itemEl, itemProxy, ds, index, rootContext);
             }
@@ -3161,8 +3259,11 @@ export const ListRendererMethods = {
                         // Text + generic bindings, then the shared decor
                         // sequence (same composition as mapFn initial render and
                         // the computed dispatcher's applyRowFull).
-                        self._bindWithCompiledMetadata(itemEl, newItemProxy, compiledMetadata, context, index, context);
-                        self._applyRowDecor(itemEl, newItemProxy, compiledMetadata, index, listLength,
+                        self._bindWithCompiledMetadata(itemEl, newItemProxy,
+                            __FEATURE_SSR__ && ssrRows && itemEl._ssrLate ? self._ssrRowMetadata(itemEl, compiledMetadata) : compiledMetadata,
+                            context, index, context);
+                        self._applyRowDecor(itemEl, newItemProxy,
+                            __FEATURE_SSR__ && ssrRows && itemEl._ssrLate ? itemEl._compiledMetadata : compiledMetadata, index, listLength,
                             componentState, instance, context);
                     }
                 },
@@ -3308,7 +3409,9 @@ export const ListRendererMethods = {
                                 for (let k = 0; k < keys.length; k++) merged[keys[k]] = itemProxy[keys[k]];
                             }
                         }
-                        self._applyClassBindingsToRow(row, itemProxy, idx, dataLen, classEvals, componentState, instance, context, merged);
+                        self._applyClassBindingsToRow(row, itemProxy, idx, dataLen,
+                            __FEATURE_SSR__ && ssrRows && row._ssrLate ? self._ssrRowMetadata(row, compiledMetadata).classEvaluators : classEvals,
+                            componentState, instance, context, merged);
                     };
 
                     // For each changed dep, find the items that reference the old and new values.
@@ -5064,8 +5167,8 @@ export const ListRendererMethods = {
             // component's root (a root's tag is read where it was written).
             this._processCustomDirectives(itemEl, instance);
             // Built once per directive set and prefix mode (the string depends
-            // on both: data-X and data-wf-X, or data-wf-X alone).
-            const exclusive = !!this.options.useWfPrefixOnly;
+            // on both: data-X and data-wf-X, or data-wf-X alone, per name).
+            const exclusive = this.options.useWfPrefixOnly ? true : String(this.options.wfPrefixNames);
             if (!this._customDirectivesSelector || this._customDirectivesSelectorExclusive !== exclusive) {
                 const dirNames = Array.from(this._customDirectives.keys());
                 this._customDirectivesSelector = dirNames

@@ -5,8 +5,9 @@
  * when it arrives by a path other than first-instance init: data-render
  * insertion, SSR adoption, late entity registration, slot expansion, and the
  * compiled fast path a SECOND instance of a component name takes. Where the
- * work is invisible the tests assert by count: requests, inits, copies. Cell
- * ids below follow the arrival-sweep matrix (2026-09-04).
+ * work is invisible the tests assert by count: requests, inits, copies. The
+ * ids in the titles (A1, B3a) name a cell: a binding type and a way of
+ * arriving.
  */
 
 import { describe, it, expect, beforeEach, afterEach, beforeAll } from 'vitest'
@@ -159,7 +160,8 @@ ssrSuite('A2: non-list bindings in an SSR-adopted component', () => {
         expect(container.querySelector('.cl').classList.contains('on')).toBe(true)
         expect(container.querySelector('.sh').style.display).not.toBe('none')
         expect(container.querySelector('.r')).not.toBeNull()
-        expect(container.querySelector('.h').innerHTML).toBe('<i>cli</i>')
+        expect(container.querySelector('.h').innerHTML).toBe('<b>srv</b>')
+        expect(comp.state.html).toBe('<b>srv</b>')
         expect(dirCalls.inits).toBe(1)
 
         // Then every binding follows state.

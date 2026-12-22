@@ -35,7 +35,7 @@ const ListItemBindingDevMethods = {
     /**
      * Dev-only differential oracle for _collectStandaloneExternalBindings.
      *
-     * Reproduces the pre-2026-08-24 selector-and-filter collection verbatim
+     * Collects the same bindings by selector and filter
      * (five whole-subtree queries, per-match parent-chain `isInsideList`) and
      * asserts the pruning walk retained the same elements in the same order,
      * per kind. Both run on identical DOM in the same tick, so any divergence
@@ -438,6 +438,7 @@ export const ListItemBindingMethods = {
             const rc = renderContexts[r];
             if (!rc || !rc.context || !rc.binding) continue;
             const b = rc.binding;
+            if (__FEATURE_SSR__ && rc.context._ownerItemEl?._ssrLate && this._ssrRowWaits(rc.context._ownerItemEl, b.path)) continue;
             let shouldRender;
             if (b.path && listContextVars.has(b.path)) {
                 let fv;
@@ -451,7 +452,7 @@ export const ListItemBindingMethods = {
             } else if ((computed && this._conditionalRefsComputed(b, computed))
                 // A token inside an expression (data-render="_index > 0"):
                 // resolved like any other expression, against this row's
-                // frame. Only the bare token used to be re-evaluated.
+                // frame.
                 || (b.isExpression && this._expressionUsesListContext(b.path))) {
                 const raw = this._resolveCompiledBinding(b, item, ctx);
                 shouldRender = b.negate ? !raw : Boolean(raw);
@@ -502,6 +503,8 @@ export const ListItemBindingMethods = {
         for (let i = 0; i < renderContexts.length; i++) {
             const rc = renderContexts[i];
             if (!rc || !rc.context || !rc.binding) continue;
+            // A server row's element stays while its condition's store is missing.
+            if (__FEATURE_SSR__ && rc.context._ownerItemEl?._ssrLate && this._ssrRowWaits(rc.context._ownerItemEl, rc.binding.path)) continue;
 
             // Resolve value using consolidated helper (same as shows/bindings)
             const rawValue = this._resolveCompiledBinding(rc.binding, item, ctx);
@@ -958,7 +961,7 @@ export const ListItemBindingMethods = {
         const hasExternalRef = (expr) => expr.includes('external(') || /\$[a-zA-Z]/.test(expr);
 
         // Check for nested lists and filter them out to prevent cross-contamination
-        const hasNestedLists = itemEl.querySelector('[data-list],[data-wf-list]') !== null;
+        const hasNestedLists = itemEl.querySelector(this._attrSelector('list')) !== null;
 
         // Find all text bindings that might contain external refs (excluding nested list elements)
         const textBindingsRaw = itemEl.querySelectorAll('[data-bind],[data-wf-bind]');
@@ -1061,7 +1064,7 @@ export const ListItemBindingMethods = {
         if (!instance.stateManager || !instance.stateManager._originalComputedFunctions) return;
 
         // Check for nested lists and filter them out to prevent cross-contamination
-        const hasNestedLists = itemEl.querySelector('[data-list],[data-wf-list]') !== null;
+        const hasNestedLists = itemEl.querySelector(this._attrSelector('list')) !== null;
 
         // Helper to check if a computed is item-level (has parameters)
         const isItemLevelComputed = (computedName) => {
@@ -1162,16 +1165,15 @@ export const ListItemBindingMethods = {
         const buckets = this._collectStandaloneExternalBindings(el);
 
         if (__DEV__) {
-            // Differential oracle: the pre-2026-08-24 selector-and-filter
-            // implementation kept verbatim, run alongside the pruning walk on
-            // identical DOM in the same tick. Divergence in membership OR order
-            // means the retained-set characterization the walk is built on is
-            // incomplete, which is the only thing that could make this change
-            // unsafe. Dev-only; stripped from production builds.
+            // Differential oracle: a selector-and-filter collection, run
+            // alongside the pruning walk on identical DOM in the same tick.
+            // Divergence in membership OR order means the retained set the
+            // walk is built on is incomplete. Dev-only; stripped from
+            // production builds.
             this._assertStandaloneCollectorsAgree(el, buckets);
         }
 
-        // Application order is load-bearing and unchanged: attr, root attr,
+        // Application order is load-bearing: attr, root attr,
         // bind, class, style, html. Collecting up front is only equivalent
         // because _executeFallbackBindHtml is the sole structure-mutating
         // application and runs last, so no earlier pass can alter what a later
@@ -1225,27 +1227,26 @@ export const ListItemBindingMethods = {
      * Collect the standalone (non-list-interior) external bindings under a
      * component root, one pre-order walk, five buckets in document order.
      *
-     * Replaces five whole-subtree querySelectorAll calls that matched every
-     * list row's bindings and then discarded them via a per-match parent-chain
-     * rescan — O(all DOM) per store write, which a 1,000-row list turned into
-     * ~113ns/row of pure waste (measured 2026-08-24).
+     * The walk prunes at each list, so a store write costs nothing per list
+     * row; a whole-subtree querySelectorAll would match every row's bindings
+     * only to discard them.
      *
-     * The retained set is defined exactly as the old filter defined it:
+     * The retained set:
      * descendants of `el` carrying the binding attribute, whose expression
      * references external state, and with no element STRICTLY BETWEEN the node
      * and `el` carrying a `list` attribute. Two consequences the walk must
      * honor, both load-bearing:
-     *   - A node is TESTED BEFORE its subtree is pruned. The old `isInsideList`
-     *     started at `element.parentElement`, so a list root that also carries
-     *     a binding (`<ul data-list="rows" data-bind-class="external(theme)">`)
-     *     was retained. Pruning before testing — what a TreeWalker with
-     *     FILTER_REJECT would do — silently stops refreshing it.
-     *   - The walk is seeded from `el.children`, never `el` itself, because the
-     *     old parent loop stopped AT `el` and so never consulted `el`'s own
-     *     list attribute. A component root that is itself a list still has its
-     *     descendants refreshed.
-     * `_getAttr` is used rather than an attribute selector so prefix-alias
-     * handling cannot drift from the old filter's. `.children` excludes
+     *   - A node is TESTED BEFORE its subtree is pruned. A list root that also
+     *     carries a binding
+     *     (`<ul data-list="rows" data-bind-class="external(theme)">`) is itself
+     *     retained: only its interior belongs to the list. Pruning before
+     *     testing — what a TreeWalker with FILTER_REJECT would do — silently
+     *     stops refreshing it.
+     *   - The walk is seeded from `el.children`, never `el` itself, so `el`'s
+     *     own list attribute is not consulted. A component root that is itself
+     *     a list has its descendants refreshed.
+     * `_getAttr` is used rather than an attribute selector so both attribute
+     * prefixes are read by the same rule as elsewhere. `.children` excludes
      * `<template>` content, matching querySelectorAll.
      * @private
      */

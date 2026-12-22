@@ -9,7 +9,7 @@
 
 // Import core dependencies
 import { StoreManager } from '../state/StoreManager.js';
-import { diagnosticLog, reportDiagnostic } from './wfUtils.js';
+import { diagnosticLog, reportDiagnostic, parseWfPrefix } from './wfUtils.js';
 // Script-tag globals (window.WF_ERRORS, wfError, ...): a side-effect import
 // here, so every tier keeps them and headless bundles of the graph do not.
 import './wfGlobals.js';
@@ -54,6 +54,7 @@ export class WildflowerJS
             autoInit: true,
             errorHandling: 'log', // 'log', 'throw', or 'silent'
             useWfPrefixOnly: false, // When true, only process data-wf-* attributes (ignore data-*)
+            wfPrefixNames: null, // A list of base names ('action'): only those are read as data-wf-* alone
             strictProps: false, // When true, throw on prop validation failures even in production
             subscribeTimeout: 5000, // Default timeout (ms) for waiting on subscribed stores
             forceCSPMode: false, // When true, always use CSP-safe expression evaluation
@@ -321,7 +322,7 @@ export class WildflowerJS
      */
     _getAttr(el, baseName) {
         // In exclusive mode, only check wf-prefixed attributes
-        if (this.options.useWfPrefixOnly) {
+        if (this._wfOnly(baseName)) {
             return el.getAttribute(`data-wf-${baseName}`);
         }
         // Default: the wf-prefixed version wins when present (explicit namespace
@@ -343,8 +344,20 @@ export class WildflowerJS
      */
     _wfBase(name) {
         if (name.startsWith('data-wf-')) return name.slice(8);
-        if (!this.options.useWfPrefixOnly && name.startsWith('data-')) return name.slice(5);
+        if (name.startsWith('data-') && !this._wfOnly(name.slice(5))) return name.slice(5);
         return null;
+    }
+
+    /**
+     * True when the base name is read only in its data-wf- form: every name
+     * in exclusive mode, or a name listed in options.wfPrefixNames.
+     * @param {string} baseName - Base attribute name (e.g., 'action')
+     * @returns {boolean}
+     * @private
+     */
+    _wfOnly(baseName) {
+        const names = this.options.wfPrefixNames;
+        return !!this.options.useWfPrefixOnly || (Array.isArray(names) && names.includes(baseName));
     }
 
     /**
@@ -365,7 +378,7 @@ export class WildflowerJS
      */
     _hasAttr(el, baseName) {
         // In exclusive mode, only check wf-prefixed attributes
-        if (this.options.useWfPrefixOnly) {
+        if (this._wfOnly(baseName)) {
             return el.hasAttribute(`data-wf-${baseName}`);
         }
         // Default: Check both
@@ -380,7 +393,7 @@ export class WildflowerJS
      * @private
      */
     _attrSelector(baseName, value) {
-        const exclusive = this.options.useWfPrefixOnly;
+        const exclusive = this._wfOnly(baseName);
         if (value !== undefined) {
             // In exclusive mode, only generate wf-prefixed selector
             return exclusive
@@ -390,8 +403,8 @@ export class WildflowerJS
         // Value-less selectors are cached per mode: some run per list row
         // (row removal, per-row closest lookups), where rebuilding the
         // string each call would cost more than the plain literal it replaces.
-        // Keyed by mode rather than cleared on change, so a direct write to
-        // options.useWfPrefixOnly stays correct.
+        // Keyed by the name's mode rather than cleared on change, so a direct
+        // write to options.useWfPrefixOnly or options.wfPrefixNames stays correct.
         const cache = exclusive
             ? (this._wfSelectorsExclusive || (this._wfSelectorsExclusive = new Map()))
             : (this._wfSelectorsDual || (this._wfSelectorsDual = new Map()));
@@ -405,22 +418,28 @@ export class WildflowerJS
 
     /**
      * Set the attribute prefix mode
-     * @param {boolean} exclusive - When true, only process data-wf-* attributes (ignore data-*)
-     *                              When false, process both data-* and data-wf-* (default)
+     * @param {boolean|string|string[]} mode - true: only process data-wf-* attributes (ignore data-*).
+     *                              false: process both data-* and data-wf-* (default).
+     *                              A list of base names (['action'], or 'action, model' as
+     *                              data-wf-prefix takes them): only those are read as
+     *                              data-wf-* alone; every other attribute works in both forms.
      *
-     * Use exclusive mode when integrating with third-party libraries that use
-     * data-action, data-bind, or other data-* attributes that conflict with WildflowerJS.
+     * Use it when integrating with third-party libraries that use data-action,
+     * data-bind, or other data-* attributes that conflict with WildflowerJS.
      *
      * @example
-     * // Enable exclusive mode to avoid conflicts with Bootstrap, Alpine, etc.
-     * wildflower.setWfPrefixMode(true);
-     *
-     * // Now use data-wf-* for WildflowerJS, data-* for third-party
-     * // <button data-action="bootstrapModal">Bootstrap</button>
+     * // Stimulus uses data-action: leave it to Stimulus, keep the rest plain
+     * wildflower.setWfPrefixMode(['action']);
+     * // <button data-action="click->menu#open">Stimulus</button>
      * // <button data-wf-action="myMethod">WildflowerJS</button>
+     *
+     * // Every attribute: data-wf-* only
+     * wildflower.setWfPrefixMode(true);
      */
-    setWfPrefixMode(exclusive) {
-        this.options.useWfPrefixOnly = !!exclusive;
+    setWfPrefixMode(mode) {
+        const prefix = parseWfPrefix(mode);
+        this.options.useWfPrefixOnly = prefix.only;
+        this.options.wfPrefixNames = prefix.names;
     }
 
     /**
@@ -496,6 +515,10 @@ export class WildflowerJS
         if (newOptions && typeof newOptions === 'object') {
             // Merge new options with existing
             Object.assign(this.options, newOptions);
+            // The same spellings as data-wf-prefix: an array or a string of names
+            if ('wfPrefixNames' in newOptions) {
+                this.options.wfPrefixNames = parseWfPrefix(newOptions.wfPrefixNames).names;
+            }
             // forceCSPMode must take effect at RUNTIME, not just land in the
             // options bag: every evaluation site reads the
             // _useCSPSafeEvaluation snapshot computed at construction, so

@@ -267,7 +267,7 @@ export const DomAbstractionMethods = {
     _collectElementsWithAttribute(instance, attribute, collection, datasetKey = null, altAttribute = null, altDatasetKey = null)
     {
         const {element, id: instanceId} = instance;
-        const exclusiveMode = this.options.useWfPrefixOnly;
+        const exclusiveMode = this._wfOnly(attribute.replace(/^data-(wf-)?/, ''));
 
         // If datasetKey isn't provided, derive it from the attribute name
         if (!datasetKey)

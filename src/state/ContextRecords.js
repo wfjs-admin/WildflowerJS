@@ -4,23 +4,25 @@ import { getContextMethod } from './ContextProxy.js';
 import { applyClass } from '../core/BindingWriters.js';
 
 // Attribute prefix helpers
-const _isStrict = () => window.wildflower?.options?.useWfPrefixOnly;
+// True when the name is read only as data-wf- (every name in exclusive mode,
+// or a name listed in options.wfPrefixNames)
+const _isStrict = (name) => !!window.wildflower?._wfOnly?.(name);
 
 function _cmGetAttr(el, name) {
     const val = el.getAttribute(`data-wf-${name}`);
     // If found, or if we are in strict mode, return the wf- value (even if null)
-    return (val !== null || _isStrict()) ? val : el.getAttribute(`data-${name}`);
+    return (val !== null || _isStrict(name)) ? val : el.getAttribute(`data-${name}`);
 }
 
 function _cmHasAttr(el, name) {
     const has = el.hasAttribute(`data-wf-${name}`);
     // If found, or if we are in strict mode, return the wf- result
-    return (has || _isStrict()) ? has : el.hasAttribute(`data-${name}`);
+    return (has || _isStrict(name)) ? has : el.hasAttribute(`data-${name}`);
 }
 
 function _cmAttrSelector(name, val) {
     // Build array of attributes to query based on mode
-    const attrs = _isStrict() ? [`data-wf-${name}`] : [`data-${name}`, `data-wf-${name}`];
+    const attrs = _isStrict(name) ? [`data-wf-${name}`] : [`data-${name}`, `data-wf-${name}`];
     // Map to selector strings and join
     return attrs.map(attr => val !== undefined ? `[${attr}="${val}"]` : `[${attr}]`).join(',');
 }
@@ -115,6 +117,8 @@ class RenderRecord
 
         // Clone the template (templateClone set by _processDataRenderElement in wildflowerJS.js)
         const newElement = this.templateClone.cloneNode(true);
+        // Bound here, below: the document observer leaves it alone.
+        newElement._wfInserted = true;
 
         // Insert the element at the placeholder position
         this.placeholder.parentNode.insertBefore(newElement, this.placeholder);
@@ -190,6 +194,73 @@ class RenderRecord
                 wildflower._processPortalsInSubtree(newElement, instance);
             }
         }
+    }
+
+    /**
+     * Bind markup another library put into the component (an htmx swap, a
+     * Turbo Frame or Stream, an Unpoly fragment, a Datastar patch) as the
+     * component's own: the steps an inserted section takes below, for an
+     * element already in place. Called on one of the records for all the
+     * pieces one batch put into this component: every piece is prepared (a
+     * data-query list in it transformed and, in a server-rendered component,
+     * adopted as a server render) before the render effect is rebuilt over
+     * the component, once, so no piece's bindings are collected before its
+     * query list is set apart.
+     * @param {RenderRecord[]} group - This component's records, this one included
+     * @private
+     */
+    _bindForeignMarkup(group)
+    {
+        const wildflower = this._wf;
+        const instance = this.componentInstance;
+        if (!wildflower || !instance) return;
+        const live = (record) => record.element && record.element.isConnected;
+        for (const record of group) {
+            if (!live(record)) continue;
+            // Markup let go earlier and put back is bound as new.
+            const root = record.element;
+            root._wfReleased = root._wfRenderHidden = false;
+            record._prepareInsertedSubtree(wildflower);
+            // The root's own data-render (the steps above take its descendants).
+            if (root.isConnected && _cmHasAttr(root, 'render')) {
+                const ctx = wildflower._processDataRenderElement(root, _cmGetAttr(root, 'render'), instance);
+                if (ctx) (instance._renderContexts || (instance._renderContexts = [])).push(ctx);
+            }
+        }
+        if (wildflower._disposeComponentRenderEffect && wildflower._createComponentRenderEffect) {
+            instance._renderToken = (instance._renderToken | 0) + 1;
+            this._pruneRenderContexts(instance);
+            instance._effectMeta = wildflower._collectComponentBindingMeta(instance);
+            wildflower._disposeComponentRenderEffect(instance);
+            wildflower._createComponentRenderEffect(instance);
+        }
+        const directives = wildflower._processCustomDirectivesInSubtree && wildflower._customDirectives && wildflower._customDirectives.size > 0;
+        for (const record of group) {
+            if (!live(record)) continue;
+            record._processInsertedElement(wildflower);
+            if (directives) wildflower._processCustomDirectivesInSubtree(record.element, instance);
+            if (__FEATURE_PORTALS__ && wildflower._processPortalsInSubtree) {
+                wildflower._processPortalsInSubtree(record.element, instance);
+            }
+        }
+    }
+
+    /**
+     * Let go of markup another library took out of the component: its render
+     * effect entries, lists, action listeners, nested components and
+     * directives, as a removed section's. The markup is marked let go, so
+     * the same nodes put back are bound as new whatever their lists still
+     * carry.
+     * @private
+     */
+    _releaseForeignMarkup()
+    {
+        const wildflower = this._wf;
+        if (!wildflower || !this.element) return;
+        if (wildflower._markHiddenRenderMetas) wildflower._markHiddenRenderMetas(this.componentInstance, this.element);
+        this._cleanupNestedContent(wildflower);
+        if (wildflower._cleanupCustomDirectivesInSubtree) wildflower._cleanupCustomDirectivesInSubtree(this.element);
+        this.element._wfReleased = true;
     }
 
     /**
@@ -435,7 +506,7 @@ class RenderRecord
             if (row && row._rowList) outsideRow = { item: row._itemData, index: row._listIndex, listContext: row._rowList };
         }
 
-        for (const {methodName, eventType} of actionDefs) {
+        for (const {methodName, eventType, args} of actionDefs) {
             if (methodName && getContextMethod(instance.context, methodName)) {
                 if (outside) {
                     wildflower._setupOutsideClickHandler(el, instance, methodName, outsideRow);
@@ -462,6 +533,8 @@ class RenderRecord
                 );
 
                 if (actionContext) {
+                    // Arguments written in the attribute (setStatus('active')).
+                    if (args && args.length > 0) actionContext.data.actionArgs = args;
                     const handler = (event) => {
                         wildflower._handleActionWithContext(actionContext, event);
                     };
@@ -469,12 +542,14 @@ class RenderRecord
                     el._wfActionBound = true;
 
                     // Store handler reference for cleanup
-                    const handlerKey = `action-${instance.id}-${methodName}-${eventType}-render-${Date.now()}`;
+                    // Unique per binding: destroy removes each listener by this key.
+                    const handlerKey = `action-${instance.id}-${methodName}-${eventType}-render-${wildflower._handlerKeySeq = (wildflower._handlerKeySeq || 0) + 1}`;
                     wildflower.eventHandlers.set(handlerKey, {
                         target: el,
                         event: eventType,
                         handler: handler,
-                        componentId: instance.id
+                        componentId: instance.id,
+                        bindingKey
                     });
                 }
             }
@@ -547,11 +622,15 @@ class RenderRecord
             _cmAttrSelector('render'),
             _cmAttrSelector('model')
         ].join(', ');
-        const allContextElements = this.element.querySelectorAll(cleanupSelector);
+        // The element itself too: a section, or markup another library swapped
+        // out whole, can be the action element.
+        const allContextElements = [...this.element.querySelectorAll(cleanupSelector)];
+        if (this.element.matches && this.element.matches(cleanupSelector)) allContextElements.push(this.element);
 
         allContextElements.forEach(el => {
             // Action records live on the element; clean up their DOM listeners
-            // here, keyed by target element.
+            // here, keyed by target element. The element no longer counts as
+            // bound, so the same node put back is bound again.
             if (el._actionContext && wildflower.eventHandlers) {
                 wildflower.eventHandlers.forEach((handler, key) => {
                     if (handler && handler.target === el) {
@@ -560,6 +639,7 @@ class RenderRecord
                     }
                 });
                 el._actionContext = null;
+                boundActionsCache.delete(el);
             }
             // No registry contexts to remove; bindings/conditionals are
             // effect-driven + element-local and GC with the removed element.

@@ -8,7 +8,7 @@
  */
 
 import { startTimelineRecording, stopTimelineRecording, getTimelineSnapshot } from '../state/TimelineRecorder.js';
-import { WF_ERRORS, wfError } from './wfUtils.js';
+import { WF_ERRORS, wfError, parseWfPrefix } from './wfUtils.js';
 
 // Read configuration from script tag before creating instance
 // Usage: <script src="wildflower.js" data-debug="true" data-error-handling="throw"></script>
@@ -40,9 +40,12 @@ if (typeof document !== 'undefined' && document.currentScript) {
         _scriptConfig.autoInit = script.getAttribute('data-auto-init') !== 'false';
     }
 
-    // Exclusive prefix mode: data-wf-prefix="true"
+    // Prefix mode: data-wf-prefix="true" for every attribute, or a list of
+    // base names (data-wf-prefix="action") read only in their data-wf- form
     if (script.hasAttribute('data-wf-prefix')) {
-        _scriptConfig.useWfPrefixOnly = script.getAttribute('data-wf-prefix') === 'true';
+        const prefix = parseWfPrefix(script.getAttribute('data-wf-prefix'));
+        _scriptConfig.useWfPrefixOnly = prefix.only;
+        if (prefix.names) _scriptConfig.wfPrefixNames = prefix.names;
     }
 
     // CSP-safe mode: data-csp-safe (bare attribute or ="true").

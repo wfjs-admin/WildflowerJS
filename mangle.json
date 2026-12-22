@@ -157,6 +157,8 @@
       "$_warnedSlowPath": "__ws",
       "$_wfActionAttr": "__aa",
       "$_wfActionDefs": "__ad",
+      "$_wfAdoptedHtml": "__ah",
+      "$_boundTextNode": "__tn",
       "$_wfClassOwned": "__cx",
       "$_wfDelegateType": "__da",
       "$_wfFormOwner": "__fo",
@@ -169,7 +171,11 @@
       "$_wfShowState": "__sh",
       "$_wfTagShow": "__ts",
       "$_wfWant": "__wa",
-      "$_wfComponent": "__wc"
+      "$_wfComponent": "__wc",
+      "$_wfStamped": "__wp",
+      "$_wfOwnTemplates": "__wo",
+      "$_wfInserted": "__wi",
+      "$_wfReleased": "__wr"
     }
   }
 }

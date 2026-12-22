@@ -65,6 +65,15 @@ describeIfSSR('SSR Comprehensive', () => {
     }
   })
 
+  // Mount a data-ssr component over the given markup and return its instance.
+  async function adopt(name, state, inner) {
+    wildflower.component(name, { state })
+    testContainer.innerHTML = `<div data-component="${name}" data-ssr="true">${inner}</div>`
+    wildflower.scan(testContainer)
+    await waitForUpdate(100)
+    return wildflower.getComponentsByType(name)[0]
+  }
+
   // ============================================
   // Category 1: SSR Detection
   // ============================================
@@ -89,9 +98,9 @@ describeIfSSR('SSR Comprehensive', () => {
       expect(wildflower.ssrManager.isSSRElement(el)).toBe(false)
     })
 
-    it('detects SSR element with data-ssr-state', () => {
+    it('detects an SSR element that carries a data-seed', () => {
       testContainer.innerHTML = `
-        <div data-component="test-state-detect" data-ssr="true" data-ssr-state='{"count": 5}'>
+        <div data-component="test-state-detect" data-ssr="true" data-seed='{"count": 5}'>
           <span>Count: 5</span>
         </div>
       `
@@ -216,9 +225,9 @@ describeIfSSR('SSR Comprehensive', () => {
       expect(wildflower.ssrManager.protectedElements.has(el)).toBe(true)
     })
 
-    it('SSR data is stored in ssrComponents map', () => {
+    it('a prepared element is recorded as protected until its component mounts', () => {
       testContainer.innerHTML = `
-        <div data-component="stored-data-test" data-ssr="true" data-ssr-state='{"value": 123}'>
+        <div data-component="stored-data-test" data-ssr="true">
           <span>Content</span>
         </div>
       `
@@ -227,7 +236,7 @@ describeIfSSR('SSR Comprehensive', () => {
 
       const ssrData = wildflower.ssrManager.ssrComponents.get(el)
       expect(ssrData).toBeDefined()
-      expect(ssrData.parsedState).toBeDefined()
+      expect(ssrData.phase).toBe('protected')
     })
   })
 
@@ -235,25 +244,18 @@ describeIfSSR('SSR Comprehensive', () => {
   // Category 3: State Extraction
   // ============================================
   describe('State Extraction', () => {
-    it('extracts state from DOM bindings', () => {
-      testContainer.innerHTML = `
-        <div data-component="extract-dom-test" data-ssr="true">
+    it('extracts state from DOM bindings', async () => {
+      const inst = await adopt('extract-dom-test', { count: '', name: '' }, `
           <span data-bind="count">42</span>
           <span data-bind="name">Test</span>
-        </div>
-      `
-      const el = testContainer.querySelector('[data-component]')
-      wildflower.ssrManager.prepareElement(el)
-
-      const ssrData = wildflower.ssrManager.ssrComponents.get(el)
-      expect(ssrData).toBeDefined()
-      expect(ssrData.parsedState.count).toBe('42')
-      expect(ssrData.parsedState.name).toBe('Test')
+      `)
+      expect(inst.state.count).toBe('42')
+      expect(inst.state.name).toBe('Test')
     })
 
-    it('handles invalid JSON in data-ssr-state gracefully', () => {
+    it('preparing an element whose data-seed is not JSON does not throw', () => {
       testContainer.innerHTML = `
-        <div data-component="invalid-json-test" data-ssr="true" data-ssr-state='invalid json'>
+        <div data-component="invalid-json-test" data-ssr="true" data-seed='invalid json'>
           <span>Content</span>
         </div>
       `
@@ -265,42 +267,30 @@ describeIfSSR('SSR Comprehensive', () => {
       }).not.toThrow()
     })
 
-    it('extracts nested state from DOM bindings', () => {
-      testContainer.innerHTML = `
-        <div data-component="nested-extract-test" data-ssr="true">
+    it('extracts nested state from DOM bindings', async () => {
+      const inst = await adopt('nested-extract-test', { user: { name: '', profile: { age: '' } } }, `
           <span data-bind="user.name">Alice</span>
           <span data-bind="user.profile.age">30</span>
-        </div>
-      `
-      const el = testContainer.querySelector('[data-component]')
-      wildflower.ssrManager.prepareElement(el)
-
-      const ssrData = wildflower.ssrManager.ssrComponents.get(el)
-      expect(ssrData.parsedState.user.name).toBe('Alice')
-      expect(ssrData.parsedState.user.profile.age).toBe('30')
+      `)
+      expect(inst.state.user.name).toBe('Alice')
+      expect(inst.state.user.profile.age).toBe('30')
     })
 
-    it('extracts list state from DOM', () => {
-      testContainer.innerHTML = `
-        <div data-component="list-extract-test" data-ssr="true">
+    it('extracts list state from DOM', async () => {
+      const inst = await adopt('list-extract-test', { items: [] }, `
           <ul data-list="items">
+            <template><li data-bind="name"></li></template>
             <li data-bind="name">Item A</li>
             <li data-bind="name">Item B</li>
             <li data-bind="name">Item C</li>
           </ul>
-        </div>
-      `
-      const el = testContainer.querySelector('[data-component]')
-      wildflower.ssrManager.prepareElement(el)
-
-      const ssrData = wildflower.ssrManager.ssrComponents.get(el)
-      expect(ssrData.parsedState.items).toBeDefined()
-      expect(ssrData.parsedState.items.length).toBe(3)
+      `)
+      expect(inst.state.items.map(i => i.name)).toEqual(['Item A', 'Item B', 'Item C'])
     })
 
-    it('handles empty data-ssr-state', () => {
+    it('an element with an empty data-seed is still recorded when prepared', () => {
       testContainer.innerHTML = `
-        <div data-component="empty-state-test" data-ssr="true" data-ssr-state='{}'>
+        <div data-component="empty-state-test" data-ssr="true" data-seed='{}'>
           <span>Content</span>
         </div>
       `
@@ -308,28 +298,13 @@ describeIfSSR('SSR Comprehensive', () => {
       wildflower.ssrManager.prepareElement(el)
 
       const ssrData = wildflower.ssrManager.ssrComponents.get(el)
-      // parsedState should include empty state from attribute (may also have DOM-extracted state)
       expect(ssrData).toBeDefined()
     })
 
-    it('handles missing data-ssr-state attribute', () => {
-      testContainer.innerHTML = `
-        <div data-component="no-state-attr-test" data-ssr="true">
-          <span>Content</span>
-        </div>
-      `
-      const el = testContainer.querySelector('[data-component]')
-      const stateAttr = el.getAttribute('data-ssr-state')
-      expect(stateAttr).toBeNull()
-    })
-
-    it('reads .value (not textContent) when extracting from input/textarea/select', () => {
-      // Regression: hydration used to fall back to textContent for these
-      // form tags, so server-rendered default values were dropped on
-      // client activation. element.value is the right property for input,
-      // textarea, and select.
-      testContainer.innerHTML = `
-        <div data-component="form-extract-test" data-ssr="true">
+    it('reads .value (not textContent) when extracting from input/textarea/select', async () => {
+      // element.value is the right property for input, textarea, and
+      // select: a server-rendered default value is the control's value.
+      const inst = await adopt('form-extract-test', { email: '', bio: '', country: '' }, `
           <input data-bind="email" type="text" value="user@example.com">
           <textarea data-bind="bio">Server-rendered bio body.</textarea>
           <select data-bind="country">
@@ -337,18 +312,12 @@ describeIfSSR('SSR Comprehensive', () => {
             <option value="uk" selected>United Kingdom</option>
             <option value="ca">Canada</option>
           </select>
-        </div>
-      `
-      const el = testContainer.querySelector('[data-component]')
-      wildflower.ssrManager.prepareElement(el)
-
-      const ssrData = wildflower.ssrManager.ssrComponents.get(el)
-      expect(ssrData).toBeDefined()
-      expect(ssrData.parsedState.email).toBe('user@example.com')
-      expect(ssrData.parsedState.bio).toBe('Server-rendered bio body.')
+      `)
+      expect(inst.state.email).toBe('user@example.com')
+      expect(inst.state.bio).toBe('Server-rendered bio body.')
       // select.value reflects the selected option's value, not the text
       // content of all <option>s concatenated.
-      expect(ssrData.parsedState.country).toBe('uk')
+      expect(inst.state.country).toBe('uk')
     })
   })
 
@@ -417,16 +386,6 @@ describeIfSSR('SSR Comprehensive', () => {
 
       el._ssrPhase = 'complete'
       expect(wildflower.ssrManager.getPhase(el)).toBe('complete')
-    })
-
-    it('isComplete returns true for completed element', () => {
-      testContainer.innerHTML = `
-        <div data-component="is-complete-test" data-ssr="true">Content</div>
-      `
-      const el = testContainer.querySelector('[data-component]')
-      el._ssrPhase = 'complete'
-
-      expect(wildflower.ssrManager.isComplete(el)).toBe(true)
     })
   })
 
@@ -560,31 +519,6 @@ describeIfSSR('SSR Comprehensive', () => {
   // Category 6: Binding Activation
   // ============================================
   describe('Binding Activation', () => {
-    it('shouldSkipBindingUpdate returns true during protection', () => {
-      testContainer.innerHTML = `
-        <div data-component="skip-bind-test" data-ssr="true">
-          <span data-bind="text">Server Text</span>
-        </div>
-      `
-      const el = testContainer.querySelector('[data-component]')
-      wildflower.ssrManager.prepareElement(el)
-
-      const bindEl = testContainer.querySelector('[data-bind]')
-      const shouldSkip = wildflower.ssrManager.shouldSkipBindingUpdate(bindEl)
-      expect(shouldSkip).toBe(true)
-    })
-
-    it('shouldSkipBindingUpdate returns false for non-SSR element', () => {
-      testContainer.innerHTML = `
-        <div data-component="no-skip-bind-test">
-          <span data-bind="text">Client Text</span>
-        </div>
-      `
-      const bindEl = testContainer.querySelector('[data-bind]')
-      const shouldSkip = wildflower.ssrManager.shouldSkipBindingUpdate(bindEl)
-      expect(shouldSkip).toBe(false)
-    })
-
     it('activateAllComponents activates all SSR elements', () => {
       testContainer.innerHTML = `
         <div data-component="activate-all-a" data-ssr="true">Content 1</div>
@@ -662,7 +596,9 @@ describeIfSSR('SSR Comprehensive', () => {
       expect(wildflower.ssrManager.isProtected(level3)).toBe(true)
     })
 
-    it('sibling SSR components have independent state', () => {
+    it('sibling SSR components have independent state', async () => {
+      wildflower.component('sibling-a-test', { state: { name: '' } })
+      wildflower.component('sibling-b-test', { state: { name: '' } })
       testContainer.innerHTML = `
         <div data-component="sibling-a-test" data-ssr="true">
           <span data-bind="name">First</span>
@@ -671,22 +607,15 @@ describeIfSSR('SSR Comprehensive', () => {
           <span data-bind="name">Second</span>
         </div>
       `
-      const sibling1 = testContainer.querySelector('[data-component="sibling-a-test"]')
-      const sibling2 = testContainer.querySelector('[data-component="sibling-b-test"]')
+      wildflower.scan(testContainer)
+      await waitForUpdate(100)
 
-      wildflower.ssrManager.prepareElement(sibling1)
-      wildflower.ssrManager.prepareElement(sibling2)
-
-      // Verify framework parsed independent state per sibling via data-bind extraction
-      const data1 = wildflower.ssrManager.ssrComponents.get(sibling1)
-      const data2 = wildflower.ssrManager.ssrComponents.get(sibling2)
-
-      expect(data1).toBeDefined()
-      expect(data2).toBeDefined()
-      expect(data1.parsedState.name).toBe('First')
-      expect(data2.parsedState.name).toBe('Second')
-      // Verify they are truly independent objects
-      expect(data1.parsedState).not.toBe(data2.parsedState)
+      const a = wildflower.getComponentsByType('sibling-a-test')[0]
+      const b = wildflower.getComponentsByType('sibling-b-test')[0]
+      expect(a.state.name).toBe('First')
+      expect(b.state.name).toBe('Second')
+      a.state.name = 'Changed'
+      expect(b.state.name).toBe('Second')
     })
 
     it('mixed SSR and non-SSR children are handled correctly', () => {

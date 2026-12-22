@@ -7,6 +7,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.6.0] - 2026-12-22
+
+### Added
+- [Lists and bindings stay current when another library morphs the page, and after an htmx 4 swap](https://www.wildflowerjs.com/changelog.html#morphed-lists)
+- [When another library's morph changes an element's `data-component`, the new component mounts on it](https://www.wildflowerjs.com/changelog.html#morphed-root-remounts)
+- [Bindings, actions, and lists work in markup that htmx, Turbo, Unpoly, or Datastar puts into a component](https://www.wildflowerjs.com/changelog.html#inserted-markup)
+- [A data-query's `streamEvent` option sets which named events it receives from its `'sse'` stream](https://www.wildflowerjs.com/changelog.html#query-stream-event)
+- [A data-query's `stream: { url, withCredentials: true }` sends the browser's cookies to an sse stream on another origin](https://www.wildflowerjs.com/changelog.html#query-stream-credentials)
+- [`data-wf-prefix` takes a list of attribute names, so a page beside Stimulus writes `data-wf-action` and leaves its other attributes unprefixed](https://www.wildflowerjs.com/changelog.html#wf-prefix-names)
+- [Development builds warn when a server-rendered component or list will not start as the page shows it (WF-804 to WF-809)](https://www.wildflowerjs.com/changelog.html#ssr-adoption-warnings)
+- [Development builds warn when a component inside a server-rendered one loses its server content because it has no `data-ssr` (WF-810)](https://www.wildflowerjs.com/changelog.html#ssr-nested-unmarked)
+- [Development builds warn when a `$name` reference reads a component while a store or data-query has the same name (WF-524)](https://www.wildflowerjs.com/changelog.html#name-shadows-store)
+
+### Changed
+- [A server-rendered component reads its starting state from the page when it mounts](https://www.wildflowerjs.com/changelog.html#ssr-parse-at-mount)
+- [Only a binding to a plain path gives a server-rendered component or data-query row a starting value](https://www.wildflowerjs.com/changelog.html#ssr-plain-paths)
+- [Server-rendered checkboxes, radio groups, multiple selects, and number inputs give the same values as on the client](https://www.wildflowerjs.com/changelog.html#ssr-form-controls)
+- [A form control's value wins over `data-seed`, and a `data-seed` array merges with the page's rows](https://www.wildflowerjs.com/changelog.html#ssr-seed-merge)
+- [Text that is not a valid number or valid JSON in a `data-type="number"` or `"json"` element leaves the declared value, and `data-type="boolean"` reads `1` as true](https://www.wildflowerjs.com/changelog.html#ssr-data-type-unparsed)
+- [A data-query's `fresh:N` window starts when the query takes its rows from server-rendered markup, so the query can skip the read at page load](https://www.wildflowerjs.com/changelog.html#query-fresh-at-adoption)
+- [A page the browser restores on Back or Forward, or that Turbo, htmx 2, or Livewire restores on Back, refreshes its data-queries](https://www.wildflowerjs.com/changelog.html#query-bfcache-restore)
+- [A data-query's focus refresh uses the read already running, so Firefox reads once at page load](https://www.wildflowerjs.com/changelog.html#query-focus-holds-read)
+- [A burst of invalidations during a data-query's read sends only one more request](https://www.wildflowerjs.com/changelog.html#query-signal-burst)
+- [Components mount after Turbo Drive or Livewire's `wire:navigate` replaces the `<body>`, however the framework script loads](https://www.wildflowerjs.com/changelog.html#body-element-swap)
+- [A copy of a mounted component put back into the page, as an htmx or Turbo restore does, mounts as a component](https://www.wildflowerjs.com/changelog.html#restored-copy-mounts)
+- [A data-query save that succeeds after a failed refresh reads again, and the error stays until a read succeeds](https://www.wildflowerjs.com/changelog.html#query-save-after-failed-read)
+
+### Fixed
+- [A data-query shows the rows in new server-rendered markup from an htmx swap or a Turbo Drive or Livewire visit](https://www.wildflowerjs.com/changelog.html#query-new-server-markup)
+- [Inside a data-query record, a server-rendered form keeps its values, and a `data-list` renders the record's array field](https://www.wildflowerjs.com/changelog.html#query-record-form)
+- [A data-query gets current data from the server when Back or Forward reloads the page](https://www.wildflowerjs.com/changelog.html#query-history-load-revalidates)
+- [A server-rendered component reads the values the browser refills in its form when the user comes back to the page](https://www.wildflowerjs.com/changelog.html#ssr-restored-form-fields)
+- [A server-rendered `data-bind-html` element keeps its markup](https://www.wildflowerjs.com/changelog.html#ssr-bind-html)
+- [A `<script>`, `<style>`, `<noscript>`, `<link>`, or `<meta>` inside a server-rendered list is not a row](https://www.wildflowerjs.com/changelog.html#ssr-list-non-rows)
+- [An array a server-rendered component binds by position (`rows.1.label`) keeps the declared rows and fields the page does not show](https://www.wildflowerjs.com/changelog.html#ssr-indexed-array-fields)
+- [A server-rendered row's binding to a store that registers later keeps the server's content until the store registers](https://www.wildflowerjs.com/changelog.html#ssr-row-late-store)
+- [A server-rendered empty data-query list shows no loading state](https://www.wildflowerjs.com/changelog.html#query-ssr-empty-list)
+- [A list and a single-record view of one server-rendered data-query keep their rows and fields](https://www.wildflowerjs.com/changelog.html#query-record-before-list)
+- [A server-rendered query row keeps its element when the page shows its key as text and the API returns a number](https://www.wildflowerjs.com/changelog.html#query-takeover-text-key)
+- [`clearPersisted()` also clears saved rows held until a data-query's URL resolves](https://www.wildflowerjs.com/changelog.html#clear-persisted-waiting)
+- [A `Date`, `Map`, or class instance in a write's confirmation keeps its type in the row](https://www.wildflowerjs.com/changelog.html#query-confirmation-value-types)
+- [A row action clicked before its component's `init()` runs receives the row that was clicked](https://www.wildflowerjs.com/changelog.html#queued-row-action-replay)
+- [An action receives its arguments after `data-render` shows its section again](https://www.wildflowerjs.com/changelog.html#render-action-arguments)
+- [A component unregistered and registered again keeps working after `scan()`](https://www.wildflowerjs.com/changelog.html#reregister-actions)
+
+
 ## [1.5.12] - 2026-12-13
 
 ### Fixed

@@ -79,12 +79,23 @@ export function applyModel(element, value, kind) {
         element._wfWant = values;
     } else {
         const strValue = value == null ? '' : String(value);
-        if (element.value !== strValue) element.value = strValue;
+        if (element.value !== strValue && !controlReadsAs(element, value)) element.value = strValue;
         // A select can only show a value it has an option for. What it was
         // asked to show is kept, so it can be shown when the options arrive
         // or change (reapplySelectValue).
         if (element.localName === 'select') element._wfWant = strValue;
     }
+}
+
+/**
+ * Whether a control's text already reads as `value`: the same number for a
+ * number state, the same text after trimming for a data-model-trim control.
+ * Such text is left as written ("3.50" stays for 3.5).
+ */
+export function controlReadsAs(element, value) {
+    const text = element.value || '';
+    return typeof value === 'number' ? text.trim() !== '' && +text === value
+        : typeof value === 'string' && text.trim() === value && element.matches('[data-model-trim],[data-wf-model-trim]');
 }
 
 /**

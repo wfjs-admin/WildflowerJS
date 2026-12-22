@@ -30,6 +30,36 @@ export const componentArrived = (storeManager, name) => {
     if (missed.has(name)) storeManager._resolvePendingStoreDependencies(name);
 };
 
+// WF-524 (dev-only): a $name reference found a component of that name while a
+// store or query has the same name, so the component is read and the store or
+// query is not. A lookup that finds a component records the name with the
+// store count it checked against, and checks again when the count changes; a
+// store registered under a recorded name while that component exists warns at
+// once, as no lookup may follow. Warned once per name.
+const _shadowChecked = /*#__PURE__*/ new Map();
+const _shadowWarned = /*#__PURE__*/ new Set();
+function warnShadow(name) {
+    if (_shadowWarned.has(name)) return;
+    _shadowWarned.add(name);
+    wfError(WF_ERRORS.NAME_SHADOWS_STORE, {
+        warn: true,
+        context: `$${name} (or external('${name}', …)) reads the component "${name}"; a store or data-query is also named "${name}" and is not read`,
+        suggestion: `Give the component another name (data-component="${name}-page") or rename the store or query. To read the component's state, rename the store or query.`
+    });
+}
+export function nameShadowsStoreAtLookup(storeManager, name) {
+    const size = storeManager && storeManager._virtualComponents ? storeManager._virtualComponents.size : 0;
+    if (_shadowChecked.get(name) === size) return;
+    _shadowChecked.set(name, size);
+    if (size && storeManager.getStoreComponentByName(name)) warnShadow(name);
+}
+function nameShadowsStoreAtRegister(storeManager, instanceName) {
+    const name = instanceName.replace(/^store-/, '');
+    if (!_shadowChecked.has(name) || !storeManager.framework.getComponentsByType(name).length) return;
+    _shadowChecked.set(name, storeManager._virtualComponents.size);
+    warnShadow(name);
+}
+
 /**
  * ═══════════════════════════════════════════════════════════════════════════════════════
  * STORE MANAGER - Global State Management System
@@ -530,6 +560,7 @@ export class StoreManager {
 
             // Store in our local map
             this._virtualComponents.set(instanceId, instance);
+            if (__DEV__) nameShadowsStoreAtRegister(this, name);
 
             // Pools: a store has no DOM, so its pools are data only (the same
             // pool handle a component gets, without the rendering half). Set up

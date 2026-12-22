@@ -5,6 +5,7 @@
  */
 
 import { validationCache } from '../core/DomMetadata.js';
+import { controlReadsAs } from '../core/BindingWriters.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 import { pathResolver, WF_ERRORS, wfError } from '../core/wfUtils.js';
 import { parseExpression, getCSPSafeEvaluatorWithArgs, extractIdentifiers } from '../core/CSPExpressionEvaluator.js';
@@ -192,7 +193,7 @@ export const FormHandlingMethods = {
             element.checked = !!value;
         } else if (inputType === 'radio') {
             element.checked = element.value === String(value);
-        } else {
+        } else if (!controlReadsAs(element, value)) {
             element.value = value !== undefined && value !== null ? value : '';
         }
     },
@@ -1323,7 +1324,8 @@ export const FormHandlingMethods = {
             events = ['input', 'change'];
         }
 
-        const bindingKey = `model-${instance.id}-${path}-${Date.now()}`;
+        // Unique per binding: destroy removes each listener by this key.
+        const bindingKey = `model-${instance.id}-${path}-${this._handlerKeySeq = (this._handlerKeySeq || 0) + 1}`;
 
         // Determine expected type from initial state for coercion
         const initialValue = instance.stateManager.getValue(path);

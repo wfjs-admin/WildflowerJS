@@ -41,12 +41,12 @@
  *   conditional catch-up (the hadError gate: a first open fetches
  *   nothing). A DEAD stream (readyState 2) revives only at the next
  *   fetch start, which closes the corpse and constructs a new
- *   EventSource — randomized pressure on the 8e9c1fd5 reopen condition.
+ *   EventSource — randomized pressure on the reopen condition.
  * - A fetch start whose URL differs from lastUrl repaints from the
  *   result cache when a snapshot exists: rows seed-ingest (no flag
  *   block, no persist save), isStale true.
  *
- * EXCLUSIONS, each deliberate (scope doc 2026-08-29):
+ * EXCLUSIONS, each deliberate:
  * - Poll timer: a poll tick is _queryFetch({conditional:true}) behind the
  *   lifecycle check — behaviorally identical to a focus firing, which the
  *   generator drives without timers. Declaring poll would add wall-clock
@@ -57,7 +57,7 @@
  * - Teardown/re-activation cycles: the unobserved grace is a fixed ~5s
  *   with no knob; each cycle costs five real seconds. Directed tests
  *   cover restore-at-activation and the persist URL/fingerprint guards.
- * - Writes: the combo tier's job (deliverable 2).
+ * - Writes: the combo tier's job.
  * - retry ladder: no retry: declared, so no failure answers ride here;
  *   the ladder keeps its directed suite (query-retry).
  */
@@ -103,7 +103,7 @@ FakeEventSource.instances = []
 // Coverage tally across the fixed seeds: the final test asserts floors,
 // so the generator can never silently stop exercising a class
 // (vacuous-pass guard, write-model style).
-const tally = { s200: 0, s304: 0, dropped: 0, pushes: 0, invalidations: 0, transients: 0, deaths: 0, revives: 0, repaints: 0, moves: 0 }
+const tally = { s200: 0, s304: 0, dropped: 0, pushes: 0, invalidations: 0, transients: 0, deaths: 0, revives: 0, repaints: 0, moves: 0, heldEvents: 0, joined: 0, trails: 0 }
 
 suite('data-query freshness — model-based interleavings', () => {
     let container
@@ -259,6 +259,12 @@ suite('data-query freshness — model-based interleavings', () => {
         const flags = { stale: false, syncErr: false, advanced: false, missed: false }
         let prevLastSync = h.lastSync
         let parkedTotal = 1        // the activation fetch
+        // Signals (invalidate, a plain refresh, an empty stream message)
+        // made while the current run's read is out wait for one more read
+        // after it: { hard, rec }. Any read that starts first, or a push,
+        // answers them instead.
+        let pending = null
+        let lastReleased = null
         let esCount = 1            // FakeEventSource instances so far
         let es = { dead: false, hadError: false }   // the CURRENT instance's mirror
         let fpSeen = null
@@ -376,6 +382,62 @@ suite('data-query freshness — model-based interleavings', () => {
                 oracle.rows = cp(oracle.snapshots.get(url))
                 tally.repaints++
             }
+            pending = null   // a read that starts after the signals answers them
+        }
+
+        // A signal while the current run's read is out parks nothing and
+        // revives nothing: it joins the read that goes out after that one.
+        const signalWhileReading = (label, hard, fire) => {
+            const before = held.length
+            const rec = unreleased().find(r => r.id === controller.runId)
+            fire()
+            const ctx = `seed ${seed}, at ${label} while a read runs\ntrace: ${trace.join(' | ')}`
+            expect(held.length, `no fetch parked: ${ctx}`).toBe(before)
+            expect(FakeEventSource.instances.length, `no stream revival: ${ctx}`).toBe(esCount)
+            if (!pending) pending = { hard: false, rec }
+            if (hard) pending.hard = true
+            tally.joined++
+        }
+
+        // The read the waiting signals asked for parks once the read they
+        // waited on lands: the current page, unconditional if a refresh()
+        // joined, reviving a dead stream as any read start does.
+        const trailAfterRelease = async () => {
+            if (!pending || lastReleased !== pending.rec) return
+            const { hard } = pending
+            pending = null
+            const wasDead = es.dead
+            const before = held.length
+            await settle(10)
+            const ctx = `seed ${seed}, at the read after a release\ntrace: ${trace.join(' | ')}`
+            if (wasDead) {
+                expect(FakeEventSource.instances.length, `dead stream revived: ${ctx}`).toBe(esCount + 1)
+                esCount++
+                es = { dead: false, hadError: false }
+                tally.revives++
+            }
+            expect(held.length, `one read after the release: ${ctx}`).toBe(before + 1)
+            const rec = held[held.length - 1]
+            const url = pageUrl(pageState.page)
+            expect(rec.url, `trailing url: ${ctx}`).toBe(url)
+            expect(rec.inm, `trailing If-None-Match: ${ctx}`).toBe(hard ? undefined : oracle.etags[url])
+            parkedTotal++
+            flags.stale = true
+            trace.push(hard ? 'T!' : 'T')
+            tally.trails++
+        }
+
+        // A focus fire while the current run's read is still out starts
+        // nothing: that read answers it. No fetch parks, the stream is not
+        // revived, and no flag moves.
+        const readRunning = () => unreleased().some(r => r.id === controller.runId)
+        const eventWhileReading = (label, fire) => {
+            const before = held.length
+            fire()
+            const ctx = `seed ${seed}, at ${label} while a read runs\ntrace: ${trace.join(' | ')}`
+            expect(held.length, `no fetch parked: ${ctx}`).toBe(before)
+            expect(FakeEventSource.instances.length, `no stream revival: ${ctx}`).toBe(esCount)
+            tally.heldEvents++
         }
 
         // A release DELIVERS iff its fetch is still the current run; a
@@ -393,6 +455,7 @@ suite('data-query freshness — model-based interleavings', () => {
             const pg = server[rec.page]
             const is304 = rec.inm !== undefined && rec.inm === pg.etag
             rec.release()
+            lastReleased = rec
             if (!delivers) {
                 tally.dropped++
                 trace.push(`A${rec.id}✗dropped`)
@@ -442,16 +505,20 @@ suite('data-query freshness — model-based interleavings', () => {
             }
             if (roll < 0.34 && canRelease) {
                 const l = releaseOne()
+                await trailAfterRelease()
                 await check(`release ${l}`)
                 continue
             }
             if (roll < 0.39) {
-                trace.push('F')
-                startFetch('focus', true, () => window.dispatchEvent(new Event('focus')))
+                const fire = () => window.dispatchEvent(new Event('focus'))
+                if (readRunning()) { trace.push('F~'); eventWhileReading('focus', fire) }
+                else { trace.push('F'); startFetch('focus', true, fire) }
                 await check('focus')
                 continue
             }
             if (roll < 0.44) {
+                // A reconnect reads even over a running read, which went out
+                // before the outage.
                 trace.push('N')
                 startFetch('reconnect', true, () => window.dispatchEvent(new Event('online')))
                 await check('reconnect')
@@ -470,6 +537,7 @@ suite('data-query freshness — model-based interleavings', () => {
                 tally.pushes++
                 trace.push(`P:p${p}`)
                 oracle.rows = cp(pushed)
+                pending = null   // the pushed rows answer any waiting signals
                 // Stream save: etag NULL (cb7ccdec), url = lastUrl (a push
                 // moves no URL).
                 oracle.saved = { rows: cp(pushed), etag: null, etagUrl: null, url: oracle.lastUrl }
@@ -479,9 +547,10 @@ suite('data-query freshness — model-based interleavings', () => {
                 continue
             }
             if (roll < 0.58 && healthy) {
-                trace.push('SI')
                 tally.invalidations++
-                startFetch('sse_invalidate', true, () => FakeEventSource.instances[esCount - 1].onmessage({ data: '' }))
+                const fire = () => FakeEventSource.instances[esCount - 1].onmessage({ data: '' })
+                if (readRunning()) { trace.push('SI~'); signalWhileReading('sse_invalidate', false, fire) }
+                else { trace.push('SI'); startFetch('sse_invalidate', true, fire) }
                 await check('sse_invalidate')
                 continue
             }
@@ -530,13 +599,15 @@ suite('data-query freshness — model-based interleavings', () => {
                 continue
             }
             if (roll < 0.92) {
-                trace.push('INV')
-                startFetch('invalidate_call', true, () => { promises.push(h.invalidate().catch(() => {})) })
+                const fire = () => { promises.push(h.invalidate().catch(() => {})) }
+                if (readRunning()) { trace.push('INV~'); signalWhileReading('invalidate_call', false, fire) }
+                else { trace.push('INV'); startFetch('invalidate_call', true, fire) }
                 await check('invalidate_call')
                 continue
             }
-            trace.push('REF')
-            startFetch('refresh_call', false, () => { promises.push(h.refresh().catch(() => {})) })
+            const fire = () => { promises.push(h.refresh().catch(() => {})) }
+            if (readRunning()) { trace.push('REF~'); signalWhileReading('refresh_call', true, fire) }
+            else { trace.push('REF'); startFetch('refresh_call', false, fire) }
             await check('refresh_call')
         }
         // Drain: release every held fetch, checking each. The walk may
@@ -545,8 +616,10 @@ suite('data-query freshness — model-based interleavings', () => {
         // truthfully either way.
         while (unreleased().length > 0) {
             const l = releaseOne()
+            await trailAfterRelease()
             await check(`drain ${l}`)
         }
+        expect(pending, `no signal left waiting: seed ${seed}`).toBe(null)
         await Promise.all(promises)
         expect(controller.runId, `runId drained: seed ${seed}`).toBe(vCounter)
     }
@@ -572,5 +645,8 @@ suite('data-query freshness — model-based interleavings', () => {
         expect(tally.deaths, 'stream deaths').toBeGreaterThanOrEqual(12)
         expect(tally.revives, 'dead-stream reopens').toBeGreaterThanOrEqual(12)
         expect(tally.repaints, 'cache repaints').toBeGreaterThanOrEqual(10)
+        expect(tally.heldEvents, 'focus fires answered by the read running').toBeGreaterThanOrEqual(5)
+        expect(tally.joined, 'signals that joined the read after a running one').toBeGreaterThanOrEqual(15)
+        expect(tally.trails, 'reads sent after a running one for waiting signals').toBeGreaterThanOrEqual(3)
     })
 })

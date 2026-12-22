@@ -102,4 +102,61 @@ suite('clearPersisted() with no names, across pages', () => {
         expect(localStorage.getItem('wf:query:' + a)).toBe(null)
         expect(localStorage.getItem('wf:query:' + b)).not.toBe(null)
     })
+
+    // A query whose URL needs a value the page does not have yet reads its
+    // snapshot at activation and holds it until the URL resolves. A clear in
+    // between covers the held snapshot as well as the one on disk.
+    describe('a snapshot held until the query\'s URL resolves', () => {
+        const saved = [{ id: 1, owner: 'saved earlier' }]
+
+        async function waiting() {
+            const q = uname('team'), s = uname('session')
+            touched.push('wf:query:' + q)
+            localStorage.setItem('wf:query:' + q, JSON.stringify({
+                v: 1, savedAt: Date.now(), rows: saved, etag: 'W/"1"', etagUrl: '/api/team/7', url: '/api/team/7'
+            }))
+            wildflower.store(s, { state: { team: null } })
+            wildflower.query(q, {
+                from: '/api/team/:team', key: 'id', persist: true,
+                params: () => ({ team: wildflower.getStore(s).team })
+            })
+            const handle = wildflower.getQuery(q)
+            await settle()
+            expect(handle.rows).toEqual([])
+            const sent = []
+            window.fetch = (url, init) => { sent.push(init && init.headers); return new Promise(() => {}) }
+            return {
+                q, handle, sent,
+                async resolveUrl() {
+                    wildflower.getStore(s).team = 7
+                    handle.refresh()
+                    await settle()
+                }
+            }
+        }
+
+        it('shows when the URL resolves, with no clear (control)', async () => {
+            const w = await waiting()
+            await w.resolveUrl()
+            expect(w.handle.rows).toEqual(saved)
+        })
+
+        it('is gone after clearPersisted()', async () => {
+            const w = await waiting()
+            wildflower.clearPersisted()
+            await w.resolveUrl()
+            expect(w.sent.length, 'the read still goes out').toBeGreaterThan(0)
+            expect(w.handle.rows).toEqual([])
+            expect(w.sent[0] && w.sent[0]['If-None-Match'], 'and carries no validator of the cleared rows').toBeUndefined()
+        })
+
+        it('is gone after clearPersisted(name), and a query not named keeps its own', async () => {
+            const a = await waiting(), b = await waiting()
+            wildflower.clearPersisted(a.q)
+            await a.resolveUrl()
+            await b.resolveUrl()
+            expect(a.handle.rows).toEqual([])
+            expect(b.handle.rows).toEqual(saved)
+        })
+    })
 })

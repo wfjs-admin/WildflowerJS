@@ -402,7 +402,7 @@ export const ListNestedMethods = {
         // sees template content, so rewrite here, before the nested lists are
         // collected, and the cloned rows carry data-list="$name.rows".
         if (__FEATURE_QUERY__ && this._transformQueryElementsInTemplate) {
-            this._transformQueryElementsInTemplate(searchContainer);
+            this._transformQueryElementsInTemplate(searchContainer, instance);
         }
 
         // Find all nested list templates within this template
@@ -468,7 +468,7 @@ export const ListNestedMethods = {
             // taken too: rows cloned from an unrewritten copy would keep the
             // bare data-query attribute, which nothing binds.
             if (__FEATURE_QUERY__ && this._transformQueryElementsInTemplate) {
-                this._transformQueryElementsInTemplate(childTemplate.content || childTemplate);
+                this._transformQueryElementsInTemplate(childTemplate.content || childTemplate, instance);
             }
             const inner = (childTemplate.content || childTemplate).querySelectorAll(this._attrSelector('list'));
             for (let i = 0; i < inner.length; i++) listTemplateId(inner[i]);

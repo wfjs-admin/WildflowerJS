@@ -19,7 +19,7 @@
  *   hard/transient error split.
  */
 
-import { QUERY_ENGINE_WRITE, WF_ERRORS, wfError, mergeData, mergeNested, wfLocalStorage, errorDocUrl } from '../core/wfUtils.js';
+import { QUERY_ENGINE_WRITE, WF_ERRORS, wfError, mergeData, mergeNested, isPlainObject, wfLocalStorage, errorDocUrl, pathResolver } from '../core/wfUtils.js';
 import { toRaw as rgToRaw, isObserved as rgIsObserved } from '../state/reactive-graph/core.js';
 
 const QUERY_STATE = () => ({
@@ -88,6 +88,15 @@ function urlPathSpan(url) {
     const h = url.indexOf('#', start);
     if (h >= 0 && h < end) end = h;
     return [start, end];
+}
+
+// The stream URL as declared: `stream:` (a string, or the object form's
+// url), else a string `from`. Tokens fill the path only, so the origin in
+// this text is the one the stream connects to.
+function streamTemplate(cfg) {
+    const s = cfg.stream;
+    const u = s && typeof s === 'object' ? s.url : s;
+    return typeof u === 'string' ? u : (typeof cfg.from === 'string' ? cfg.from : null);
 }
 
 // Token names appearing in a URL's path, in order. Declaration-time checks
@@ -546,6 +555,76 @@ function normalizeOperations(name, config, effectiveKey) {
 }
 
 // rung parse: refresh config -> normalized {once, pollSecs, etagSecs, focus, reconnect, sse}
+// The queries that adopted server markup in the current task: the views of
+// one server render mount together. Each maps to true for a list, or to a
+// record view's row.
+let adoptedNow = null;
+function markAdopted(controller, value) {
+    if (!adoptedNow) {
+        adoptedNow = new Map();
+        setTimeout(() => { adoptedNow = null; });
+    }
+    adoptedNow.set(controller, value);
+}
+
+// Copies into `target` the fields of `source` it lacks, at every depth.
+function fillMissing(target, source) {
+    for (const f in source) {
+        if (f === '__proto__') continue;
+        if (!(f in target)) target[f] = source[f];
+        else if (isPlainObject(target[f]) && isPlainObject(source[f])) fillMissing(target[f], source[f]);
+    }
+}
+
+// Children of a server-rendered list that are never rows.
+const NOT_A_ROW = /^(TEMPLATE|SCRIPT|STYLE|NOSCRIPT|LINK|META)$/;
+
+// Whether the query holds usable data: a sync, adopted server markup (an
+// empty list is the server's answer), or rows from any source.
+function hasData(controller, store) {
+    return store.lastSync !== null || controller._ssrAt !== null || !!(store.rows && store.rows.length > 0);
+}
+
+// Settle the signals waiting for a read after the running one (see
+// _queryFetch): rows that arrived another way, or a teardown, answer them.
+function answerSignals(controller) {
+    const t = controller.trailing;
+    if (t) { controller.trailing = null; t.done(); }
+}
+
+// The flags once no write is pending. `synced`: a confirmation landed. With a
+// failed read still owed, the rows stay stale and no sync is stamped.
+function landConfirm(controller, store, synced) {
+    const owed = controller.readError !== null;
+    store.isStale = owed;
+    if (synced) {
+        store.isLoading = false;
+        if (!owed) store.lastSync = Date.now();
+    }
+}
+
+// Whether a declared fresh:N window, counted from `at` (ms), is open. Doubt
+// wins: a stale store is never inside it. The age must be a real elapsed
+// span: a device clock that moved backward makes it negative, which says
+// the clock moved, not that the data is fresh, so the window does not
+// apply (the persist restore gate refuses a negative age for the same
+// reason).
+function freshFor(controller, store, at) {
+    const age = Date.now() - at;
+    return controller.rungs.freshSecs > 0 && at > 0 && !!store && !store.isStale &&
+        age >= 0 && age < controller.rungs.freshSecs * 1000;
+}
+
+// Whether the page is being reloaded from history by Back or Forward (not
+// restored from the back-forward cache) and its load event has not ended.
+// Until then Firefox and Chromium answer the page's requests from the HTTP
+// cache without asking the server, so a read sent then would take the data
+// from before the user left as current: such a read revalidates.
+function historyLoading() {
+    const nav = performance.getEntriesByType('navigation')[0];
+    return nav && nav.type === 'back_forward' && !nav.loadEventEnd;
+}
+
 function parseRungs(refresh, name) {
     const rungs = { pollSecs: 0, etagSecs: 0, freshSecs: 0, focus: false, reconnect: false, sse: false };
     const list = refresh == null ? ['once'] : (Array.isArray(refresh) ? refresh : [refresh]);
@@ -636,16 +715,21 @@ function queryElements(wf, root) {
 // A list-shape [data-query] element's transform attributes: data-list over the
 // rows and, given a key, data-key; an attribute already present stays. Prefix
 // parity: a data-wf-query element gets data-wf-* attributes, so wf-prefixed
-// markup stays uniformly prefixed.
+// markup stays uniformly prefixed, and a name read only as data-wf- is written
+// that way (its plain form belongs to another library). What is written is
+// recorded on the element, so the mutation observer can write it back when
+// another library resets the element's attributes to the server's (a morph,
+// htmx 4's settle).
 function setListAttrs(wf, el, name, key) {
-    const pre = el.hasAttribute('data-wf-query') ? 'data-wf-' : 'data-';
-    if (!wf._hasAttr(el, 'list')) el.setAttribute(pre + 'list', '$' + name + '.rows');
-    if (key != null && !wf._hasAttr(el, 'key')) el.setAttribute(pre + 'key', key);
+    const attr = (base) => (el.hasAttribute('data-wf-query') || wf._wfOnly(base) ? 'data-wf-' : 'data-') + base;
+    const stamped = el._wfStamped || (el._wfStamped = {});
+    if (!wf._hasAttr(el, 'list')) el.setAttribute(attr('list'), stamped[attr('list')] = '$' + name + '.rows');
+    if (key != null && !wf._hasAttr(el, 'key')) el.setAttribute(attr('key'), stamped[attr('key')] = key);
 }
 
 // Every key query() and its helpers read from a config. WF-942 warns on any
 // other. Keep in step with the reads in this file when a key is added.
-const QUERY_CONFIG_KEYS = ['from', 'key', 'refresh', 'params', 'initial', 'stream', 'deleted', 'retry',
+const QUERY_CONFIG_KEYS = ['from', 'key', 'refresh', 'params', 'initial', 'stream', 'streamEvent', 'deleted', 'retry',
     'to', 'persist', 'select', 'create', 'headers', 'body', 'confirmation'];
 
 // Dev-only members, spread into QuerySystemMethods under __DEV__ (absent from
@@ -1012,6 +1096,7 @@ export const QuerySystemMethods = {
             runId: 0,
             abort: null,
             inflightRun: null,        // run id of the read in flight; null once it settles (activation checks it)
+            trailing: null,           // the read signals during the running one wait for: { hard, p, on }
             etag: null,
             timerId: null,
             lifecycleTimerId: null,   // SSE-only: low-frequency observer check
@@ -1052,6 +1137,13 @@ export const QuerySystemMethods = {
             fieldClaims: new Map(),
             inflightWrites: new Map(),
             deferredConfirm: false,
+            // The message of a read that failed over rows on screen, a
+            // dropped stream included, until a read or a pushed message
+            // succeeds; null when none is owed. A stream that reopens takes
+            // the message back ('') and still owes the read. A write's
+            // confirmation covers its own row, so it settles none of this:
+            // see landConfirm.
+            readError: null,
             // Temp-id corrections register an alias (old key -> server key)
             // and re-key the registries, so writes that captured the tmp key
             // in their closures resolve lookups and payloads against the
@@ -1072,6 +1164,15 @@ export const QuerySystemMethods = {
             // to. A rows-length check would misread a pre-activation
             // optimistic write as seed data and discard the cache.
             _seeded: Array.isArray(config.initial) && config.initial.length > 0,
+            // The lastSync value at which server markup was last adopted
+            // over synced rows (SSR adoption): while the catch-up read is
+            // in flight, one adoption per new render. -1 until then, a value
+            // lastSync never holds (a store never synced has null).
+            _ssrAdoptedSync: -1,
+            // When server markup was last adopted (ms). The page's rows are
+            // data from then on, an empty list included, and a declared
+            // fresh:N window runs from it.
+            _ssrAt: null,
         };
         this._queryControllers.set(name, controller);
 
@@ -1105,10 +1206,11 @@ export const QuerySystemMethods = {
                     params: options && options.params,
                     append: !!(options && options.append),
                     clear: !!(options && options.clear),
-                    conditional: false
+                    conditional: false,
+                    _signal: !(options && (options.params || options.append || options.clear))
                 });
             },
-            invalidate() { return wf._queryFetch(controller, { conditional: true }); },
+            invalidate() { return wf._queryFetch(controller, { conditional: true, _signal: true }); },
             // patch() is the engine-sanctioned optimistic write (the WF-950
             // hatch formalized, V1_4_ROADMAP §4): the payload is bare data
             // (a row, rows, or a record — the same shapes every source
@@ -1276,7 +1378,7 @@ export const QuerySystemMethods = {
             // and one whose last view has left (a query with no refresh rule
             // has nothing else that would notice).
             if (!controller.active || !this._queryWatched(controller)) continue;
-            pending.push(this._queryFetch(controller, { conditional: true }));
+            pending.push(this._queryFetch(controller, { conditional: true, _signal: true }));
         }
         return Promise.all(pending);
     },
@@ -1312,6 +1414,8 @@ export const QuerySystemMethods = {
             if (!c.persistKey) return;
             c._persistClearedUntil = Date.now() + grace;
             c._warnedSaveAfterClear = false;
+            // A snapshot read at activation and held until the URL resolves.
+            c._pendingRestore = null;
             try {
                 if (localStorage.getItem(c.persistKey) !== null) {
                     localStorage.removeItem(c.persistKey);
@@ -1377,14 +1481,14 @@ export const QuerySystemMethods = {
      * registration), but its rows are then unkeyed.
      * @private
      */
-    _transformQueryElementsInTemplate(root) {
+    _transformQueryElementsInTemplate(root, instance) {
         if (!root || !root.querySelectorAll) return;
         for (const el of queryElements(this, root)) {
             const name = this._getAttr(el, 'query');
             if (!name) continue;
             const controller = this._queryControllers && this._queryControllers.get(name);
             if (!el.querySelector(':scope > template')) {
-                this._queryRewriteRecordPaths(el, name);
+                this._queryRewriteRecordPaths(el, name, instance);
                 if (controller) controller.hasRecord = true;
                 continue;
             }
@@ -1461,7 +1565,9 @@ export const QuerySystemMethods = {
                 continue;
             }
             const controller = this._queryControllers && this._queryControllers.get(name);
-            const hasTemplateEarly = !!el.querySelector(':scope > template');
+            // A list waiting on a late-declared query has had its template
+            // taken by the list render already; its list context says so.
+            const hasTemplateEarly = !!el.querySelector(':scope > template') || !!el._listContext;
             if (!controller) {
                 // LATE DECLARATION. The module that declares this query may not
                 // have run when the component owning this markup bound, and
@@ -1477,7 +1583,7 @@ export const QuerySystemMethods = {
                 if (hasTemplateEarly) {
                     setListAttrs(this, el, name);
                 } else {
-                    this._queryRewriteRecordPaths(el, name);
+                    this._queryRewriteRecordPaths(el, name, instance);
                 }
                 this._queryRememberLate(name, el);
                 continue;
@@ -1510,13 +1616,13 @@ export const QuerySystemMethods = {
                 // `initial:`. Only simple dotted paths are rewritten;
                 // expressions and $-prefixed paths pass through untouched.
                 if (hidden) {
-                    this._queryRewriteRecordPaths(el, name);
+                    this._queryRewriteRecordPaths(el, name, instance);
                     continue;
                 }
                 el._wfQueryBound = true;
                 controller.hasRecord = true;
                 observeElement(controller, el);
-                this._queryRewriteRecordPaths(el, name);
+                this._queryRewriteRecordPaths(el, name, instance);
                 this._queryActivate(controller);
                 continue;
             }
@@ -1548,14 +1654,30 @@ export const QuerySystemMethods = {
      * expressions and $-prefixed paths pass through untouched.
      * @private
      */
-    _queryRewriteRecordPaths(el, name) {
+    _queryRewriteRecordPaths(el, name, instance) {
         const prefix = '$' + name + '.rows.0.';
         const BARE_PATH = /^[a-zA-Z_][\w.]*$/;
+        const containers = this._attrSelector('list') + ',' + this._attrSelector('query');
+        const attrs = (base) => this._wfOnly(base) ? ['data-wf-' + base] : ['data-' + base, 'data-wf-' + base];
+        // The record's own nodes: the rows of a list inside it are that
+        // list's, and their bindings stay row bindings.
+        const own = (node) => node === el || node.parentElement.closest(containers) === el;
+        // A list in the record reads the record's field, unless the
+        // component declares the name.
+        const def = instance && (this.componentDefinitions.get(instance.name) || instance.definition);
+        el.querySelectorAll(containers).forEach((node) => {
+            if (!own(node)) return;
+            for (const attr of attrs('list')) {
+                const v = node.getAttribute(attr);
+                if (v && BARE_PATH.test(v) && this._recordListReadsRecord(def, v)) node.setAttribute(attr, prefix + v);
+            }
+        });
         const rewrite = (node) => {
+            if (!own(node)) return;
             // Whole-attribute bare paths keep the rewrite. It already works and
             // it is reactive by construction, since $name.rows.0.x is an
             // ordinary tracked read.
-            for (const attr of (this.options.useWfPrefixOnly ? ['data-wf-bind'] : ['data-bind', 'data-wf-bind'])) {
+            for (const attr of attrs('bind')) {
                 const v = node.getAttribute(attr);
                 if (v && BARE_PATH.test(v) && !v.startsWith('computed:')) {
                     node.setAttribute(attr, prefix + v);
@@ -1569,6 +1691,17 @@ export const QuerySystemMethods = {
         };
         rewrite(el);
         el.querySelectorAll(RECORD_BINDING_SELECTOR).forEach(rewrite);
+    },
+
+    /**
+     * Whether a data-list inside a record reads the record's field: every
+     * path does but one whose first segment the component declares (state,
+     * or a computed that is not per row), which reads the component, as the
+     * same list outside a record does.
+     * @private
+     */
+    _recordListReadsRecord(definition, path) {
+        return !path.includes('$') && !this._declaresListHead(definition, path.includes('.') ? path : path + '.x');
     },
 
     /**
@@ -1635,13 +1768,18 @@ export const QuerySystemMethods = {
 
     /**
      * Whether a list element is a server-rendered data-query container still
-     * waiting for its query to be declared (the store's wake skips it).
+     * waiting for its query to be declared (the store's wake skips it), or a
+     * list inside such a record, which reads the record's field.
      * @private
      */
     _queryLateSSRWaiting(el) {
-        if (!this._queryLateEls || !this._hasAttr(el, 'query')) return false;
-        const els = this._queryLateEls.get(this._getAttr(el, 'query'));
-        return !!els && els.has(el) && !!el.closest(this._attrSelector('ssr', 'true'));
+        if (!this._queryLateEls) return false;
+        const q = this._hasAttr(el, 'query') ? el : el.parentElement && el.parentElement.closest(this._attrSelector('query'));
+        if (!q) return false;
+        const name = this._getAttr(q, 'query');
+        if (q !== el && (this._hasAttr(q, 'list') || !String(this._getAttr(el, 'list')).startsWith('$' + name + '.rows.0.'))) return false;
+        const els = this._queryLateEls.get(name);
+        return !!els && els.has(q) && !!q.closest(this._attrSelector('ssr', 'true'));
     },
 
     /**
@@ -1659,7 +1797,7 @@ export const QuerySystemMethods = {
      * Lists nested in a row are parsed into that row (SSRManager
      * _parseQueryRowLists), as the rows of a data-list are.
      */
-    _queryAdoptSSRContent(controller, el, isList, instance) {
+    _queryAdoptSSRContent(controller, el, isList, instance, morphed) {
         const store = this._queryStore(controller);
         if (!store) return;
         // Rows installed by a persist restore do NOT block adoption: the
@@ -1667,18 +1805,73 @@ export const QuerySystemMethods = {
         // query was observed before this markup scanned in (a computed
         // above the list, a route-guard getQuery() warm), the activation
         // microtask ran restore first. Adoption still wins retroactively.
-        if (store.lastSync !== null) return;
+        // Markup that mounts after the store has synced (or adopted in an
+        // earlier task, for a query whose freshness window may have held the
+        // read back; the views of one render mount in one task) is a newer
+        // server render of the same query (an htmx swap, a Turbo
+        // Drive or Livewire visit), since the store outlives the page it was
+        // filled on: it is adopted over the store's rows, and a catch-up
+        // fetch follows. Once while that read is in flight, so the other views in
+        // the same render do not adopt again; a read that ends without a
+        // sync (failed, aborted, or never sent) leaves the next render free
+        // to adopt.
+        // A copy of the page's own client DOM put back (a history snapshot)
+        // carries the attributes the bind wrote and is not a new render.
+        // Another view of this query adopted, or was held back, earlier in
+        // this task (the views of one render mount together): a record view
+        // then joins its fields to the row it shows.
+        const prior = adoptedNow && adoptedNow.get(controller);
+        const viewAfter = !isList && !!prior;
+        // Rows morphed into a mounted list are always a new render: before the
+        // first read answers, and while an earlier render's catch-up read runs.
+        let fresh = !!morphed;
+        if (!fresh && !viewAfter && (store.lastSync !== null || (controller._ssrAt !== null && controller.rungs.freshSecs > 0 && !prior))) {
+            if (controller._ssrAdoptedSync === store.lastSync && controller.inflightRun != null) return;
+            const rewritten = `[data-bind^="$${controller.name}.rows.0."],[data-wf-bind^="$${controller.name}.rows.0."]`;
+            if (this._hasAttr(el, 'list') || el.matches(rewritten) || el.querySelector(rewritten)) {
+                // A copy put back while the query is still running (Back with
+                // Turbo, htmx 2, or Livewire, inside the teardown grace): the
+                // data may have changed while the page was away, so it catches
+                // up as a back-forward cache restore does, once for the views
+                // of one copy, unless a declared fresh:N window covers it. A
+                // query torn down catches up when it activates again. A section
+                // data-render put back carries the same attributes and is not
+                // a restore: the same page, so no read. Only this component's
+                // sections count (its root included).
+                let reinserted = false;
+                for (let n = el; n && !reinserted; n = n.parentNode) {
+                    reinserted = n._wfInserted === true;
+                    if (instance && n === instance.element) break;
+                }
+                if (!reinserted && controller.active && controller.inflightRun !== controller.runId
+                    && !freshFor(controller, store, Math.max(store.lastSync, controller._ssrAt))) {
+                    this._queryFetch(controller, { conditional: true });
+                }
+                return;
+            }
+            fresh = true;
+        }
         // Rows already in the store (another element over this query adopted
         // first, or initial: rows) are not adopted over. A list the renderer
         // has not mounted yet still maps its own server rows by key, so the
         // mount keeps them as the same nodes; a late-declared query's second
         // list was rebuilt. A mounted list has no server rows left to map.
-        const seeded = store.rows && store.rows.length > 0 && !controller._persistRestored;
-        if (seeded && (!isList || el._mapArrayInitialized)) return;
+        // A record view after another view of the same render adds its
+        // fields to its row instead.
+        const seeded = !fresh && store.rows && store.rows.length > 0 && !controller._persistRestored;
+        if (seeded && !viewAfter && (!isList || el._mapArrayInitialized)) return;
+        // The row a record view's fields join: the one with its key, or the
+        // first (the row a record view shows) when it has none or the query
+        // has no key.
+        const rowFor = (rows, record) => {
+            const k = record[controller.key];
+            return typeof controller.config.key === 'string' && k !== undefined
+                ? rows.find((r) => String(r[controller.key]) === String(k)) : rows[0];
+        };
 
         const SIMPLE = /^[a-zA-Z_]\w*(\.[a-zA-Z_]\w*)*$/;
         const CONTAINERS = this._attrSelector('list') + ',' + this._attrSelector('query');
-        const BIND_SEL = this._attrSelector('bind');
+        const BIND_SEL = this._attrSelector('bind') + ',' + this._attrSelector('model') + ',' + this._attrSelector('bind-html');
         const RECORD_PREFIX = '$' + controller.name + '.rows.0.';
         const setPath = (obj, path, value) => {
             const parts = path.split('.');
@@ -1705,13 +1898,27 @@ export const QuerySystemMethods = {
                 return null;
             }
         };
-        const readFields = (root, into) => {
+        // `track`, when given, collects the first segment of every path a row
+        // binds and the names its data-seed gives (for the computed check).
+        const readFields = (root, into, track) => {
             const nodes = [];
-            if (root.hasAttribute && this._hasAttr(root, 'bind')) nodes.push(root);
+            if (root.hasAttribute && root.matches(BIND_SEL)) nodes.push(root);
             root.querySelectorAll(BIND_SEL).forEach((n) => nodes.push(n));
             // A row that is itself a list (<tr data-list="cells">): the
             // bindings inside it belong to its own rows.
             const rootIsList = root !== el && this._hasAttr(root, 'list');
+            // For a field bound more than once: a control, then data-type,
+            // then the first (as a server-rendered component's parse).
+            const rankOf = new Map();
+            const seed = readSeed(root);
+            const sm = this.ssrManager;
+            const lengths = [];
+            const write = (path, n) => {
+                const value = sm._rankedValue(rankOf, path, n);
+                if (value === undefined) return;
+                pathResolver.set(into, path, value);
+                if (track) track.bound.add(path.split('.')[0]);
+            };
             for (const n of nodes) {
                 // Boundary guard (mirrors SSRManager's list-parse discipline):
                 // a binding whose nearest list/query container is NOT this
@@ -1721,44 +1928,120 @@ export const QuerySystemMethods = {
                     const container = n.closest(CONTAINERS);
                     if (container !== el && (container !== root || rootIsList)) continue;
                 }
-                let field = this._getAttr(n, 'bind');
+                // In a record, a data-model control binds the component's
+                // state, which the component's parse reads; in a row it binds
+                // the row.
+                let field = this._getAttr(n, 'bind') || (isList && this._getAttr(n, 'model')) || this._getAttr(n, 'bind-html');
                 // A late-declared record query's paths were rewritten at bind
                 // time (_queryRewriteRecordPaths): read the field back.
                 if (field && field.startsWith(RECORD_PREFIX)) field = field.slice(RECORD_PREFIX.length);
-                if (!field || !SIMPLE.test(field)) continue;
+                if (!field) continue;
+                // The same read as a server-rendered component's bindings:
+                // plain paths only, and a final .length last, as a field only
+                // where the row holds an object at its parent.
+                if (sm) {
+                    const path = sm._statePath(field);
+                    if (path === null) continue;
+                    if (path.endsWith('.length')) lengths.push([path, n]);
+                    else write(path, n);
+                    continue;
+                }
+                if (!SIMPLE.test(field)) continue;
                 const type = this._getAttr(n, 'type');
                 const text = n.textContent.trim();
                 setPath(into, field, type === 'number' ? Number(text)
                     : type === 'boolean' ? text === 'true'
                     : text);
             }
-            const seed = readSeed(root);
-            if (seed) mergeNested(into, seed);
+            for (const [path, n] of lengths) {
+                if (!sm._isDerivedLength(path, into, seed)) write(path, n);
+            }
+            // As a component's: the seed wins over text, a control over the seed.
+            if (seed) sm ? sm._mergeSeed(into, seed, rankOf) : mergeNested(into, seed);
+            if (seed && track) for (const name in seed) track.seeded.add(name);
             return into;
         };
 
-        // Adopting over restored rows must also undo the restore's
-        // artifacts: the disk etag no longer vouches for what the store
-        // holds (a 304 against it must never confirm adopted rows, nor
-        // re-save the sparser markup parse over a full snapshot), and the
-        // conditional fetch activation already sent with that etag is
-        // superseded by a fresh catch-up.
+        // Adopting over restored or fetched rows must also undo what vouched
+        // for them: their etag no longer describes what the store holds (a
+        // 304 against it must never confirm adopted rows, nor re-save the
+        // sparser markup parse over a full snapshot), and the conditional
+        // fetch activation already sent with that etag is superseded by a
+        // fresh catch-up. An active query fetches here; an inactive one
+        // fetches when the activation after this adoption runs. Results
+        // cached for other params are older than a new render too: the
+        // catch-up must not repaint one over it. Inside a declared fresh:N
+        // window, counted from this adoption, no catch-up is sent. Markup a
+        // Back or Forward load brings is the browser's cached copy of the
+        // page, so it opens no window (0 counts as adopted, never as fresh).
+        let adopted = false;
         const adopt = (rows) => {
             controller._seeded = true;
-            const overrodeRestore = controller._persistRestored;
-            if (overrodeRestore) {
+            controller._ssrAt = historyLoading() ? 0 : Date.now();
+            // A record view's row is remembered, for a list of the same
+            // render to adopt over.
+            markAdopted(controller, isList || { row: rows[0] });
+            // This render adopted: its other views do not adopt again while
+            // the catch-up read runs.
+            if (fresh) controller._ssrAdoptedSync = store.lastSync;
+            adopted = true;
+            const overrode = controller._persistRestored || fresh;
+            if (overrode) {
                 controller._persistRestored = false;
                 controller.etag = null;
                 controller.etagUrl = null;
                 controller.etags = null;
                 controller.etagPending = null;
             }
+            if (fresh && controller.snapshots) controller.snapshots.clear();
             this._queryIngest(controller, rows, { seed: true, source: 'ssr' });
-            if (overrodeRestore && controller.active) {
+            // A read already running started before this markup was adopted
+            // (a component that subscribes to the query, a getQuery() before
+            // the scan, a persist restore), as a load over an empty store or a
+            // refresh of rows this markup replaces. The adopted rows are data:
+            // it is a stale refresh now. Inside a declared fresh:N window,
+            // with no write waiting, it is not needed at all.
+            // A source still waiting on a URL token raised isLoading with no
+            // read running; adopted rows are data either way.
+            // A read the app asked for (invalidate(), a plain refresh(),
+            // invalidateQueries(), a stream's signal) says the data changed,
+            // which this markup may not show: markup a library puts back as it
+            // was, or a render that started before the change. Its answer may
+            // be older than these rows, so it is cancelled all the same, and
+            // one more read goes out after the markup, as those calls always
+            // read; the signals waiting on the cancelled read wait on that one.
+            const running = controller.inflightRun != null;
+            const quiet = (running || overrode) && controller.rungs.freshSecs > 0 && !controller.pendingWrites;
+            const cur = controller.currentRead;
+            const asked = quiet && running && cur && cur.id === controller.inflightRun && cur.asked ? cur : null;
+            if (quiet && running) {
+                controller.runId++;
+                if (controller.abort) { controller.abort.abort(); controller.abort = null; }
+                controller.inflightRun = null;
+                // The adopted rows answer a signal waiting on that read.
+                if (!asked) answerSignals(controller);
+            }
+            engineWrite(() => {
+                store.isLoading = false;
+                if (quiet) store.isStale = false;
+                else if (running) store.isStale = true;
+            });
+            if (asked) {
+                this._queryFetch(controller, { conditional: !asked.hard, _asked: true });
+            } else if (overrode && controller.active && !freshFor(controller, store, controller._ssrAt)) {
                 this._queryFetch(controller, { conditional: true });
             }
         };
 
+        const sm = this.ssrManager;
+        // A query declared late is drained with no instance: the component
+        // that owns the markup is found from it.
+        let inst = instance;
+        if (!inst) {
+            const owner = el.closest(this._attrSelector('component'));
+            inst = owner && this.componentInstances.get(owner.dataset.componentId);
+        }
+        const def = inst && (this.componentDefinitions.get(inst.name) || inst.definition);
         if (isList) {
             const rows = [];
             // key -> adopted server element, consumed by the list renderer's
@@ -1768,31 +2051,83 @@ export const QuerySystemMethods = {
             const adoptedByKey = new Map();
             const keyProp = controller.key;
             const keyed = typeof controller.config.key === 'string';
+            const track = { bound: new Set(), seeded: new Set() };
+            const parsed = [];
             for (const child of el.children) {
-                if (child.tagName === 'TEMPLATE') continue;
-                const row = readFields(child, {});
+                if (child.tagName !== 'TEMPLATE') parsed.push([child, readFields(child, {}, track)]);
+            }
+            // A component computed bound bare in a row is not a field of the
+            // row, as in a data-list row.
+            if (sm) sm._dropComputedFields({ rowsOf: parsed.map((p) => p[1]), ...track }, def);
+            for (const [child, row] of parsed) {
                 // A row with no field or seed of its own has no key: a keyed
                 // query does not adopt it.
                 if (keyed && Object.keys(row).length === 0) continue;
                 // Its nested lists are parsed into it (a path its fields or
                 // seed already set keeps that value).
-                if (__FEATURE_SSR__ && this.ssrManager) this.ssrManager._parseQueryRowLists(child, el, row, instance);
+                if (__FEATURE_SSR__ && sm) sm._parseQueryRowLists(child, el, row, inst);
                 if (Object.keys(row).length > 0) {
                     rows.push(row);
                     if (row[keyProp] !== undefined) adoptedByKey.set(row[keyProp], child);
                 }
+            }
+            if (__DEV__ && sm) {
+                sm._warnListStructure(el, sm._rowsOf(el));
+                for (const [child, row] of parsed) sm._warnRowFields(child, el, row, def, 'data-query="' + controller.name + '"');
             }
             if (rows.length > 0) {
                 if (adoptedByKey.size > 0) {
                     el._ssrAdoptedByKey = adoptedByKey;
                     if (__FEATURE_SSR__ && this._ssrNoteSharedList) this._ssrNoteSharedList(el, instance);
                 }
-                if (!seeded) adopt(rows);
+                // A list's rows are the query's rows: one that mounts after a
+                // record view of the same render (adopted, or held back for a
+                // list) adopts over it, and the record's other fields join
+                // its row.
+                const recordFirst = !!prior && prior !== true;
+                if (recordFirst) {
+                    const target = rowFor(rows, prior.row);
+                    if (target) fillMissing(target, prior.row);
+                }
+                if (!seeded || recordFirst) adopt(rows);
+            } else if (!seeded && [...el.children].every((child) => NOT_A_ROW.test(child.tagName))) {
+                // A list holding only its template is the server's answer of
+                // zero rows.
+                adopt([]);
             }
         } else {
             const record = readFields(el, {});
+            // A list in the record that reads the record's field gives it
+            // its rows.
+            if (__FEATURE_SSR__ && sm) sm._parseQueryRowLists(el, el, record, inst, true);
+            if (viewAfter) {
+                // After another view of the same render: its fields the row
+                // lacks join the row (a held record view's, until a list of
+                // the render takes them).
+                if (prior.held) fillMissing(prior.row, record);
+                else {
+                    const target = rowFor(store.rows, record);
+                    if (target) engineWrite(() => fillMissing(target, record));
+                }
+                return;
+            }
+            // A record view of a query that a list also shows does not cut
+            // the list's rows to its one row of fewer fields; a list of the
+            // same render still to come takes its fields, and reads. If none
+            // comes, the record view reads once the render is in.
+            if (Object.keys(record).length > 0 && fresh && (store.rows.length > 1 || controller.hasList)) {
+                markAdopted(controller, { row: record, held: true });
+                const at = controller._ssrAt;
+                setTimeout(() => {
+                    if (controller._ssrAt === at && controller.active && controller.inflightRun == null &&
+                        !freshFor(controller, store, at)) this._queryFetch(controller, { conditional: true });
+                });
+                return;
+            }
             if (Object.keys(record).length > 0) adopt([record]);
         }
+        // New markup the parse gave no rows for still asks the server.
+        if (fresh && !adopted && controller.active && !freshFor(controller, store, controller._ssrAt)) this._queryFetch(controller, { conditional: true });
     },
 
     /**
@@ -1825,7 +2160,10 @@ export const QuerySystemMethods = {
     _queryIngest(controller, data, { append = false, gentle = false, seed = false, patch = false, reconcile = false, source = null, restoreAt = null } = {}) {
         // Any full delivery (fetch, stream, append page) is fresher than
         // whatever a superseded fetch was carrying: the miss is subsumed.
-        if (!patch && !seed) controller.missedArrival = false;
+        if (!patch && !seed) {
+            controller.missedArrival = false;
+            controller.readError = null;
+        }
         // Every caller declares where the rows came from. The behavior
         // flags alone decide the apply mode; the source feeds dev
         // introspection and diagnostics. controller.lastSource holds it
@@ -1986,7 +2324,9 @@ export const QuerySystemMethods = {
         // by construction, a write confirmation is a patch. Only called at
         // the two `reconcile` call sites; a non-reconcile call (append's
         // shared code path) skips straight to reconcileRow, unchanged.
-        const isPlainObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+        // A confirmed value merges in only when it is a plain object; a Date,
+        // a Map, or a class instance is a value and lands as itself.
+        const isMergeTarget = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
         // Depth-capped and cycle-safe, same shape as findNonRoundTrippable
         // above: a confirmation is application data (a function `to:` or a
         // `confirmation` callback's return value), and JSON.parse can never
@@ -1996,7 +2336,7 @@ export const QuerySystemMethods = {
         // holds only the current path, so a sub-object reused in two fields
         // is not mistaken for a cycle and merges at both.
         const mergePatchRow = (resolved, cur, depth = 0, seen = new Set()) => {
-            const out = isPlainObject(cur) ? mergeData({}, cur) : {};
+            const out = isMergeTarget(cur) ? mergeData({}, cur) : {};
             const capped = depth >= 5 || seen.has(resolved);
             if (!capped) seen.add(resolved);
             for (const f in resolved) {
@@ -2168,11 +2508,9 @@ export const QuerySystemMethods = {
                     // flags so isStale cannot stick forever.
                     if (controller.pendingWrites === 0) {
                         controller.deferredConfirm = false;
-                        store.isLoading = false;
-                        store.isStale = false;
                         store.error = null;
-                        store.syncError = null;
-                        store.lastSync = Date.now();
+                        store.syncError = controller.readError || null;
+                        landConfirm(controller, store, true);
                     } else {
                         controller.deferredConfirm = 'write';
                     }
@@ -2542,8 +2880,9 @@ export const QuerySystemMethods = {
         controller._wasActive = true;
         // The catch-up fetch, unless a read is already running: an app that
         // sets its route and calls refresh() before the section mounts would
-        // otherwise see that request aborted and re-issued here.
-        if (controller.inflightRun == null) {
+        // otherwise see that request aborted and re-issued here. Server
+        // markup adopted inside a declared fresh:N window stands in for it.
+        if (controller.inflightRun == null && !freshFor(controller, this._queryStore(controller), controller._ssrAt)) {
             this._queryFetch(controller, { conditional: resumed });
         }
         const r = controller.rungs;
@@ -2553,25 +2892,35 @@ export const QuerySystemMethods = {
             }
         };
         // Event rungs honor the freshness window: a focus flick seconds
-        // after a sync should not refetch. Staleness overrides the window
-        // (doubt wins), and the gate never sees poll ticks or explicit
-        // refresh()/invalidate() calls.
-        const eventGuarded = () => {
-            if (r.freshSecs > 0) {
-                const s = this._queryStore(controller);
-                // The age must be a real elapsed span. A device clock that
-                // moved BACKWARD after a sync makes this negative, which is
-                // less than any window and would suppress every fire until
-                // real time caught up. A negative age says the clock moved,
-                // not that the data is fresh, so the window stops applying
-                // (the persist restore gate refuses a negative age for the
-                // same reason).
-                const age = s ? Date.now() - s.lastSync : -1;
-                if (s && !s.isStale && s.lastSync !== null &&
-                    age >= 0 && age < r.freshSecs * 1000) return;
+        // after a sync, or after server markup was adopted, should not
+        // refetch. The gate never sees poll ticks or explicit
+        // refresh()/invalidate() calls. The current read, still running,
+        // answers a focus or a back-forward restore: firing one now would
+        // abort it and send it again (Firefox fires focus while the page
+        // loads). It does not answer `online`: it went out before the outage
+        // and its connection may be dead. A read a write has superseded is
+        // dropped when it lands, so it answers nothing. A held event still
+        // checks whether anything observes the query, so one left with a read
+        // that never answers is torn down after the grace.
+        const eventGuarded = (e) => {
+            if (controller.inflightRun === controller.runId && !(e && e.type === 'online')) {
+                this._queryLifecycleCheck(controller);
+                return;
             }
+            const s = this._queryStore(controller);
+            // A focus before the page has finished loading is the page
+            // arriving, not the user coming back (Firefox fires one per
+            // load): a read that has already landed answers it. A failed
+            // read leaves lastSync unset or the store stale, so it reads.
+            if (e && e.type === 'focus' && document.readyState !== 'complete' && s && s.lastSync && !s.isStale) return;
+            if (freshFor(controller, s, Math.max(s ? s.lastSync : 0, controller._ssrAt))) return;
             guarded();
         };
+        // A page restored from the back-forward cache was left and has come
+        // back, whatever the query's rungs: it catches up as at activation.
+        const restored = (e) => { if (e.persisted) eventGuarded(); };
+        window.addEventListener('pageshow', restored);
+        controller._listeners.push(['pageshow', restored]);
         if (r.focus) {
             window.addEventListener('focus', eventGuarded);
             controller._listeners.push(['focus', eventGuarded]);
@@ -2601,7 +2950,7 @@ export const QuerySystemMethods = {
 
     /**
      * Resolve the stream endpoint's :tokens exactly as a read resolves
-     * from's. Endpoint = config.stream, falling back to a
+     * from's. Endpoint = config.stream (or its url), falling back to a
      * string `from` (the design ruling keeps the shorthand but allows an
      * explicit stream URL; same-URL overloading is fragile through real
      * proxies). Returns null when there is no URL at all, else
@@ -2609,10 +2958,7 @@ export const QuerySystemMethods = {
      * null-strip before token lookup, matching the read path.
      */
     _queryResolveStreamUrl(controller, params) {
-        const cfg = controller.config;
-        const raw = typeof cfg.stream === 'string'
-            ? cfg.stream
-            : (typeof cfg.from === 'string' ? cfg.from : null);
+        const raw = streamTemplate(controller.config);
         if (!raw) return null;
         const map = withoutNulls(params != null ? params : this._queryResolveParams(controller));
         return interpolateUrl(raw, (t) => ownValue(map, t));
@@ -2687,7 +3033,10 @@ export const QuerySystemMethods = {
      * after error clears them and catches up conditionally.
      */
     _queryOpenStream(controller, streamUrl) {
-        const es = new EventSource(streamUrl);
+        // withCredentials sends the browser's cookies for the stream's origin
+        // when it is not the page's (the page's own get them regardless).
+        const s = controller.config.stream;
+        const es = new EventSource(streamUrl, { withCredentials: !!(s && s.withCredentials) });
         controller.es = es;
         controller.streamUrl = streamUrl;
         if (__DEV__ && !controller._warnedStreamHeaders) {
@@ -2703,14 +3052,14 @@ export const QuerySystemMethods = {
                 wfError(WF_ERRORS.QUERY_STREAM_HEADERS, {
                     warn: true,
                     context: `Query "${controller.name}": declared headers cannot apply to the sse stream (EventSource carries no headers); the stream connects without them`,
-                    suggestion: 'Authenticate the stream another way, e.g. a token in the stream URL query string, or cookie auth'
+                    suggestion: 'Authenticate the stream another way, e.g. a token in the stream URL query string, or cookie auth (stream: { url, withCredentials: true } for a stream on another origin)'
                 });
             }
         }
         const store = () => this._queryStore(controller);
         let hadError = false;
         let staleBeforeError = false;
-        es.onmessage = (ev) => {
+        const onMessage = (ev) => {
             // One real message proves the endpoint speaks SSE: the WF-989
             // dead-endpoint pattern below is permanently disqualified.
             if (__DEV__) controller._streamGotMessage = true;
@@ -2725,7 +3074,7 @@ export const QuerySystemMethods = {
                         warn: true,
                         context: `Query "${controller.name}": SSE message was not valid JSON; treating it as an invalidation signal (warned once; later non-JSON messages invalidate silently)`
                     });
-                    this._queryFetch(controller, { conditional: true });
+                    this._queryFetch(controller, { conditional: true, _signal: true });
                     return;
                 }
                 const s = store();
@@ -2744,7 +3093,7 @@ export const QuerySystemMethods = {
                     const msg = errText(e);
                     const hadRows = s.lastSync !== null || (s.rows && s.rows.length > 0);
                     engineWrite(() => {
-                        if (hadRows) s.syncError = msg;
+                        if (hadRows) s.syncError = controller.readError = msg;
                         else { s.error = msg; s.isLoading = false; }
                     });
                     return;
@@ -2753,6 +3102,8 @@ export const QuerySystemMethods = {
                 // fetch, then apply through the store (single flush).
                 controller.runId++;
                 if (controller.abort) { controller.abort.abort(); controller.abort = null; controller.inflightRun = null; }
+                // The pushed rows are newer than any signal waiting for a read.
+                answerSignals(controller);
                 if (__DEV__ && controller.hasRecord && parsed == null
                     && warnOnce(controller, WF_ERRORS.QUERY_NULL_RECORD)) {
                     wfError(WF_ERRORS.QUERY_NULL_RECORD, {
@@ -2766,9 +3117,15 @@ export const QuerySystemMethods = {
                 // rows-last ordering, owned by the choke point.
                 this._queryIngest(controller, parsed, { gentle: true, source: 'stream' });
             } else {
-                this._queryFetch(controller, { conditional: true });
+                this._queryFetch(controller, { conditional: true, _signal: true });
             }
         };
+        // A server may name its messages (`event: update`), and EventSource
+        // delivers a named one only to a listener for that name: streamEvent
+        // lists the events the query hears, in place of unnamed messages.
+        const names = controller.config.streamEvent;
+        if (names == null) es.onmessage = onMessage;
+        else for (const name of [].concat(names)) es.addEventListener(name, onMessage);
         es.onerror = () => {
             // First error of an outage: remember whether doubt PREDATED it.
             // The handler below stamps isStale, and the reopen gate must
@@ -2800,7 +3157,7 @@ export const QuerySystemMethods = {
                 const scfg = controller.config;
                 if (controller._streamDeadCount >= 2
                     && typeof scfg.from === 'string'
-                    && (typeof scfg.stream !== 'string' || scfg.stream === scfg.from)
+                    && streamTemplate(scfg) === scfg.from
                     && warnOnce(controller, WF_ERRORS.QUERY_SSE_JSON_ENDPOINT)) {
                     wfError(WF_ERRORS.QUERY_SSE_JSON_ENDPOINT, {
                         warn: true,
@@ -2809,10 +3166,11 @@ export const QuerySystemMethods = {
                     });
                 }
             }
+            // Rows synced, or adopted from server markup, are now in doubt.
             const s = store();
-            if (s && s.lastSync !== null) {
+            if (s && (s.lastSync !== null || controller._ssrAt !== null)) {
                 engineWrite(() => {
-                    s.syncError = 'stream interrupted';
+                    s.syncError = controller.readError = 'stream interrupted';
                     s.isStale = true;
                 });
             }
@@ -2821,6 +3179,7 @@ export const QuerySystemMethods = {
             if (!hadError) return; // initial open: activation fetch covers it
             hadError = false;
             const s = store();
+            if (controller.readError) controller.readError = '';
             if (s) { engineWrite(() => { s.syncError = null; }); }
             // The reopen catch-up honors the declared freshness window
             // (the fresh:N gate). A flapping stream — a proxy recycling idle
@@ -2838,9 +3197,12 @@ export const QuerySystemMethods = {
             // doubt would make the window unreachable on this path.
             // Pre-outage doubt (a pending patch) still overrides — the
             // focus rung's rule. No token = 0 = every reopen catches up.
+            // The window runs from the later of the last sync and the
+            // adoption of server markup, as the event rungs' does.
             const freshSecs = controller.rungs.freshSecs;
-            const age = s ? Date.now() - s.lastSync : -1;   // negative = clock moved, not fresh
-            if (freshSecs > 0 && !staleBeforeError && s && s.lastSync !== null &&
+            const at = s ? Math.max(s.lastSync, controller._ssrAt) : 0;
+            const age = Date.now() - at;   // negative = clock moved, not fresh
+            if (freshSecs > 0 && !staleBeforeError && at > 0 &&
                 age >= 0 && age < freshSecs * 1000) {
                 return;
             }
@@ -2930,7 +3292,7 @@ export const QuerySystemMethods = {
         if (!sel) {
             const needle = '*="' + CSS.escape('$' + name + '.') + '"]';
             sel = ['bind', 'bind-attr', 'bind-class', 'bind-style', 'bind-html', 'show', 'render', 'list', 'model']
-                .map((n) => '[data-wf-' + n + needle + (this.options.useWfPrefixOnly ? '' : ',[data-' + n + needle))
+                .map((n) => '[data-wf-' + n + needle + (this._wfOnly(n) ? '' : ',[data-' + n + needle))
                 .join(',');
             cache.set(name, sel);
         }
@@ -2986,6 +3348,9 @@ export const QuerySystemMethods = {
         // settle clears the marker only after its rejection propagates; a
         // re-observation in between must still get its catch-up fetch.
         controller.inflightRun = null;
+        // Nothing observes the query, so a signal waiting on that read is
+        // answered here; reactivation catches up.
+        answerSignals(controller);
         this._queryRetryCancel(controller);
         controller.retryAttempt = 0;
         controller.active = false;
@@ -3057,18 +3422,20 @@ export const QuerySystemMethods = {
             store.lastSync = null;
         });
         controller.accumulated = false;
+        controller._ssrAt = null;
         controller.lastUrl = null;
         controller.snapUrl = null;
         controller.snapAt = 0;
         controller.deferredConfirm = false;
         controller.missedArrival = false;
+        controller.readError = null;
         // Exactly the writes in flight right now; anything older has settled.
         const cleared = new Set();
         for (const wid of controller.inflightWrites.keys()) cleared.add(wid);
         controller._clearedWrites = cleared.size > 0 ? cleared : null;
     },
 
-    _queryFetch(controller, { params, conditional, append, _retry, _queued, clear } = {}) {
+    _queryFetch(controller, { params, conditional, append, _retry, _queued, clear, _signal, _asked } = {}) {
         const wf = this;
         const store = this._queryStore(controller);
         if (!store) return Promise.resolve();
@@ -3206,7 +3573,7 @@ export const QuerySystemMethods = {
                         });
                     }
                 }
-                if (store.lastSync === null && !(store.rows && store.rows.length > 0)) {
+                if (!hasData(controller, store)) {
                     engineWrite(() => { store.isLoading = true; });
                 }
                 return Promise.resolve();
@@ -3221,6 +3588,7 @@ export const QuerySystemMethods = {
         // the page while the app's page counter has moved on. Only an
         // explicit refresh() without append (a reset) still supersedes, and
         // it cancels the queued appends.
+        const resetting = !conditional && !append && !!controller.appendTail;
         if (!_retry && !_queued && controller.appendTail) {
             if (append) {
                 const gen = controller.appendGen;
@@ -3233,6 +3601,36 @@ export const QuerySystemMethods = {
             controller.appendTail = null;
         }
 
+        // A signal that the data may have changed (invalidate(),
+        // invalidateQueries(), a plain refresh(), a stream's empty or
+        // non-JSON message) leaves a running read to land: the change may be
+        // newer than what that read returns, so one more read goes out after
+        // it, and every signal until then joins that read. A refresh() among
+        // them makes it unconditional. A signal whose params now resolve to
+        // another URL asks for a different list and replaces the read, and so
+        // does a refresh() of a function source, whose inputs the engine
+        // cannot see.
+        const key = built ? withQuery(built.url, merged) : '';
+        if (_signal && !resetting && controller.inflightRun === controller.runId && controller.currentRead
+            && controller.currentRead.key === key && (conditional || built)) {
+            let t = controller.trailing;
+            if (!t) {
+                t = controller.trailing = { hard: false, p: null, done: null, on: controller.currentRead.id };
+                t.p = new Promise((r) => { t.done = r; });
+                const after = () => {
+                    if (controller.trailing !== t) return;
+                    // A page load started meanwhile is waited for, not reset.
+                    const pr = wf._queryFetch(controller, { conditional: !t.hard || !!controller.appendTail, _asked: true });
+                    // A call that started no read (it waits on an appended
+                    // page, or on a URL token) answers the signals itself.
+                    if (controller.trailing === t) { controller.trailing = null; t.done(pr); }
+                };
+                controller.currentRead.raw.then(after, after);
+            }
+            if (!conditional) t.hard = true;
+            return t.p;
+        }
+
         // The stream follows the reads: this fetch's resolved
         // params are the freshest URL truth, so the sse rung opens or
         // follows here, before the request departs. Idempotent — an
@@ -3240,6 +3638,11 @@ export const QuerySystemMethods = {
         if (controller.rungs.sse && controller.active) {
             this._querySyncStream(controller, resolvedParams);
         }
+
+        // A read of the list that starts after those signals answers them,
+        // whatever started it, in place of the one they were waiting for.
+        const answers = !append && controller.trailing;
+        if (answers) controller.trailing = null;
 
         const fetchArgs = { params: resolvedParams, conditional, append, _retry: true };
         const id = ++controller.runId;
@@ -3251,19 +3654,30 @@ export const QuerySystemMethods = {
         const settled = () => { if (controller.inflightRun === id) controller.inflightRun = null; };
         // A superseded run's promise resolves with its successor's, so an
         // awaited refresh(), invalidate() or invalidateQueries() means "the
-        // rows are current now", not "my request was aborted". An append is
-        // also the tail the next append queues behind.
+        // rows are current now", not "my request was aborted"; one that a
+        // signal arrived during resolves with the read that signal sends (only
+        // the read it waits on: the read after it may itself wait on this
+        // one). An append is also the tail the next append queues behind.
         const follow = (pr) => {
-            const w = pr.then(() => (id !== controller.runId && controller.currentRead && controller.currentRead.id !== id
-                ? controller.currentRead.p : undefined));
-            controller.currentRead = { id, p: w };
+            const w = pr.then(() => (controller.trailing && controller.trailing.on === id ? controller.trailing.p
+                : id !== controller.runId && controller.currentRead && controller.currentRead.id !== id
+                    ? controller.currentRead.p : undefined));
+            // asked: a read the app asked for, a signal that the data changed
+            // (or the read sent for signals that joined one), while the query
+            // held rows from the server (markup it adopted, or a read that
+            // landed): the signal says those rows changed. Before then the
+            // page's first render answers it. hard: a refresh() among them,
+            // so it goes out unconditional.
+            const asked = !!(_signal || _asked) && !!store && (store.lastSync !== null || controller._ssrAt != null);
+            controller.currentRead = { id, p: w, raw: pr, key, asked, hard: asked && !conditional };
+            if (answers) answers.done(w);
             return append && !_retry && !_queued ? trackAppend(w) : w;
         };
 
         // Seeded rows (initial: config, SSR adoption) count as usable data:
         // the catch-up fetch is a stale refresh, never a "loading" state
         // that would flash skeletons over content the user can see.
-        const hadData = store.lastSync !== null || (store.rows && store.rows.length > 0);
+        const hadData = hasData(controller, store);
         engineWrite(() => {
             if (!hadData) store.isLoading = true;
             else store.isStale = true;
@@ -3320,8 +3734,9 @@ export const QuerySystemMethods = {
             // (A URL source's failed request is already in the network log.)
             if (typeof cfg.from === 'function') console.error(`[WildflowerJS] Query "${controller.name}": from() failed:`, err);
             engineWrite(() => {
-                if (hadData) {
-                    store.syncError = msg;      // transient: rows preserved
+                // Read now: markup adopted while the read ran is data too.
+                if (hasData(controller, store)) {
+                    store.syncError = controller.readError = msg; // transient: rows preserved
                 } else {
                     store.error = msg;          // hard: no usable data
                     store.isLoading = false;
@@ -3335,6 +3750,7 @@ export const QuerySystemMethods = {
             } catch (e) {
                 applyError(e);
                 settled();
+                if (answers) answers.done();
                 return Promise.resolve();
             }
         }
@@ -3345,7 +3761,7 @@ export const QuerySystemMethods = {
         // legitimately consume different subsets of the same params.
         const ac = new AbortController();
         controller.abort = ac;
-        const url = withQuery(built.url, merged);
+        const url = key;
         // A restore deferred by an unresolvable token (URL guard): the
         // first fetch to resolve a URL settles the comparison — a match
         // paints here, before the request departs (ahead of any
@@ -3407,7 +3823,9 @@ export const QuerySystemMethods = {
             }
         }
 
-        return follow(fetch(url, { signal: ac.signal, headers })
+        const init = { signal: ac.signal, headers };
+        if (historyLoading()) init.cache = 'no-cache';
+        return follow(fetch(url, init)
             .then((resp) => {
                 // Before the supersession guard: a dropped response still
                 // made the request, and the ride-along already happened.
@@ -3419,6 +3837,7 @@ export const QuerySystemMethods = {
                 if (resp.status === 304) {
                     controller.retryAttempt = 0; // a 304 is a successful sync
                     controller.missedArrival = false; // server-confirmed current
+                    controller.readError = null;
                     if (controller.pendingWrites > 0) {
                         // Same deferral as a full sync: "nothing changed"
                         // cannot report fresh over pending optimistic state.
@@ -4046,7 +4465,7 @@ export const QuerySystemMethods = {
                     suggestion: 'Resolve with nothing (undefined) for this behavior without the warn, or have confirmation return the saved record itself.'
                 });
                 maybeClearAliases();
-                return store.invalidate();
+                return wf._queryFetch(controller, { conditional: true });
             }
             // result is a non-null object from here on (the arm above).
             if (!Array.isArray(result)) {
@@ -4093,7 +4512,7 @@ export const QuerySystemMethods = {
                         suggestion: `Resolve with nothing (undefined) for this behavior without the warn, or echo the key onto the parsed body to apply it as the row's record`
                     });
                     maybeClearAliases();
-                    return store.invalidate();
+                    return wf._queryFetch(controller, { conditional: true });
                 }
                 if (rk !== kk()) {
                     // The server corrected the key (tmp-id -> real id):
@@ -4143,13 +4562,7 @@ export const QuerySystemMethods = {
                 if (controller.pendingWrites === 0) {
                     const held = controller.deferredConfirm;
                     controller.deferredConfirm = false;
-                    engineWrite(() => {
-                        store.isStale = false;
-                        if (held) {
-                            store.isLoading = false;
-                            store.lastSync = Date.now();
-                        }
-                    });
+                    engineWrite(() => landConfirm(controller, store, held));
                 }
             } else {
                 wf._queryIngest(controller, result, { patch: true, reconcile: true, source: 'write' });
@@ -4163,13 +4576,16 @@ export const QuerySystemMethods = {
                 // load exactly as the reject arm does. Fire-and-forget:
                 // the record already settled this write, so the caller's
                 // promise must not wait on the catch-up fetch.
-                store.invalidate();
-            } else if (controller.missedArrival && controller.pendingWrites === 0) {
+                wf._queryFetch(controller, { conditional: true });
+            } else if ((controller.missedArrival || controller.readError !== null) && controller.pendingWrites === 0) {
                 // A write superseded an arrival whose delivery was
                 // dropped; the signal that requested it is consumed.
-                // Catch up at the drain.
+                // Catch up at the drain. The same when the last read
+                // failed: the server has just answered, and the other rows
+                // are still in doubt. Not on the reject arm, where the read
+                // would take the write's own error off the screen.
                 controller.missedArrival = false;
-                store.invalidate();
+                wf._queryFetch(controller, { conditional: true });
             }
         };
 
@@ -4340,18 +4756,12 @@ export const QuerySystemMethods = {
                 // The drain: nothing pends, so the rollback has left the
                 // rows equal to the last known truth — staleness ends even
                 // when no confirm was held (a lone rejection must never
-                // strand "syncing" forever). A held confirm additionally
-                // lands its sync stamp. syncError stays — this rejection
-                // is still the latest news.
+                // strand "syncing" forever), unless a failed read is still
+                // owed. A held confirm additionally lands its sync stamp.
+                // syncError stays — this rejection is still the latest news.
                 const held = controller.deferredConfirm;
                 controller.deferredConfirm = false;
-                engineWrite(() => {
-                    store.isStale = false;
-                    if (held) {
-                        store.isLoading = false;
-                        store.lastSync = Date.now();
-                    }
-                });
+                engineWrite(() => landConfirm(controller, store, held));
                 if (held && controller.persistKey) {
                     // A server arrival landed mid-writes (its save was
                     // deferred with its confirm) and the drain arrived by
@@ -4375,12 +4785,12 @@ export const QuerySystemMethods = {
                 // This write superseded the initial load (the runId bump)
                 // and then failed; nothing else will ever fetch, so recover
                 // the interrupted first load.
-                store.invalidate();
+                wf._queryFetch(controller, { conditional: true });
             } else if (controller.missedArrival && controller.pendingWrites === 0) {
                 // Same catch-up as the confirm arm: a dropped arrival's
                 // signal never re-fires on its own.
                 controller.missedArrival = false;
-                store.invalidate();
+                wf._queryFetch(controller, { conditional: true });
             }
             throw err; // the caller's try/catch sees the failure
         };

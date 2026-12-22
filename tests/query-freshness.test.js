@@ -302,8 +302,8 @@ suite('data-query freshness window (fresh:N rung token)', () => {
         }
     })
 
-    // ── The stream-reopen catch-up honors the window (survey ruling #6, ─
-    // ruled 2026-08-29: the fresh:N gate, reused). A flapping stream — a
+    // ── The stream-reopen catch-up honors the window ──
+    // It goes through the same fresh:N gate. A flapping stream — a
     // proxy recycling idle connections, a fleet reconnecting after an
     // outage — otherwise fires one conditional catch-up per reopen per
     // client, synchronized, with no backoff. One deliberate difference
@@ -462,6 +462,123 @@ suite('data-query freshness window (fresh:N rung token)', () => {
             es.onopen()
             await settle()
             expect(fetchCount, 'pre-outage doubt is not the window\'s to tolerate').toBe(before + 1)
+        })
+    })
+
+    it('a reconnect fire while a read is running sends a new read: the running one went out before the outage', async () => {
+        const q = uname('q'); const c = uname('c')
+        const calls = []
+        window.fetch = (url, opts) => {
+            const d = deferred()
+            calls.push({ d, signal: opts && opts.signal })
+            return d.promise
+        }
+        wildflower.query(q, { from: '/api/x.json', refresh: ['reconnect'] })
+        mountList(q, c)
+        await settle()
+        expect(calls.length, 'the read at mount').toBe(1)
+
+        window.dispatchEvent(new Event('online'))
+        await settle()
+        expect(calls.length, 'a new read').toBe(2)
+        expect(!!(calls[0].signal && calls[0].signal.aborted), 'the read from before the outage is aborted').toBe(true)
+        calls[1].d.resolve(jsonResponse([{ id: 1, name: 'v1' }]))
+        await settle()
+        expect(container.querySelector('.row').textContent).toBe('v1')
+    })
+
+    it('a focus or back-forward restore fire while a read is running lets that read finish and sends none of its own', async () => {
+        const q = uname('q'); const c = uname('c')
+        const calls = []
+        window.fetch = (url, opts) => {
+            const d = deferred()
+            calls.push({ d, signal: opts && opts.signal })
+            return d.promise
+        }
+        wildflower.query(q, { from: '/api/x.json', refresh: ['focus'] })
+        mountList(q, c)
+        await settle()
+        expect(calls.length, 'the read at mount').toBe(1)
+
+        // A browser that fires focus while the page loads (Firefox), a user
+        // back on the tab during a slow read.
+        window.dispatchEvent(new Event('focus'))
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+        await settle()
+        expect(calls.length, 'no second read').toBe(1)
+        expect(!!(calls[0].signal && calls[0].signal.aborted), 'the running read is not aborted').toBe(false)
+
+        calls[0].d.resolve(jsonResponse([{ id: 1, name: 'v1' }]))
+        await settle()
+        expect(container.querySelector('.row').textContent).toBe('v1')
+
+        // Once it has settled, a focus fire reads again.
+        window.dispatchEvent(new Event('focus'))
+        await settle()
+        expect(calls.length).toBe(2)
+        calls[1].d.resolve(jsonResponse([{ id: 1, name: 'v2' }]))
+        await settle()
+        expect(container.querySelector('.row').textContent).toBe('v2')
+    })
+
+    describe('a focus fire while the page is still loading', () => {
+        let state
+        beforeEach(() => {
+            state = 'interactive'
+            Object.defineProperty(document, 'readyState', { configurable: true, get: () => state })
+        })
+        afterEach(() => { delete document.readyState })
+
+        it('sends nothing once the first read has landed, and reads again after the page has loaded', async () => {
+            const q = uname('q'); const c = uname('c')
+            let fetchCount = 0
+            window.fetch = async () => jsonResponse([{ id: 1, name: `v${++fetchCount}` }])
+            wildflower.query(q, { from: '/api/x.json', refresh: 'focus' })
+            mountList(q, c)
+            await settle()
+            expect(fetchCount, 'the read at mount').toBe(1)
+
+            // Firefox fires focus while the page loads.
+            window.dispatchEvent(new Event('focus'))
+            await settle()
+            expect(fetchCount, 'no second read').toBe(1)
+            expect(container.querySelector('.row').textContent).toBe('v1')
+
+            state = 'complete'
+            window.dispatchEvent(new Event('focus'))
+            await settle()
+            expect(fetchCount, 'the user came back').toBe(2)
+            expect(container.querySelector('.row').textContent).toBe('v2')
+        })
+
+        it('reads again when the first read failed', async () => {
+            const q = uname('q'); const c = uname('c')
+            let fetchCount = 0
+            window.fetch = async () => {
+                if (++fetchCount === 1) throw new TypeError('offline')
+                return jsonResponse([{ id: 1, name: 'v2' }])
+            }
+            wildflower.query(q, { from: '/api/x.json', refresh: 'focus' })
+            mountList(q, c)
+            await settle()
+            expect(fetchCount).toBe(1)
+
+            window.dispatchEvent(new Event('focus'))
+            await settle()
+            expect(fetchCount).toBe(2)
+            expect(container.querySelector('.row').textContent).toBe('v2')
+        })
+
+        it('a reconnect still reads', async () => {
+            const q = uname('q'); const c = uname('c')
+            let fetchCount = 0
+            window.fetch = async () => jsonResponse([{ id: 1, name: `v${++fetchCount}` }])
+            wildflower.query(q, { from: '/api/x.json', refresh: ['focus', 'reconnect'] })
+            mountList(q, c)
+            await settle()
+            window.dispatchEvent(new Event('online'))
+            await settle()
+            expect(fetchCount).toBe(2)
         })
     })
 })

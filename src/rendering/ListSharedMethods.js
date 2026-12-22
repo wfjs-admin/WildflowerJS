@@ -388,6 +388,35 @@ export const ListSharedMethods = {
 
     },
 
+    /**
+     * Clear what a destroyed component left on its own list elements (not
+     * those of a component inside it) and on their rows, so a component
+     * mounted on the same element sets each list up anew.
+     * @param {HTMLElement} root - The destroyed component's element
+     */
+    _releaseComponentLists(root)
+    {
+        const listSel = this._attrSelector('list') + ',' + this._attrSelector('query');
+        const componentSel = this._attrSelector('component');
+        const lists = root.querySelectorAll(listSel);
+        for (let i = -1; i < lists.length; i++) {
+            const el = i === -1 ? root : lists[i];
+            if (i === -1 ? !el.matches(listSel) : el.parentElement.closest(componentSel) !== root) continue;
+            // An update still queued for the old context finds no element and
+            // is dropped, so it cannot mount the list for the old instance.
+            if (el._listContext) el._listContext.element = null;
+            el._listContext = null;
+            el._initialRenderDone = false;
+            el._lastDataFingerprint = undefined;
+            for (const row of el.children) row._listIndex = undefined;
+            // A server-rendered list is adopted again from what it shows.
+            if (__FEATURE_SSR__ && el._ssrPhase) {
+                el._ssrPhase = null;
+                if (this.ssrManager) this.ssrManager.protectedLists.delete(el);
+            }
+        }
+    },
+
     // From ComponentScanning.
 
     /**

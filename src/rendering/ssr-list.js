@@ -18,9 +18,9 @@
  * _shouldPreventContentUpdate.
  */
 
-import { ssrAdoptedElements, ssrStateChangedElements, ssrItemWriteMarks, ssrTakeoverAtActivation } from '../core/DomMetadata.js';
+import { ssrItemWriteMarks, ssrTakeoverAtActivation } from '../core/DomMetadata.js';
 import { applyShow, applyModel } from '../core/BindingWriters.js';
-import { wfError, WF_ERRORS } from '../core/wfUtils.js';
+import { wfError, WF_ERRORS, ownTextWrites } from '../core/wfUtils.js';
 
 // The binding attributes a row's own scope reads (a data-list in the row is
 // a list of its own).
@@ -31,7 +31,20 @@ const _ROW_BINDINGS = ['bind', 'bind-html', 'bind-attr', 'bind-class', 'bind-sty
 // (_ssrFollowShared).
 const ssrSharedOwners = new WeakSet();
 
+// Marks a server row's position in the takeover's row map, where a row with
+// no key is filed. A position never equals an item's key, number or text.
+const SSR_INDEX = String.fromCharCode(0) + 'i';
+
 export const SSRListMethods = {
+    /**
+     * The takeover map's key for the server row at position `i`, for an
+     * item with no key.
+     * @private
+     */
+    _ssrIndexKey(i) {
+        return SSR_INDEX + i;
+    },
+
     /**
      * The entities a binding's path or expression names, or null: $name
      * outside quoted text (a template literal counts what its ${ } hold),
@@ -129,11 +142,7 @@ export const SSRListMethods = {
         if (!names) return false;
         const el = meta.element;
         for (const name of names) {
-            // A plugin is an entity too; _externalFindTarget knows stores and
-            // components only.
-            const present = (__FEATURE_PLUGINS__ && this._pluginStates && this._pluginStates.has(name)) ||
-                this._externalFindTarget(name);
-            if (!present ||
+            if (!this._ssrEntityPresent(name) ||
                 (__FEATURE_QUERY__ && name === el._wfRecordQuery && this._queryLateEls && this._queryLateEls.has(name))) {
                 if (__DEV__) this._ssrNoteLateEntity(name, meta);
                 return true;
@@ -141,6 +150,70 @@ export const SSRListMethods = {
         }
         meta._ssrNames = null;
         return false;
+    },
+
+    /**
+     * Whether a store, component or plugin has this name now. A plugin is an
+     * entity too; _externalFindTarget knows stores and components only.
+     * @private
+     */
+    _ssrEntityPresent(name) {
+        return !!((__FEATURE_PLUGINS__ && this._pluginStates && this._pluginStates.has(name)) ||
+            this._externalFindTarget(name));
+    },
+
+    /**
+     * Whether a binding of a server-rendered row names an entity that is not
+     * registered yet: such a binding is not painted, so the server's content
+     * stays until the entity arrives.
+     * @private
+     */
+    _ssrRowWaits(rowEl, expression) {
+        const names = this._ssrEntityNames(expression);
+        if (!names) return false;
+        for (const name of names) {
+            if (this._ssrEntityPresent(name)) continue;
+            if (__DEV__) this._ssrNoteLateEntity(name, { element: rowEl, path: expression });
+            return true;
+        }
+        return false;
+    },
+
+    /**
+     * The compiled bindings a server-rendered row paints from. While an entity
+     * they name is missing, that is a copy without the bindings that name it,
+     * and the row is marked _ssrLate; once every entity is there, the
+     * template's own metadata, and the mark goes. The row's dependencies are
+     * walked from the full metadata, so the entity's arrival repaints it.
+     * @private
+     */
+    _ssrRowMetadata(rowEl, metadata) {
+        let names = metadata._ssrRowNames;
+        const text = (rec) => rec.spec.expression || rec.spec.path;
+        if (names === undefined) {
+            names = new Set();
+            for (const rec of metadata._appProgram || []) (this._ssrEntityNames(text(rec)) || []).forEach((n) => names.add(n));
+            metadata._ssrRowNames = names;
+        }
+        const missing = [...names].filter((name) => !this._ssrEntityPresent(name)).join();
+        rowEl._ssrLate = missing !== '';
+        if (!missing) return (rowEl._compiledMetadata = metadata);
+        let late = metadata._ssrLateCopy;
+        if (!late || late._ssrMissing !== missing) {
+            const kept = metadata._appProgram.filter((rec) => !this._ssrRowWaits(rowEl, text(rec)));
+            const specs = new Set(kept.map((rec) => rec.spec));
+            const only = (evaluators) => evaluators && evaluators.filter((spec) => specs.has(spec));
+            late = metadata._ssrLateCopy = {
+                ...metadata,
+                _ssrMissing: missing,
+                _appProgram: kept,
+                classEvaluators: only(metadata.classEvaluators),
+                styleEvaluators: only(metadata.styleEvaluators),
+                attrEvaluators: only(metadata.attrEvaluators),
+                _pos: undefined
+            };
+        }
+        return (rowEl._compiledMetadata = late);
     },
 
     /**
@@ -157,9 +230,7 @@ export const SSRListMethods = {
         const el = meta.element;
         const path = meta.path;
         setTimeout(() => {
-            const arrived = (__FEATURE_PLUGINS__ && this._pluginStates && this._pluginStates.has(name)) ||
-                this._externalFindTarget(name);
-            if (arrived || !el || !el.isConnected) {
+            if (this._ssrEntityPresent(name) || !el || !el.isConnected) {
                 noted.delete(name);
                 return;
             }
@@ -686,10 +757,6 @@ export const SSRListMethods = {
         } else if (element._lastDataFingerprint !== fingerprint) {
             element._lastDataFingerprint = fingerprint;
             needsRender = true;
-            // Mark SSR lists as having state changes to allow re-rendering
-            if (element._ssrPhase || ssrAdoptedElements.has(element)) {
-                ssrStateChangedElements.add(element);
-            }
         } else if (hasOperationHint) {
             needsRender = true;
         } else if (element._forceTemplateRerender) {
@@ -816,8 +883,8 @@ export const SSRListMethods = {
     _trySSRHydrationForMapArray(element, data, context, instance, sm) {
         this._log('debug', 'SSR: Hydrating server-rendered list with mapArray mode');
 
-        // Get existing SSR items from DOM (exclude template elements)
-        const ssrItems = this._getListItems(element, { requireDataIndex: false });
+        // The server rows, as the parse counted them (SSRManager._rowsOf).
+        const ssrItems = this.ssrManager ? this.ssrManager._rowsOf(element) : this._getListItems(element, { requireDataIndex: false });
 
         if (ssrItems.length === 0 || !Array.isArray(data)) {
             return false; // No items to hydrate
@@ -911,7 +978,7 @@ export const SSRListMethods = {
             this._refreshSSRRowComponentProps(itemEl, itemProxy, listPath);
 
             // Store element reference
-            const itemKey = itemProxy && itemProxy[keyProp] !== undefined ? itemProxy[keyProp] : i;
+            const itemKey = itemProxy && itemProxy[keyProp] !== undefined ? itemProxy[keyProp] : this._ssrIndexKey(i);
             itemElements.set(itemKey, itemEl);
         }
 
@@ -1015,7 +1082,7 @@ export const SSRListMethods = {
         if (__FEATURE_QUERY__ && context) {
             const tpl = element.querySelector(':scope > template');
             if (tpl && tpl.content && tpl.content.querySelector(this._attrSelector('query'))) {
-                this._transformQueryElementsInTemplate(tpl.content);
+                this._transformQueryElementsInTemplate(tpl.content, instance);
                 this._detectAndRegisterListRelationships(element);
             }
         }
@@ -1080,11 +1147,15 @@ export const SSRListMethods = {
             model: this._getAttr(itemEl, 'model'),
             show: this._getAttr(itemEl, 'show')
         };
+        for (const type in ds) {
+            if (ds[type] && this._ssrRowWaits(itemEl, ds[type])) ds[type] = null;
+        }
         this._bindRootElementData(itemEl, item, ds, itemIndex, context);
 
         // OPTIMIZATION: Use pre-computed metadata if provided (avoids per-item string concat + Map lookup)
         const listContext = itemEl._rowList;
-        const compiledMetadata = precomputedMetadata !== null ? precomputedMetadata : this._getCompiledMetadata(listContext);
+        let compiledMetadata = precomputedMetadata !== null ? precomputedMetadata : this._getCompiledMetadata(listContext);
+        if (compiledMetadata) compiledMetadata = this._ssrRowMetadata(itemEl, compiledMetadata);
 
         let allElements;
 
@@ -1146,7 +1217,12 @@ export const SSRListMethods = {
                     itemEl._boundTextNode = document.createTextNode(strValue);
                     itemEl.insertBefore(itemEl._boundTextNode, itemEl.firstChild);
                 } else {
-                    itemEl._boundTextNode.textContent = strValue;
+                    // An in-place text write, counted as the framework's own.
+                    const node = itemEl._boundTextNode;
+                    if (node.data !== strValue) {
+                        node.data = strValue;
+                        if (node.isConnected) ownTextWrites.n++;
+                    }
                 }
             }
         }
@@ -1285,6 +1361,9 @@ export const SSRListMethods = {
                 model: this._getAttr(el, 'model'),
                 show: this._getAttr(el, 'show')
             };
+            for (const type in dataset) {
+                if (dataset[type] && this._ssrRowWaits(itemEl, dataset[type])) dataset[type] = null;
+            }
             const tagName = el.tagName;
             const isInput = tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT';
 

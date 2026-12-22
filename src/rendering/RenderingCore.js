@@ -2615,6 +2615,9 @@ export const RenderingCoreMethods = {
         const belongsToComponent = (el) => {
             if (listBoundElements.has(el)) return false; // Skip list-bound elements
             if (el.closest('[data-use-template-rendered]')) return false; // Skip slot template bindings
+            // Content another component portaled into this one is that component's.
+            const portaled = el.closest('[data-portaled-from]');
+            if (portaled && portaled.getAttribute('data-portaled-from') !== instance.id) return false;
             // SSR lists: Skip elements inside data-list containers within SSR components
             // (SSR list items exist as real DOM elements before the list renderer runs,
             // so listBoundElements won't catch them yet; use DOM check instead)
@@ -3195,6 +3198,13 @@ export const RenderingCoreMethods = {
     _executeHtmlBindForEffect(meta, value, instance) {
         const el = meta.element;
         const htmlValue = value == null ? '' : String(value);
+        // Server markup adopted as this value stays: a component mounted in
+        // it has changed innerHTML, and rewriting would mount it again.
+        if (__FEATURE_SSR__ && el._wfAdoptedHtml !== undefined) {
+            const adopted = el._wfAdoptedHtml;
+            el._wfAdoptedHtml = undefined;
+            if (adopted === htmlValue) return;
+        }
         const sanitized = this._sanitizeOrPassHTML(htmlValue);
 
         if (el.innerHTML !== sanitized) {

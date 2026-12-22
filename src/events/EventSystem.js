@@ -5,13 +5,15 @@
  */
 
 import { actionBoundElements, keyModifiersCache, boundActionsCache, storedTemplateCache, storedTemplatesCache } from '../core/DomMetadata.js';
-import { pathResolver, WF_ERRORS, wfError, isNegatedPath } from '../core/wfUtils.js';
+import { pathResolver, WF_ERRORS, wfError, isNegatedPath, stubReplayedEvents } from '../core/wfUtils.js';
 import { applyShow } from '../core/BindingWriters.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 
 // The options handed to the call when an action's delay has already been
 // waited out (see _handleActionWithContext / _runAction).
 const NO_DELAY = { delay: 0 };
+// Components that have replayed a queued action since init (_runAction).
+const replayedOne = new WeakSet();
 
 // The options every action starts from; the element's data-event-* modifiers
 // are merged over them (_mergeEventConfigs).
@@ -238,7 +240,8 @@ const _eventCore = {
                 }
 
                 // Create a unique key for this action
-                const actionKey = `action-${instance.id}-${methodName}-${eventType}-${Date.now()}`;
+                // Unique per binding: destroy removes each listener by this key.
+                const actionKey = `action-${instance.id}-${methodName}-${eventType}-${this._handlerKeySeq = (this._handlerKeySeq || 0) + 1}`;
 
                 // Cache key modifiers at bind time (static attributes, no need to re-parse per event)
                 if (!keyModifiersCache.get(el)) keyModifiersCache.set(el, this._parseKeyModifiers(el));
@@ -297,7 +300,8 @@ const _eventCore = {
                     event: eventType,
                     handler,
                     options: listenerOptions,
-                    componentId: instance.id
+                    componentId: instance.id,
+                    bindingKey
                 });
 
             });
@@ -541,6 +545,34 @@ const _eventCore = {
         const { element, componentInstance } = actionContext;
         if (waited) options = NO_DELAY;
 
+        // Before init the call waits in the component's queue and works out
+        // its row when it replays, once the rows are live. A server-rendered
+        // component registered late replays before its activation timer, so
+        // a row there is activated first. An action does not run when its
+        // element is gone, or when an earlier replayed action left its row
+        // holding another item (a list draws after the replays, so a removed
+        // row is still on the page then).
+        if (!componentInstance._initReady && !componentInstance._inMethodExecution) {
+            if (__DEV__) stubReplayedEvents(componentInstance.name, methodName, [event]);
+            if (event && typeof event === 'object') event._wfHandled = true;
+            (componentInstance._pendingActions || (componentInstance._pendingActions = [])).push(() => {
+                if (element.isConnected) {
+                    const sm = __FEATURE_SSR__ && this.ssrManager;
+                    if (sm && sm.isProtected(componentInstance.element) && element.closest(this._attrSelector('list'))
+                        && !this._findListItemAncestor(element)) sm.activateComponent(componentInstance.element);
+                    if (!replayedOne.has(componentInstance) || !this._rowItemGone(element, componentInstance)) {
+                        replayedOne.add(componentInstance);
+                        return this._runAction(actionContext, methodName, actionArgs, event, options, waited);
+                    }
+                }
+                if (__DEV__) wfError(WF_ERRORS.REPLAY_TARGET_GONE, {
+                    warn: true,
+                    context: `Component '${componentInstance.name}': action '${methodName}' was queued before init, and when it replayed its element was gone or its row held another item, so it does not run`
+                });
+            });
+            return;
+        }
+
         // Prepare detail object for list items
         let detail = {};
 
@@ -570,6 +602,30 @@ const _eventCore = {
 
         if (actionArgs && actionArgs.length > 0) { detail.args = actionArgs; }
         this._invokeActionHandler(componentInstance, methodName, event, element, detail, actionArgs, options);
+    },
+    /**
+     * Whether the row an element is in no longer holds its item: a replayed
+     * action before it removed or moved the item, and the list has not drawn
+     * that yet. Compared by the key the list renders by (data-key, else id),
+     * so an item replaced by a copy with the same key is the same item; by
+     * identity when the items have no such field.
+     * @private
+     */
+    _rowItemGone(element, componentInstance) {
+        if (!__FEATURE_LISTS__) return false;
+        const row = this._findListItemAncestor(element);
+        if (!row || row._itemData === undefined) return false;
+        const listEl = this._findRowList(row);
+        const list = listEl && this._resolveRowListArray(listEl, this._getAttr(listEl, 'list'), componentInstance);
+        if (!Array.isArray(list)) return false;
+        if (row._listIndex >= list.length) return true;
+        const now = list[row._listIndex];
+        const key = this._getAttr(listEl, 'key') || 'id';
+        const was = row._itemData;
+        if (now && was && typeof now === 'object' && (now[key] !== undefined || was[key] !== undefined)) return now[key] !== was[key];
+        const rsm = componentInstance.stateManager;
+        const raw = (x) => rsm && rsm.toRaw ? rsm.toRaw(x) : x;
+        return raw(now) !== raw(row._itemData);
     },
     /**
      * Invoke an action handler with error handling and optional delay.
@@ -1951,7 +2007,10 @@ export const ListEventDelegationMethods = {
             // count: at bind time the rows are not yet appended, so children.length
             // reads 0 and any info.last/info.length frame would resolve wrong.
             const listLength = parentListContext?.data?.length ?? (listContainer?.children?.length || 0);
-            const conditionValue = this._evaluateListItemCondition(condPath, item, instance, index, listLength);
+            // (In a server row waiting for a store the condition names, the
+            // server's element stays until the store decides.)
+            const conditionValue = !!(__FEATURE_SSR__ && itemElement._ssrLate && this._ssrRowWaits(itemElement, condPath)) ||
+                this._evaluateListItemCondition(condPath, item, instance, index, listLength);
 
             if (isRenderMode) {
                 // Handle data-render for list items

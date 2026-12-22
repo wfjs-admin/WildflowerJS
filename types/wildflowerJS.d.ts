@@ -2,7 +2,7 @@
  * WildflowerJS TypeScript Definitions
  * A lightweight reactive framework with no build step required
  *
- * @version 1.5.12
+ * @version 1.6.0
  * @license MIT
  *
  * The script-tag bundles assign `window.wildflower`. The ESM bundles export
@@ -1047,8 +1047,11 @@ export interface QueryConfig<T = any> {
 
   refresh?: RefreshRung | RefreshRung[];
 
-  /** Event-stream URL for the 'sse' rung (defaults to `from` when `from` is a URL) */
-  stream?: string;
+  /** Event-stream URL for the 'sse' rung (defaults to `from` when `from` is a URL). The object form's withCredentials sends the browser's cookies to a stream on another origin */
+  stream?: string | { url?: string; withCredentials?: boolean };
+
+  /** The stream's event names the query hears, in place of unnamed messages ('message'), e.g. 'update' */
+  streamEvent?: string | string[];
 
   /** Retries after a failed read, with backoff (default: 0) */
   retry?: number;

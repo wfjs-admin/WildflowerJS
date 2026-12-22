@@ -382,8 +382,10 @@ declare namespace WF {
         /** Rows held before the first fetch. */
         initial?: T[];
         refresh?: RefreshRung | RefreshRung[];
-        /** Event-stream URL for the 'sse' rung. Defaults to `from` when `from` is a URL. */
-        stream?: string;
+        /** Event-stream URL for the 'sse' rung. Defaults to `from` when `from` is a URL. The object form's withCredentials sends the browser's cookies to a stream on another origin. */
+        stream?: string | { url?: string; withCredentials?: boolean };
+        /** The stream's event names the query hears, in place of unnamed messages ('message'), e.g. 'update'. */
+        streamEvent?: string | string[];
         /** Retries after a failed sync. Default 0. */
         retry?: number;
         /** true, or a storage key. Last confirmed rows survive a reload. */

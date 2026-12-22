@@ -107,13 +107,17 @@ const _escapeName = (n) => n.replace(/[$]/g, '\\$');
 // list); nested lists' templates are checked through their parent template.
 const _wf517Warned = new Set();
 function _warnRowRootRender(listEl, instance) {
-    const listPath = listEl.getAttribute('data-list') || listEl.getAttribute('data-wf-list') || '';
+    // Read through the prefix-mode helpers: a plain data-render the mode
+    // leaves to another library is not this list's.
+    const wf = window.wildflower;
+    if (!wf) return;
+    const listPath = wf._getAttr(listEl, 'list') || '';
     for (const tpl of listEl.querySelectorAll(':scope > template')) {
         const content = tpl.content;
         if (!content) continue;
         const roots = content.children;
         for (let i = 0; i < roots.length; i++) {
-            const cond = roots[i].getAttribute('data-render') || roots[i].getAttribute('data-wf-render');
+            const cond = wf._getAttr(roots[i], 'render');
             if (cond === null) continue;
             const key = ((instance && instance.name) || '?') + ':' + listPath;
             if (_wf517Warned.has(key)) continue;
@@ -126,7 +130,7 @@ function _warnRowRootRender(listEl, instance) {
         }
         // Lists nested in this template arrive in rows without their own
         // <template> (it is extracted with the parent's), so check them here.
-        for (const nested of content.querySelectorAll('[data-list], [data-wf-list]')) {
+        for (const nested of content.querySelectorAll(wf._attrSelector('list'))) {
             _warnRowRootRender(nested, instance);
         }
     }

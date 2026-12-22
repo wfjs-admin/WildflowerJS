@@ -26,8 +26,6 @@ export const needsComponentInitSet = new WeakSet();
 /** Elements adopted from SSR (server-side rendered) */
 export const ssrAdoptedElements = new WeakSet();
 
-/** SSR list elements whose state has changed (allows re-rendering) */
-export const ssrStateChangedElements = new WeakSet();
 
 /** Adopted SSR lists that received an item-level write since their last render */
 export const ssrItemWriteMarks = new WeakSet();

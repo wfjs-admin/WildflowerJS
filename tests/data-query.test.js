@@ -150,7 +150,7 @@ suite('data-query engine probe', () => {
         wildflower.query(q, { from: '/api/x.json' })
         mountList(q, c)
         await settle(40)                                   // fetch #1 in flight
-        wildflower.getQuery(q).refresh()                   // fetch #2 supersedes
+        wildflower.getQuery(q).refresh({ params: { page: 2 } })   // fetch #2 supersedes
         await settle(40)
         pending[1](jsonResponse([{ id: 2, name: 'second' }]))
         await settle(40)
@@ -946,7 +946,7 @@ suite('data-query engine probe', () => {
         expect(container.querySelector('.st').textContent.trim()).toBe('30')
     })
 
-    it('ssr adoption: empty server container falls back to a normal load', async () => {
+    it('ssr adoption: an empty server container is the server\'s answer of zero rows; the catch-up is a stale refresh', async () => {
         const q = uname('q'); const c = uname('c')
         let release
         window.fetch = () => new Promise(res => { release = () => res(jsonResponse([{ id: 1, name: 'first' }])) })
@@ -962,8 +962,9 @@ suite('data-query engine probe', () => {
         wildflower.scan(container)
         await settle(40)
 
-        // Nothing to adopt: this is an ordinary first load.
-        expect(wildflower.getQuery(q).isLoading).toBe(true)
+        // The empty list is data: no loading state while the read runs.
+        expect(wildflower.getQuery(q).isLoading).toBe(false)
+        expect(wildflower.getQuery(q).isStale).toBe(true)
         expect(container.querySelectorAll('.row').length).toBe(0)
 
         release()

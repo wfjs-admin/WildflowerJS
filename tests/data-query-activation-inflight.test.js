@@ -5,8 +5,9 @@
  * mounts had that request aborted and re-issued by the activation catch-up
  * a moment later, so every cold load and every return to an idled view cost
  * two identical requests. Activation still installs its rungs, and still
- * fetches when nothing is in flight; an explicit refresh() still supersedes
- * whatever is running.
+ * fetches when nothing is in flight. An explicit refresh() of the same URL
+ * sends its read once the running one lands; one with new params replaces
+ * the running read.
  */
 
 import { describe, it, expect, beforeEach, afterEach, beforeAll } from 'vitest'
@@ -158,7 +159,7 @@ suite('activation with a request in flight', () => {
         expect(calls[calls.length - 1].etag).toBe('"v1"')
     })
 
-    it('an explicit refresh() still supersedes a request in flight', async () => {
+    it('an explicit refresh() over a request in flight sends its own read when that one lands', async () => {
         const q = uname('q'); const c = uname('c')
         wildflower.query(q, { from: '/api/items', key: 'id' })
         holds = true
@@ -169,7 +170,29 @@ suite('activation with a request in flight', () => {
         const s = wildflower.getQuery(q)
         const p = s.refresh()
         await settle(30)
+        expect(calls.length, 'the running read is left to land').toBe(1)
+        release()
+        await settle(30)
+        expect(calls.length, 'then the refresh reads').toBe(2)
+        expect(calls[1].etag, 'unconditionally').toBeUndefined()
+        release()
+        await p
+        await settle(60)
+        expect(container.querySelectorAll('li').length).toBe(1)
+    })
+
+    it('a refresh() with new params supersedes a request in flight', async () => {
+        const q = uname('q'); const c = uname('c')
+        wildflower.query(q, { from: '/api/items', key: 'id' })
+        holds = true
+        mount(q, c)
+        await settle(150)
+        expect(calls.length).toBe(1)
+
+        const p = wildflower.getQuery(q).refresh({ params: { page: 2 } })
+        await settle(30)
         expect(calls.length).toBe(2)
+        expect(calls[1].url).toContain('page=2')
         release()
         await p
         await settle(60)

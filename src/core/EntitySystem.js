@@ -7,7 +7,7 @@
 import { RAW_TARGET } from '../state/ContextProxy.js';
 import { pathResolver, wfError, WF_ERRORS, PENDING_BINDING, setOwn, isDigits } from '../core/wfUtils.js';
 import { beginBatchScope, endBatchScope, discardScheduled, microtask, toRaw as graphToRaw } from '../state/reactive-graph/core.js';
-import { entityMissed } from '../state/StoreManager.js';
+import { entityMissed, nameShadowsStoreAtLookup } from '../state/StoreManager.js';
 
 /**
  * Path listeners strictly below a path whose value was replaced, each with
@@ -194,6 +194,7 @@ export const EntitySystemMethods = {
             const components = this.getComponentsByType(entityNameOrId);
             if (components.length > 0) {
                 target = components[0];
+                if (__DEV__) nameShadowsStoreAtLookup(this.storeManager, entityNameOrId);
             } else if (this.storeManager) {
                 // Try to find as a store component
                 target = this.storeManager.getStoreComponentByName(entityNameOrId);
@@ -1543,8 +1544,8 @@ export const EntitySystemMethods = {
      * Removes the manual try/catch boilerplate and makes batch usage
      * exception-safe by construction. Sync-only: if `fn` returns a
      * Promise, the batch is applied/cancelled before the Promise
-     * resolves. For async work, use the start/apply/cancel API
-     * directly and manage the lifetime explicitly.
+     * resolves. startBatch() and applyBatch() do not hold across an
+     * `await` either: a write after one needs a batch of its own.
      *
      * @param {Function} fn - Function to run inside the batch
      * @returns {WildflowerJS} - For method chaining

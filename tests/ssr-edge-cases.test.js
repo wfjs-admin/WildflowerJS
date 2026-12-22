@@ -265,11 +265,13 @@ describeIfSSR('SSR Edge Cases', () => {
       expect(wildflower.ssrManager.getPhase(null)).toBe('uninitialized')
       expect(wildflower.ssrManager.getPhase(undefined)).toBe('uninitialized')
 
-      // isProtected/isActivated/isComplete return falsy for null
+      // SSRProtectionContext is exported.
+      expect(typeof wildflower.SSRProtectionContext).toBe('function')
+
+      // isProtected/isActivated return falsy for null
       // (due to JS short-circuit: `element && ...` returns null when element is null)
       expect(!wildflower.ssrManager.isProtected(null)).toBe(true)
       expect(!wildflower.ssrManager.isActivated(null)).toBe(true)
-      expect(!wildflower.ssrManager.isComplete(null)).toBe(true)
 
       // shouldSkipListClearing with invalid input shouldn't crash
       let didThrow = false

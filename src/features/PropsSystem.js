@@ -349,7 +349,7 @@ export const PropsSystemMethods = {
         // Both prefixes are read; in exclusive mode only data-wf-prop-*. Neither
         // prefix matches data-props / data-wf-props (the 's' is not a '-').
         const attributes = element.attributes;
-        const propPrefixes = this.options.useWfPrefixOnly ? ['data-wf-prop-'] : ['data-wf-prop-', 'data-prop-'];
+        const propPrefixes = this._wfOnly('prop') ? ['data-wf-prop-'] : ['data-wf-prop-', 'data-prop-'];
 
         for (let i = 0; i < attributes.length; i++)
         {

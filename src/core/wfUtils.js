@@ -130,6 +130,12 @@ export function __wf_str(v) {
  */
 export const NO_ITEM = /*#__PURE__*/ Object.freeze(/*#__PURE__*/ Object.create({ toString() { return ''; } }));
 
+// The framework's own in-place text writes to nodes in the page since the
+// document observer last ran. Each makes a characterData record, as another
+// library's morph does; the observer takes a batch with no more such records
+// than this count for the framework's own.
+export const ownTextWrites = { n: 0 };
+
 export function __wf_txt(el, s) {
     // Fast path: a single text-node child (the common bound-element shape after
     // first render) is mutated in place via its .data, preserving node identity.
@@ -139,7 +145,10 @@ export function __wf_txt(el, s) {
     // multi-child, or element-child cases fall back to textContent (unchanged).
     const fc = el.firstChild;
     if (fc !== null && fc.nodeType === 3 && fc.nextSibling === null) {
-        if (fc.data !== s) fc.data = s;
+        if (fc.data !== s) {
+            fc.data = s;
+            if (fc.isConnected) ownTextWrites.n++;
+        }
     } else if (el.textContent !== s) {
         el.textContent = s;
     }
@@ -178,6 +187,37 @@ export const isDigits = (s) => {
     }
     return true;
 };
+
+/**
+ * The prefix mode a data-wf-prefix value, setWfPrefixMode() argument, or
+ * config({ wfPrefixNames }) value asks for. "true" or true: every attribute
+ * data-wf- only. A list of base names, as an array or a string separated by
+ * commas or spaces: only those names. "false" or "": neither. Any other value
+ * counts as a boolean. Development builds warn on a name written with data-
+ * or capitals, which matches no attribute.
+ * @returns {{ only: boolean, names: string[]|null }}
+ */
+export function parseWfPrefix(value) {
+    if (typeof value === 'string') {
+        value = value.trim();
+        if (value === 'true') return { only: true, names: null };
+        value = value === 'false' ? [] : value.split(/[\s,]+/).filter(Boolean);
+    }
+    if (!Array.isArray(value)) return { only: !!value, names: null };
+    const names = value.slice();
+    if (__DEV__) {
+        for (const n of names) {
+            if (typeof n === 'string' && (n.startsWith('data-') || n !== n.toLowerCase())) {
+                wfError(WF_ERRORS.CONFIG_INVALID, {
+                    warn: true,
+                    context: `data-wf-prefix name "${n}" matches no attribute`,
+                    suggestion: `Write the name without data- and in lowercase: "${n.replace(/^data-(wf-)?/i, '').toLowerCase()}"`
+                });
+            }
+        }
+    }
+    return { only: false, names: names.length ? names : null };
+}
 
 /**
  * The page's localStorage, or null when there is none or it cannot be read.
@@ -422,6 +462,7 @@ const WF_ERRORS_DEV_ONLY = {
     ROOT_BINDING_CHILD_SCOPE: { code: 'WF-521', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding on a nested component\'s root element reads the component around it, and names a value only the nested component has' }) },
     BINDING_METHOD: { code: 'WF-522', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding names a component method, calls a computed, or shows a function; bindings read state and computeds' }) },
     PROP_PATH_ROW_FIELD: { code: 'WF-523', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A data-prop path on a component in a list row is read from the parent, and the row has a field with that name too' }) },
+    NAME_SHADOWS_STORE: { code: 'WF-524', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A $name reference reads a component, and a store or data-query has the same name' }) },
 
     // Action/event errors (600-699)
     ACTION_HANDLER_ERROR: { code: 'WF-601', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error in action handler' }) },
@@ -430,6 +471,7 @@ const WF_ERRORS_DEV_ONLY = {
     REPLAY_STALE_EVENT: { code: 'WF-605', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Stale event API called in an action replayed after init' }) },
     ACTION_STORE_SHORTHAND: { code: 'WF-606', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: '$entity.path cannot name an action handler' }) },
     ROW_ACTION_CAPTURE: { code: 'WF-607', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'data-event-capture has no effect on this action: it is dispatched by a listener it shares (a list\'s, for an action in a list row), which runs after the capture phase' }) },
+    REPLAY_TARGET_GONE: { code: 'WF-608', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'An action queued before init does not run: when it replayed, its element was gone or its row held another item' }) },
 
     // Router errors (700-799)
     ROUTE_NOT_FOUND: { code: 'WF-701', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Route not found' }) },
@@ -438,9 +480,16 @@ const WF_ERRORS_DEV_ONLY = {
     ROUTE_NO_MATCH: { code: 'WF-708', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'No route matched for path' }) },
 
     // SSR errors (800-899)
-    SSR_ACTIVATION_ERROR: { code: 'WF-801', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error during SSR activation' }) },
-    SSR_HYDRATION_ERROR: { code: 'WF-802', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error during hydration' }) },
+    // WF-801 and WF-802 are reserved: no code path raises them, and no other
+    // error takes those numbers.
     SSR_ENTITY_NOT_REGISTERED: { code: 'WF-803', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding in server-rendered markup reads a store, plugin or query that is not registered, so it keeps its server content and does not update' }) },
+    SSR_FIELD_NO_SOURCE: { code: 'WF-804', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'An expression in server-rendered markup reads a state field that nothing on the page fills, so the field starts from its declared value' }) },
+    SSR_VISIBILITY_MISMATCH: { code: 'WF-805', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A data-show or data-render in server-rendered markup disagrees with the starting state, so activation changes what the server showed' }) },
+    SSR_NUMBER_UNREADABLE: { code: 'WF-806', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A data-type="number" element in server-rendered markup shows text that is not a number, so it gives no starting value' }) },
+    SSR_ROW_NO_BINDINGS: { code: 'WF-807', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A server-rendered list row holds none of the template\'s bindings, so it is not read as the row it shows' }) },
+    SSR_LIST_ON_TABLE: { code: 'WF-808', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'data-list or data-query is on a <table>, so the HTML parser put the server\'s rows in a <tbody> that adopts as one row' }) },
+    SSR_ROW_ROOT_BIND_CHILDREN: { code: 'WF-809', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A server-rendered list row has data-bind on its own element and holds other elements, which the binding replaces' }) },
+    SSR_NESTED_UNMARKED: { code: 'WF-810', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A component inside a data-ssr="true" component has no data-ssr of its own, and content it showed at load is gone' }) },
 
     // Store errors (900-999)
     STORE_EXTERNAL_ERROR: { code: 'WF-905', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error in external() accessing store' }) },
@@ -695,6 +744,30 @@ export function wfError(errorDef, options = {}) {
         // is not.
         log(`[${errorDef.code}] ${errorDocUrl(errorDef.code)}`);
         if (cause) log(cause);
+    }
+}
+
+/**
+ * Development builds: an action queued before init replays after it, when
+ * the browser has long since processed its event's default action, so
+ * preventDefault() and the stopPropagation() pair do nothing then. They are
+ * stubbed on the queued event to say so (WF-605); data-event-prevent on the
+ * element is the reliable tool.
+ */
+export function stubReplayedEvents(name, methodName, args) {
+    if (!__DEV__) return;
+    for (const a of args) {
+        if (a && typeof a.preventDefault === 'function' && typeof a.type === 'string') {
+            for (const m of ['preventDefault', 'stopPropagation', 'stopImmediatePropagation']) {
+                if (typeof a[m] === 'function') {
+                    a[m] = () => wfError(WF_ERRORS.REPLAY_STALE_EVENT, {
+                        warn: true,
+                        context: `Component '${name}': action '${methodName}' was queued before init and replayed after it; ${m}() at replay time is a no-op (the browser already processed the ${a.type} event)`,
+                        suggestion: 'Put data-event-prevent on the element to block the default reliably.'
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1075,7 +1148,8 @@ export function mergeData(target) {
     return target;
 }
 
-const isPlainObject = (v) => {
+/** An object literal or a null-prototype object; not an array, a Date, a Map, or a class instance. */
+export const isPlainObject = (v) => {
     const p = v !== null && typeof v === 'object' && Object.getPrototypeOf(v);
     return p === Object.prototype || p === null;
 };
@@ -1084,14 +1158,20 @@ const isPlainObject = (v) => {
  * mergeData one level at a time: where `target` and `src` both hold a plain
  * object, `target` gets a copy of its object with `src`'s fields merged in the
  * same way, so a nested object keeps the fields `src` does not carry. Arrays
- * and every other value are replaced. Writes into `target` itself and never
- * into an object nested in it, which may be shared (a definition's state).
- * An own `__proto__` key in `src` is skipped, as mergeData skips it.
+ * and every other value are replaced, except an array of `src` in `partial`
+ * (a set of arrays that hold only some positions): it merges into a copy of
+ * `target`'s array position by position, the same way. Writes into `target`
+ * itself and never into an object nested in it, which may be shared (a
+ * definition's state). An own `__proto__` key in `src` is skipped, as
+ * mergeData skips it.
  */
-export function mergeNested(target, src) {
+export function mergeNested(target, src, partial) {
     for (const k of Object.keys(src)) {
         if (k === '__proto__') continue;
-        target[k] = isPlainObject(target[k]) && isPlainObject(src[k]) ? mergeNested({ ...target[k] }, src[k]) : src[k];
+        const t = target[k], s = src[k];
+        target[k] = isPlainObject(t) && isPlainObject(s) ? mergeNested({ ...t }, s, partial)
+            : partial && Array.isArray(t) && partial.has(s) ? mergeNested([...t], s, partial)
+            : s;
     }
     return target;
 }

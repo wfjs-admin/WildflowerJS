@@ -8,7 +8,8 @@ import { createStateManager } from '../state/createStateManager.js';
 import { componentArrived } from '../state/StoreManager.js';
 import { microtask } from '../state/reactive-graph/core.js';
 import { RAW_TARGET, getContextMethod } from '../state/ContextProxy.js';
-import { objectUtils, pathResolver, wfError, WF_ERRORS, COMPUTED_EVAL, wfYield } from '../core/wfUtils.js';
+import { objectUtils, pathResolver, wfError, WF_ERRORS, COMPUTED_EVAL, wfYield, stubReplayedEvents } from '../core/wfUtils.js';
+import { boundActionsCache } from '../core/DomMetadata.js';
 
 // Late registration (wildflower.component() after the page-load scan) can
 // match any number of elements. Initializing them all in one synchronous
@@ -205,6 +206,8 @@ export const ComponentLifecycleMethods = {
         // miss the page-load SSR preparation pass, so we handle it here)
         const isSSR = __FEATURE_SSR__ && this.ssrManager && this._getAttr(element, 'ssr') === 'true';
         if (isSSR) {
+            // An element the parser has not finished waits for its markup.
+            if (this.ssrManager.holdIfIncomplete(element)) return null;
             this._prepareSSRElement(element);
         }
 
@@ -2400,28 +2403,7 @@ export const ComponentLifecycleMethods = {
                 && !instance._inMethodExecution
                 && COMPUTED_EVAL.owners.lastIndexOf(instance.id) === -1) {
                 if (!instance._pendingActions) instance._pendingActions = [];
-                // A8 (DX diagnostics sweep, dev only): the queued call replays
-                // AFTER init, when the browser has long since processed the
-                // event's default action — preventDefault()/stopPropagation()
-                // at replay time execute fine and do nothing. Stub them on the
-                // stale event so the silent no-op becomes a pointed warning
-                // (data-event-prevent on the element is the reliable tool: the
-                // framework applies it synchronously, before user code).
-                if (__DEV__) {
-                    for (const a of args) {
-                        if (a && typeof a.preventDefault === 'function' && typeof a.type === 'string') {
-                            for (const m of ['preventDefault', 'stopPropagation', 'stopImmediatePropagation']) {
-                                if (typeof a[m] === 'function') {
-                                    a[m] = () => wfError(WF_ERRORS.REPLAY_STALE_EVENT, {
-                                        warn: true,
-                                        context: `Component '${instance.name}': action '${methodName}' was queued before init and replayed after it; ${m}() at replay time is a no-op (the browser already processed the ${a.type} event)`,
-                                        suggestion: 'Put data-event-prevent on the element to block the default reliably.'
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+                if (__DEV__) stubReplayedEvents(instance.name, methodName, args);
                 // Capture a replay closure that re-enters this wrapper. Once
                 // _initReady is true, replay loops and each call falls through
                 // to the immediate-execution branch below.
@@ -2919,6 +2901,11 @@ export const ComponentLifecycleMethods = {
             this._cleanupCustomDirectivesInSubtree(instance.element, instance);
         }
 
+        // A server-rendered element mounted again adopts what the page shows.
+        if (__FEATURE_SSR__ && this.ssrManager && instance.element) {
+            this.ssrManager.releaseElement(instance.element);
+        }
+
         // Trigger plugin afterDestroy hook (only if plugin system is loaded)
         if (this._triggerHook) {
             this._triggerHook('component:afterDestroy', componentId);
@@ -2949,6 +2936,13 @@ export const ComponentLifecycleMethods = {
             for (let i = 0; i < cleanups.length; i++) {
                 try { cleanups[i](); } catch (e) { /* already gone */ }
             }
+        }
+
+        // A list element outlives its component when the element is mounted
+        // again (re-attached, registered again, brought back by a scan).
+        // What this instance left on it goes, so the next one sets it up anew.
+        if (__FEATURE_LISTS__ && instance.element && this._releaseComponentLists) {
+            this._releaseComponentLists(instance.element);
         }
 
         // Dispose every effect on this component's reactive surface. createEffect
@@ -3043,6 +3037,12 @@ export const ComponentLifecycleMethods = {
                         handler.handler,
                         handler.options
                     );
+                    // The element no longer has this action's listener, so a
+                    // component mounted on it again binds the action anew.
+                    if (handler.bindingKey) {
+                        const bound = boundActionsCache.get(handler.target);
+                        if (bound) bound.delete(handler.bindingKey);
+                    }
                 }
                 handlersToRemove.push(key);
             }

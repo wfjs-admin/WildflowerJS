@@ -5,8 +5,9 @@
  */
 
 import { createContextProxy, patchSelfReferences, warnCollisions } from '../state/ContextProxy.js';
-import { validateEntityDefinition, warnDefinitionCollisions, wfYield, WF_ERRORS, wfError } from '../core/wfUtils.js';
+import { validateEntityDefinition, warnDefinitionCollisions, wfYield, WF_ERRORS, wfError, ownTextWrites } from '../core/wfUtils.js';
 import { warnLifecycleActionNames } from './ComponentLifecycle.js';
+import { boundActionsCache } from '../core/DomMetadata.js';
 
 // Presence-only modifiers: the framework reads hasAttribute(), never the
 // value, so ="false" (or these other falsy spellings) is read as PRESENT
@@ -14,6 +15,22 @@ import { warnLifecycleActionNames } from './ComponentLifecycle.js';
 // diagnostic anywhere near the read sites (FormHandling.js, EventSystem.js,
 // ComponentLifecycle.js). Checked once per scan here rather than at each of
 // those read sites.
+// The document observer: added and removed nodes, text changed in place (a
+// morph sets a kept text node's value), the attributes the framework writes
+// onto an author's element for its own use, which another library may reset to
+// the server's copy (a morph, htmx 4's settle), and a component name another
+// library gives or takes (a morph from one page into the next). Only these
+// names produce attribute records, so the framework's classes, styles and
+// bound attributes cost the observer nothing.
+const OBSERVE_OPTIONS = {
+    childList: true,
+    characterData: true,
+    subtree: true,
+    attributes: true,
+    attributeOldValue: true,
+    attributeFilter: ['data-component-id', 'data-list', 'data-wf-list', 'data-key', 'data-wf-key', 'data-component', 'data-wf-component']
+};
+
 const PRESENCE_ONLY_MODIFIERS = ['model-lazy', 'model-number', 'model-trim', 'event-self', 'event-stop', 'event-prevent', 'event-outside', 'external'];
 const FALSY_MODIFIER_VALUES = new Set(['false', '0', 'no', 'off']);
 
@@ -143,11 +160,47 @@ _setupDynamicComponentDetection()
         {
             let needsScan = false;
             let needsGarbageCollection = false;
+            // Attributes the framework wrote that another library removed, and
+            // mounted lists whose children another library changed.
+            let restamp = null;
+            let retake = null;
+            let gone = null;
+            // Templates another library put into a mounted list, and the
+            // lists whose other children changed in the same batch.
+            let lone = null;
+            let touched = null;
+            let foreignAdded = null;
+            let foreignRemoved = null;
+            // Text changed in place, and how much of it the framework wrote.
+            let texts = null;
+            const ownText = ownTextWrites.n;
+            ownTextWrites.n = 0;
 
             // Check mutations for added/removed components
             // OPTIMIZATION: Use for loop with early exit instead of forEach
             for (let i = 0; i < mutations.length; i++) {
                 const mutation = mutations[i];
+                if (mutation.type === 'characterData') {
+                    (texts || (texts = [])).push(mutation.target);
+                    continue;
+                }
+                if (mutation.type === 'attributes') {
+                    if (mutation.attributeName.endsWith('component')) {
+                        // A mounted root that now names another component, or
+                        // none, lets its instance go (before the re-stamp, which
+                        // then finds no owner); a name on an element not mounted
+                        // is mounted by the scan.
+                        const el = mutation.target;
+                        const name = this._getAttr(el, 'component');
+                        let inst = null;
+                        for (const each of this.componentInstances.values()) if (each.element === el) { inst = each; break; }
+                        if (inst && inst.name !== name) this._destroyComponentQuiet(inst.id);
+                        if (name && el.isConnected && !(inst && inst.name === name)) needsScan = true;
+                        continue;
+                    }
+                    (restamp || (restamp = [])).push(mutation);
+                    continue;
+                }
                 if (mutation.type !== 'childList') continue;
 
                 // Framework-owned bulk removal (data-list full clear, pool clear):
@@ -178,6 +231,69 @@ _setupDynamicComponentDetection()
                     && mutation.addedNodes.length === target._wfOwnedAddition) {
                     target._wfOwnedAddition = undefined;
                     continue;
+                }
+
+                // A mounted list morphed by another library (the server's markup
+                // laid over its rows). Two signatures, and nothing else, since
+                // other code may legitimately put elements into a list or take
+                // rows out (a drag library moving rows between lists, a
+                // component appended to the container):
+                // - a <template> the renderer did not put back, with other
+                //   children of the list added or removed in the same batch:
+                //   the renderer removed its template at mount, and a morph
+                //   re-inserts the server's. A morph whose rows matched
+                //   inserts only the template, which is taken back out after
+                //   the walk; text it changed in a row retakes the list there;
+                // - in a list adopted from server rows (not yet backed by
+                //   mapArray), a row gone from the document. Such a list keeps
+                //   its template, so a morph shows there only as rows removed
+                //   or replaced; the list has no removals of its own (a
+                //   structural change backs it first), a row moved by other
+                //   code is still in the document, and a row data-render took
+                //   out is marked. In a rendered list a row removed by hand is
+                //   left as it is.
+                if (__FEATURE_LISTS__ && target._listContext && target._listContext.element === target) {
+                    let foreign = !!(retake && retake.has(target));
+                    const added = mutation.addedNodes;
+                    for (let j = 0; j < added.length; j++) {
+                        const node = added[j];
+                        if (node.nodeType !== 1) continue;
+                        if (node.nodeName !== 'TEMPLATE') (touched || (touched = new Set())).add(target);
+                        else if (!(target._wfOwnTemplates && target._wfOwnTemplates.includes(node))) (lone || (lone = [])).push(node);
+                    }
+                    // Rows gone from the document, kept so a retake can release
+                    // their components (the renderer releases its own).
+                    const removed = mutation.removedNodes;
+                    for (let j = 0; j < removed.length; j++) {
+                        const node = removed[j];
+                        if (node.nodeType === 1 && node.nodeName !== 'TEMPLATE') (touched || (touched = new Set())).add(target);
+                        if (node.nodeType !== 1 || node._listIndex === undefined || node.isConnected || node._wfRenderHidden) continue;
+                        if (!target._mapArrayInitialized) foreign = true;
+                        if (!gone) gone = new Map();
+                        const list = gone.get(target);
+                        if (list) list.push(node);
+                        else gone.set(target, [node]);
+                    }
+                    if (foreign) (retake || (retake = new Set())).add(target);
+                } else {
+                    // Markup another library put into a component or took out
+                    // of one, judged after the walk (_bindForeignChanges). Rows,
+                    // pool entities and the framework's own inserted sections
+                    // are the framework's.
+                    const added = mutation.addedNodes;
+                    for (let j = 0; j < added.length; j++) {
+                        const node = added[j];
+                        if (node.nodeType !== 1 || node._listIndex !== undefined || node._wfInserted
+                            || (__FEATURE_POOLS__ && node._poolEntity)) continue;
+                        (foreignAdded || (foreignAdded = [])).push(target, node);
+                    }
+                    const removed = mutation.removedNodes;
+                    for (let j = 0; j < removed.length; j++) {
+                        const node = removed[j];
+                        if (node.nodeType !== 1 || node._listIndex !== undefined
+                            || (__FEATURE_POOLS__ && node._poolEntity)) continue;
+                        (foreignRemoved || (foreignRemoved = [])).push(target, node);
+                    }
                 }
 
                 // Check for new components (only if we haven't already found one)
@@ -234,9 +350,66 @@ _setupDynamicComponentDetection()
                     }
                 }
 
-                // Early exit if we've found both
-                if (needsScan && needsGarbageCollection) break;
+                // Early exit if we've found both (a lists build keeps walking:
+                // a later record may be a morphed list).
+                if (needsScan && needsGarbageCollection && !__FEATURE_LISTS__) break;
             }
+
+            if (__FEATURE_LISTS__ && lone && touched) {
+                for (const t of lone) if (touched.has(t.parentNode)) (retake || (retake = new Set())).add(t.parentNode);
+            }
+            if (restamp) this._restampFrameworkAttributes(restamp);
+            // More text changed in place than the framework wrote: another
+            // library morphed text. Each piece is taken as such (a batch that
+            // also holds the framework's own writes does the work for those
+            // too): a list's rows are retaken, and a component shows its state.
+            // Only text an element's data-bind shows counts: a morph lays the
+            // server's markup, bindings included, over it, while other code
+            // that keeps text of its own up to date (a clock, a custom
+            // element, an island of another framework) writes elsewhere.
+            // After the re-stamp, which puts back the id the morph took off a
+            // root.
+            if (texts && texts.length > ownText) {
+                const rerender = new Set();
+                for (let i = 0; i < texts.length; i++) {
+                    const el = texts[i].parentElement;
+                    if (!el || !el.isConnected || !this._hasAttr(el, 'bind')) continue;
+                    let list = null;
+                    if (__FEATURE_LISTS__) {
+                        for (let up = el; up && !this._hasAttr(up, 'component'); up = up.parentElement) {
+                            if (up._listContext && up._listContext.element === up && up !== el) { list = up; break; }
+                        }
+                    }
+                    if (list) (retake || (retake = new Set())).add(list);
+                    else {
+                        const host = this._getComponentElement(el);
+                        const inst = host && this.componentInstances.get(host.dataset.componentId);
+                        if (inst && inst.element === host) rerender.add(inst);
+                    }
+                }
+                for (const inst of rerender) {
+                    if (!inst._renderEffect || !inst._renderMeta) continue;
+                    inst._effectMeta = inst._renderMeta;
+                    this._disposeComponentRenderEffect(inst);
+                    this._createComponentRenderEffect(inst);
+                }
+            }
+            // A template put back into a list that is not retaken goes back
+            // out, so the list's children stay its rows.
+            if (__FEATURE_LISTS__ && lone) {
+                for (const t of lone) if (t.parentNode && !(retake && retake.has(t.parentNode))) t.remove();
+            }
+            if (__FEATURE_LISTS__ && retake) {
+                // Outer lists first: retaking one renders its rows anew, and a
+                // nested list among the old rows then only lets go of its own.
+                const depth = (el) => { let d = 0; for (let up = el.parentElement; up; up = up.parentElement) d++; return d; };
+                const order = [...retake].map((el) => [depth(el), el]).sort((a, b) => a[0] - b[0]);
+                for (const [, el] of order) this._retakeList(el, gone && gone.get(el));
+            }
+
+            // An SSR element held while the parser finished it is mounted
+            // once a later mutation shows its markup complete.
+            if (__FEATURE_SSR__ && !needsScan && this.ssrManager && this.ssrManager.heldReady()) needsScan = true;
 
             // Process any new components
             if (needsScan && !this._isInitializingComponents)
@@ -254,35 +427,148 @@ _setupDynamicComponentDetection()
                 // user interactions over cleanup work
                 this._scheduleBackgroundGC();
             }
+
+            // After the scan, so a component in the new markup is mounted and
+            // its bindings stay its own.
+            if (foreignAdded || foreignRemoved) this._bindForeignChanges(foreignAdded, foreignRemoved);
         };
         this._mutationObserver = new MutationObserver(onMutations);
 
-        // Start observing immediately. When the framework loads from <head>,
-        // document.body does not exist yet, but documentElement always does and
-        // subtree covers everything the parser will later append to body.
-        // Deferring to DOMContentLoaded instead would hold off adoption until a
-        // streamed response closes, which is precisely when it is least useful.
-        const observeTarget = document.body || document.documentElement;
+        // Start observing immediately, on documentElement whenever the script
+        // runs. From <head>, document.body does not exist yet, and subtree
+        // covers everything the parser will later append to it. A deferred
+        // script, or one at the end of the body, finds the body already there,
+        // and it is still not the element to observe: Turbo Drive and
+        // Livewire's wire:navigate replace the <body> element itself, which an
+        // observer on the body never sees. Deferring to DOMContentLoaded would
+        // hold off adoption until a streamed response closes, which is
+        // precisely when it is least useful.
+        const observeTarget = document.documentElement;
         if (observeTarget) {
-            this._mutationObserver.observe(observeTarget, {
-                childList: true,
-                subtree: true
-            });
+            this._mutationObserver.observe(observeTarget, OBSERVE_OPTIONS);
         } else {
-            // Neither exists yet (document not yet parsed at all). Stored so
+            // No documentElement yet (document not yet parsed at all). Stored so
             // destroy() can remove it — an anonymous listener here would
             // keep this instance reachable from `document` forever, since
             // DOMContentLoaded fires at most once and nothing else ever
             // triggers its removal.
             this._domReadyMutationHandler = () => {
-                if (document.body && this._mutationObserver) {
-                    this._mutationObserver.observe(document.body, {
-                        childList: true,
-                        subtree: true
-                    });
+                if (this._mutationObserver) {
+                    this._mutationObserver.observe(document.documentElement, OBSERVE_OPTIONS);
                 }
             };
             document.addEventListener('DOMContentLoaded', this._domReadyMutationHandler);
+        }
+    },
+    /**
+     * Markup another library put into a mounted component (an htmx swap, a
+     * Turbo Frame or Stream, an Unpoly fragment, a Datastar patch) is bound as
+     * the component's own; markup it took out lets go of what it bound. Only
+     * markup carrying a framework attribute, in the component's own scope
+     * (not a list's rows, a template's output, data-bind-html content or a
+     * nested component), and not already bound: an element moved within the
+     * page keeps what it had, and the framework's own markup (a component's
+     * init() writing its element) is bound where it is put. Portaled content
+     * is the portal's, wherever its target is. New markup a library moves
+     * through a wrapper of its own (Unpoly) is bound where it lands.
+     * @param {Array|null} added - Pairs of record target and added node
+     * @param {Array|null} removed - Pairs of record target and removed node
+     * @private
+     */
+    _bindForeignChanges(added, removed) {
+        const names = ['bind', 'bind-html', 'bind-class', 'bind-style', 'bind-attr', 'action', 'model', 'show', 'render', 'list', 'query', 'use-template'];
+        const sel = names.map((n) => this._attrSelector(n)).join(',');
+        const carries = (node) => node.matches(sel) || !!node.querySelector(sel);
+        const htmlSel = this._attrSelector('bind-html');
+        const ownerOf = (target) => {
+            if (!target.isConnected) return null;
+            const host = this._getComponentElement(target);
+            const inst = host && this.componentInstances.get(host.dataset.componentId);
+            if (!inst || inst.element !== host) return null;
+            const html = target.closest(htmlSel);
+            return html && host.contains(html) ? null : inst;
+        };
+        if (removed) {
+            for (let i = 0; i < removed.length; i += 2) {
+                const node = removed[i + 1];
+                if (node.isConnected || node._wfRenderHidden || this._hasAttr(node, 'component')) continue;
+                const inst = ownerOf(removed[i]);
+                if (inst && carries(node)) this._contextRecords.createRenderRecord(null, inst, node)._releaseForeignMarkup();
+            }
+        }
+        if (added) {
+            // The elements each component's render effect still drives (an
+            // element taken out was let go, and is bound again when put back).
+            const driven = new Map();
+            // Whether the piece is bound already, judged on the elements the
+            // component owns: a nested component's interior and a child
+            // root's tag are bound by the scan, whatever this piece holds.
+            const bound = (inst, node) => {
+                if (node._wfReleased) return false;
+                let set = driven.get(inst);
+                if (!set) {
+                    driven.set(inst, set = new Set());
+                    for (const metas of [inst._renderMeta, inst._effectMeta]) {
+                        if (metas) for (const meta of metas) if (meta.element && !meta._hidden) set.add(meta.element);
+                    }
+                }
+                const els = node.querySelectorAll(sel);
+                for (let k = -1; k < els.length; k++) {
+                    const el = k === -1 ? node : els[k];
+                    if (k === -1 && !el.matches(sel)) continue;
+                    if (this._getComponentElement(el) !== inst.element) continue;
+                    if (set.has(el) || el._listContext || el._wfQueryBound || boundActionsCache.has(el)
+                        || el.hasAttribute('data-portal-active')) return true;
+                }
+                return false;
+            };
+            const roots = [];
+            for (let i = 0; i < added.length; i += 2) {
+                const node = added[i + 1];
+                if (!node.isConnected || this._hasAttr(node, 'component')) continue;
+                const inst = ownerOf(added[i]);
+                if (!inst || !carries(node) || node.closest('[data-portaled-from]')) continue;
+                // A slot usage is a <template>: whose it is, its place says.
+                const owned = this._isOwnedBindingElement(node.tagName === 'TEMPLATE' ? node.parentElement : node, inst.element);
+                if (owned && !bound(inst, node)) roots.push(inst, node);
+            }
+            // Outermost pieces only, bound one component at a time.
+            const groups = new Map();
+            for (let i = 0; i < roots.length; i += 2) {
+                const node = roots[i + 1];
+                let inner = false;
+                for (let j = 1; j < roots.length && !inner; j += 2) inner = roots[j] !== node && roots[j].contains(node);
+                if (inner) continue;
+                const record = this._contextRecords.createRenderRecord(null, roots[i], node);
+                const group = groups.get(roots[i]);
+                if (group) group.push(record);
+                else groups.set(roots[i], [record]);
+            }
+            for (const group of groups.values()) group[0]._bindForeignMarkup(group);
+        }
+    },
+    /**
+     * Write back what the framework wrote onto an element when another library
+     * removed it. A mounted root's data-component-id (the instance still owns
+     * the element: the framework's own removals, on destroy, on a stale copy, or
+     * on a clone, leave no owning instance), and a query list's data-list and
+     * data-key, recorded when the query transform wrote them.
+     * @param {MutationRecord[]} records - Attribute records
+     * @private
+     */
+    _restampFrameworkAttributes(records) {
+        for (let i = 0; i < records.length; i++) {
+            const el = records[i].target;
+            const name = records[i].attributeName;
+            if (el.hasAttribute(name) || !el.isConnected) continue;
+            if (name === 'data-component-id') {
+                const id = records[i].oldValue;
+                const inst = id && this.componentInstances.get(id);
+                if (inst && inst.element === el) el.setAttribute(name, id);
+            } else {
+                const value = el._wfStamped && el._wfStamped[name];
+                if (value !== undefined) el.setAttribute(name, value);
+            }
         }
     },
 // Method to scan for newly added components
@@ -316,9 +602,13 @@ _setupDynamicComponentDetection()
         // This handles cases where third-party libraries (like DataTables) cache rendered HTML
         // including data-component-id attributes, but the component instances were destroyed
         // when elements left the DOM. Without this, scan() would skip these elements and
-        // GC would later remove them as "orphaned".
+        // GC would later remove them as "orphaned". A copy of a mounted root (a history
+        // restore of saved markup, a cloneNode swap) carries the id of an instance that
+        // still exists until the old node is collected; it is not that instance's
+        // element, so its id is stale too.
         searchRoot.querySelectorAll('[data-component-id]').forEach(el => {
-            if (!this.componentInstances.has(el.dataset.componentId)) {
+            const inst = this.componentInstances.get(el.dataset.componentId);
+            if (!inst || inst.element !== el) {
                 delete el.dataset.componentId;
             }
         });
@@ -371,8 +661,7 @@ _setupDynamicComponentDetection()
                             return;
                         }
 
-                        this._initializeComponentElement(element, componentName);
-                        initializedCount++;
+                        if (this._initializeComponentElement(element, componentName)) initializedCount++;
                     }
                 });
             } finally {
@@ -593,6 +882,9 @@ _setupDynamicComponentDetection()
         // Skip components inside data-render elements with false conditions
         // These will be initialized when the data-render condition becomes true
         if (this._isInsideFalseDataRender(element)) return;
+
+        // An SSR element the parser has not finished waits for its markup.
+        if (__FEATURE_SSR__ && this.ssrManager && this.ssrManager.holdIfIncomplete(element)) return;
 
         // Create component instance - but don't run init yet
         const instance = this._createComponentWithoutInit(element, componentName);
@@ -1091,6 +1383,9 @@ _setupDynamicComponentDetection()
         if (__DEV__) warnLifecycleActionNames(element, componentName, this);
         // A component element that is also a list or pool container (self-guards per name and attribute).
         if (__DEV__) warnComponentIsContainer(element, componentName, this);
+
+        // Server content in a nested component with no data-ssr of its own (WF-810).
+        if (__DEV__ && __FEATURE_SSR__ && this.ssrManager) this.ssrManager._watchUnmarked(element, componentName, definition);
 
         // SSR: Enhance definition if this is an SSR component
         if (__FEATURE_SSR__ && options.ssrEnhance && this.ssrManager) {

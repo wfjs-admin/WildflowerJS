@@ -123,7 +123,8 @@ const comboTally = {
     s200: 0, s304: 0, deferred304: 0, dropped: 0,
     pushes: 0, pushesDeferred: 0, invalidations: 0,
     transients: 0, deaths: 0, revives: 0, catchups: 0,
-    drainConfirmSaves: 0, rejectDrainSaves: 0, rejectDrainSavesStream: 0
+    drainConfirmSaves: 0, rejectDrainSaves: 0, rejectDrainSavesStream: 0,
+    heldEvents: 0, joined: 0, trails: 0, owedReads: 0
 }
 
 /**
@@ -149,7 +150,7 @@ class Oracle {
         // pre-images current" is automatic in this stack model, since
         // there is no separate frozen snapshot to refresh.
         this.alive = new Set()
-        // ORDER (added 2026-08-30). `alive` answers WHICH rows show; `order`
+        // ORDER. `alive` answers WHICH rows show; `order`
         // answers in what sequence, which the set cannot express and which the
         // engine's rejected-delete restore is defined in terms of. Stated here
         // as an independent second implementation, exactly like the overlay
@@ -285,7 +286,7 @@ class Oracle {
         this.deletePos.set(id, this.orderedAlive().indexOf(id))
         this.alive.delete(id)
     }
-    // CREATE, restricted form (2026-08-30): the client chooses the key and the
+    // CREATE, restricted form: the client chooses the key and the
     // server confirms that same key. A server-ASSIGNED key, which renames the
     // row mid-flight and exercises keyAliases, is the deeper interaction the
     // header excludes and stays excluded — this suite asserts keyAliases stays
@@ -436,8 +437,13 @@ suite('data-query writes — model-based interleavings', () => {
         // bumps with a spawned catch-up's park in an order the synchronous
         // event loop cannot reproduce, so numbering parks from the mirror
         // misassigns exactly that catch-up's identity (found by seed 1234).
+        // An invalidate() while the current run's read is out starts
+        // nothing and waits for one more read after it; any read that
+        // starts first answers it, so every park clears it.
+        let pending = null
         window.fetch = () => new Promise((res) => {
             ++vCounter
+            pending = null
             const rec = { id: controller ? controller.runId : vCounter, released: false }
             rec.release = () => {
                 rec.released = true
@@ -764,6 +770,8 @@ suite('data-query writes — model-based interleavings', () => {
                 trace.push(`A${rec.id}✗dropped`)
                 flags.missed = true
             }
+            // The read a waiting invalidate() asked for starts now.
+            if (pending && rec === pending.rec) { trace.push('T'); flags.stale = true }
             return trace[trace.length - 1]
         }
 
@@ -814,8 +822,10 @@ suite('data-query writes — model-based interleavings', () => {
                     trace.push(`S:${id}.${field}=s${ev}+ord`)
                 }
                 tally.begins++
+                const running = unreleased().find(r => r.id === controller.runId)
                 h.invalidate().catch(() => {})
-                flags.stale = true   // fetch-start transition (data present)
+                if (running) { if (!pending) pending = { rec: running }; trace.push('~') }
+                else flags.stale = true   // fetch-start transition (data present)
                 await check(`begin_sync ${trace[trace.length - 1]}`)
                 continue
             }
@@ -946,9 +956,12 @@ suite('data-query writes — model-based interleavings', () => {
         const held = []   // {id, released, release()}
         // Park ids come from the engine's runId (the fetch's real identity);
         // vCounter stays the independent bump mirror, asserted in lockstep
-        // at every check — see the keyed harness's mock comment.
+        // at every check — see the keyed harness's mock comment. A waiting
+        // invalidate() is answered by any read that starts, as there.
+        let pending = null
         window.fetch = () => new Promise((res) => {
             ++vCounter
+            pending = null
             const rec = { id: controller ? controller.runId : vCounter, released: false }
             rec.release = () => {
                 rec.released = true
@@ -1115,6 +1128,7 @@ suite('data-query writes — model-based interleavings', () => {
                 trace.push(`A${rec.id}✗dropped`)
                 flags.missed = true
             }
+            if (pending && rec === pending.rec) { trace.push('T'); flags.stale = true }
             return trace[trace.length - 1]
         }
 
@@ -1128,8 +1142,10 @@ suite('data-query writes — model-based interleavings', () => {
                 server[field] = 's' + ev
                 trace.push(`S:${field}=s${ev}`)
                 recordTally.begins++
+                const running = unreleased().find(r => r.id === controller.runId)
                 h.invalidate().catch(() => {})
-                flags.stale = true
+                if (running) { if (!pending) pending = { rec: running }; trace.push('~') }
+                else flags.stale = true
                 await check(`begin_sync ${trace[trace.length - 1]}`)
                 continue
             }
@@ -1316,6 +1332,11 @@ suite('data-query writes — model-based interleavings', () => {
         let oSnap = true
         let lastSaved = { rows: cp(initial), etag: serverEtag, etagUrl: URL }
         let deferredSource = null   // 'fetch' | 'stream' | 'reconcile' while flags.deferred
+        // An outage the rows have not recovered from: 'shown' while the
+        // stream is down, 'quiet' once it reopens. Only a delivery (200, 304,
+        // or push) ends it. A write's confirmation does not: the rows stay
+        // stale, no sync is stamped, and the drain reads.
+        let owed = null
         let parkedTotal = 1
         let esCount = 1
         let es = { dead: false, hadError: false }
@@ -1335,6 +1356,22 @@ suite('data-query writes — model-based interleavings', () => {
             }
             parkedTotal++
             flags.stale = true
+            pending = null   // a read that starts after waiting signals answers them
+        }
+        // A signal (invalidate, an empty stream message) while the current
+        // run's read is out starts nothing: it waits for one more read after
+        // that one, which the release of that read starts.
+        let pending = null
+        const signal = (label, fire) => {
+            const rec = unreleased().find(r => r.id === controller.runId)
+            const before = held.length
+            fire()
+            if (rec) {
+                expect(held.length, `combo seed ${seed}: no fetch for ${label} while a read runs`).toBe(before)
+                if (!pending) pending = { rec }
+                trace.push('~')
+                comboTally.joined++
+            } else spawnedFetch()
         }
 
         const check = async (label) => {
@@ -1406,7 +1443,7 @@ suite('data-query writes — model-based interleavings', () => {
             // The persist envelope, read from disk every check.
             const env = JSON.parse(localStorage.getItem('wf:query:' + q))
             expect(env && env.v, `envelope version: ${ctx}`).toBe(1)
-            // ORDER-INSENSITIVE ON PURPOSE (2026-08-30), unlike the rows check
+            // ORDER-INSENSITIVE ON PURPOSE, unlike the rows check
             // above. A snapshot is restored and then revalidated, so what it
             // owes is the right rows and values; the order the user sees comes
             // from the revalidation, not from disk. Sorting both sides states
@@ -1442,7 +1479,7 @@ suite('data-query writes — model-based interleavings', () => {
                     flags.stale = true
                     if (inflight.length === 0) {
                         if (flags.deferred) {
-                            flags.advanced = true
+                            if (!owed) flags.advanced = true
                             comboTally.rejectDrainSaves++
                             if (deferredSource === 'stream') comboTally.rejectDrainSavesStream++
                             lastSaved = {
@@ -1452,7 +1489,7 @@ suite('data-query writes — model-based interleavings', () => {
                             }
                         }
                         flags.deferred = false
-                        flags.stale = false
+                        flags.stale = !!owed
                         deferredSource = null
                         if (flags.missed) {
                             comboTally.catchups++
@@ -1491,7 +1528,7 @@ suite('data-query writes — model-based interleavings', () => {
                 oracle.settle(fl.w, fl.id, true, null)
                 if (inflight.length === 0) {
                     if (flags.deferred) {
-                        flags.advanced = true
+                        if (!owed) flags.advanced = true
                         // The drain-by-rejection landing (held confirm)
                         // saves the converged rows. The validator rides
                         // only for a fetch-sourced deferral — the stream
@@ -1507,7 +1544,7 @@ suite('data-query writes — model-based interleavings', () => {
                         }
                     }
                     flags.deferred = false
-                    flags.stale = false
+                    flags.stale = !!owed
                     deferredSource = null
                     if (flags.missed) {
                         comboTally.catchups++
@@ -1528,15 +1565,17 @@ suite('data-query writes — model-based interleavings', () => {
                 oEtag = undefined   // validator hygiene: confirm drops etags + cache
                 oSnap = false
                 if (inflight.length === 0) {
-                    flags.stale = false; flags.syncErr = false
-                    flags.deferred = false; flags.advanced = true
+                    flags.stale = !!owed; flags.syncErr = owed === 'shown'
+                    flags.deferred = false
+                    if (!owed) flags.advanced = true
                     deferredSource = null
                     // The drain's reconcile saves the converged rows —
                     // reconcile-sourced, so no validator rides.
                     comboTally.drainConfirmSaves++
                     lastSaved = { rows: visibleRows(), etag: null, etagUrl: null }
-                    if (flags.missed) {
-                        comboTally.catchups++
+                    if (flags.missed || owed) {
+                        if (owed) comboTally.owedReads++
+                        if (flags.missed) comboTally.catchups++
                         flags.missed = false
                         spawnedFetch()
                     }
@@ -1572,6 +1611,7 @@ suite('data-query writes — model-based interleavings', () => {
                 comboTally.s304++
                 trace.push(`A${rec.id}✓304`)
                 flags.missed = false
+                owed = null
                 if (inflight.length === 0) {
                     flags.stale = false; flags.syncErr = false
                     flags.deferred = false; flags.advanced = true
@@ -1601,6 +1641,7 @@ suite('data-query writes — model-based interleavings', () => {
                 oracle.serverSync([...serverRows.values()])
                 oEtag = serverEtag   // a delivered 200 arms the validator even mid-writes
                 flags.missed = false
+                owed = null
                 if (inflight.length === 0) {
                     flags.stale = false; flags.syncErr = false
                     flags.deferred = false; flags.advanced = true
@@ -1612,6 +1653,9 @@ suite('data-query writes — model-based interleavings', () => {
                     deferredSource = 'fetch'
                 }
             }
+            // The read the waiting signals asked for starts once the read
+            // they waited on has landed or been dropped.
+            if (pending && rec === pending.rec) { trace.push('T'); comboTally.trails++; spawnedFetch() }
             return trace[trace.length - 1]
         }
 
@@ -1632,8 +1676,7 @@ suite('data-query writes — model-based interleavings', () => {
                 // Out-of-band arrival BEGINS: content changed AND the
                 // change signal fires — the catch-up parks.
                 mutateField('S')
-                promises.push(h.invalidate().catch(() => {}))
-                spawnedFetch()
+                signal('begin_sync', () => { promises.push(h.invalidate().catch(() => {})) })
                 await check(`begin_sync ${trace[trace.length - 1]}`)
                 continue
             }
@@ -1643,13 +1686,23 @@ suite('data-query writes — model-based interleavings', () => {
                 continue
             }
             if (roll < 0.40) {
-                trace.push('F')
+                // A focus fire while the current run's read is still out
+                // starts nothing: that read answers it. A read a write has
+                // superseded is not the current run, so the fire reads again.
+                const readRunning = unreleased().some(r => r.id === controller.runId)
+                const before = held.length
                 window.dispatchEvent(new Event('focus'))
-                spawnedFetch()
+                if (readRunning) {
+                    trace.push('F~')
+                    expect(held.length, `combo seed ${seed}: no fetch while a read runs`).toBe(before)
+                    comboTally.heldEvents++
+                } else { trace.push('F'); spawnedFetch() }
                 await check('focus')
                 continue
             }
             if (roll < 0.44) {
+                // A reconnect reads even over a running read, which went out
+                // before the outage.
                 trace.push('N')
                 window.dispatchEvent(new Event('online'))
                 spawnedFetch()
@@ -1664,8 +1717,10 @@ suite('data-query writes — model-based interleavings', () => {
                 vCounter++   // mirror the push's runId bump
                 FakeEventSource.instances[esCount - 1].onmessage({ data: JSON.stringify(pushed) })
                 comboTally.pushes++
+                pending = null   // the pushed rows answer any waiting signals
                 oracle.serverSync(pushed)
                 flags.missed = false
+                owed = null
                 if (inflight.length === 0) {
                     flags.stale = false; flags.syncErr = false
                     flags.deferred = false; flags.advanced = true
@@ -1682,8 +1737,7 @@ suite('data-query writes — model-based interleavings', () => {
             if (roll < 0.56 && healthy) {
                 trace.push('SI')
                 comboTally.invalidations++
-                FakeEventSource.instances[esCount - 1].onmessage({ data: '' })
-                spawnedFetch()
+                signal('sse_invalidate', () => FakeEventSource.instances[esCount - 1].onmessage({ data: '' }))
                 await check('sse_invalidate')
                 continue
             }
@@ -1691,6 +1745,7 @@ suite('data-query writes — model-based interleavings', () => {
                 FakeEventSource.instances[esCount - 1].onerror()
                 es.hadError = true
                 flags.syncErr = true; flags.stale = true
+                owed = 'shown'
                 comboTally.transients++
                 trace.push('E~')
                 await check('sse_error_transient')
@@ -1699,6 +1754,7 @@ suite('data-query writes — model-based interleavings', () => {
             if (roll < 0.64 && !es.dead && es.hadError) {
                 es.hadError = false
                 flags.syncErr = false
+                if (owed) owed = 'quiet'
                 trace.push('O')
                 FakeEventSource.instances[esCount - 1].onopen()
                 spawnedFetch()
@@ -1711,6 +1767,7 @@ suite('data-query writes — model-based interleavings', () => {
                 inst.onerror()
                 es.dead = true; es.hadError = true
                 flags.syncErr = true; flags.stale = true
+                owed = 'shown'
                 comboTally.deaths++
                 trace.push('E✗dead')
                 await check('sse_dead')
@@ -1767,10 +1824,10 @@ suite('data-query writes — model-based interleavings', () => {
         expect(controller.runId, `combo runId drained: seed ${seed}`).toBe(vCounter)
     }
 
-    // Seeds picked by calibration (2026-08-29): 251 and 4093 walk the
-    // stream-deferred reject-drain save (the fixed path the hygiene pin
-    // covers directly); 3671 and 121393 produce deferred 304s; 127 and
-    // 16381 top up transient-error and invalidation coverage.
+    // Seeds chosen for what they reach: 251 and 4093 walk the
+    // stream-deferred reject-drain save (a directed test covers it too);
+    // 3671 and 121393 produce deferred 304s; 127 and 16381 add
+    // transient-error and invalidation coverage.
     for (const seed of [31, 127, 251, 613, 2999, 3671, 4093, 7549, 7919, 16381, 104729, 121393]) {
         it(`combo interleaving holds the write × freshness model (seed ${seed})`, async () => {
             await runComboSequence(seed)
@@ -1789,8 +1846,10 @@ suite('data-query writes — model-based interleavings', () => {
         expect(comboTally.transients, 'combo transient stream errors').toBeGreaterThanOrEqual(5)
         expect(comboTally.revives, 'combo dead-stream reopens').toBeGreaterThanOrEqual(8)
         expect(comboTally.catchups, 'combo drain catch-ups').toBeGreaterThanOrEqual(6)
-        expect(comboTally.drainConfirmSaves, 'drain-by-confirm envelope saves').toBeGreaterThanOrEqual(6)
+        expect(comboTally.owedReads, 'reads after a write confirmed during an outage').toBeGreaterThanOrEqual(2)
+        expect(comboTally.drainConfirmSaves,'drain-by-confirm envelope saves').toBeGreaterThanOrEqual(6)
         expect(comboTally.rejectDrainSaves, 'drain-by-rejection held-confirm saves').toBeGreaterThanOrEqual(4)
         expect(comboTally.rejectDrainSavesStream, 'stream-deferred reject-drain saves (the pinned hygiene path)').toBeGreaterThanOrEqual(1)
+        expect(comboTally.heldEvents, 'focus fires answered by the read running').toBeGreaterThanOrEqual(3)
     })
 })

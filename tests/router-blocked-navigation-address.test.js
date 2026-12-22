@@ -37,6 +37,28 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
   const address = (mode) => (mode === 'hash' ? location.hash.slice(1) : location.pathname)
   const where = (mode) => ({ route: router.currentRoute && router.currentRoute.path, address: address(mode), view })
 
+  // Runs `step` (Back, Forward, a jump, a hash link) and waits until the
+  // browser has carried it out, however long a busy machine takes: one event
+  // when the step is allowed, two when it is blocked, since the router steps
+  // the history back. A step that never happens fails here.
+  async function move(step) {
+    const type = router.options.mode === 'hash' ? 'hashchange' : 'popstate'
+    const want = block ? 2 : 1
+    let seen = 0
+    const count = () => { seen++ }
+    window.addEventListener(type, count)
+    try {
+      step()
+      const until = performance.now() + 5000
+      while (seen < want && performance.now() < until) await wait(10)
+      expect(seen, `${type} events`).toBeGreaterThanOrEqual(want)
+      await wait(50)
+      expect(seen, `${type} events`).toBe(want)
+    } finally {
+      window.removeEventListener(type, count)
+    }
+  }
+
   // Builds a router with the chosen way to block wired in. Nothing is blocked
   // until a case sets `block`.
   function build(mode, way) {
@@ -76,43 +98,36 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
         it('Back: the address returns to the current route and the entry behind it is kept', async () => {
           await setup(mode, way)
           block = true
-          history.back()
-          await wait()
+          await move(() => history.back())
           expect(where(mode)).toEqual({ route: '/b', address: '/b', view: '/b' })
 
           block = false
-          history.back()
-          await wait()
+          await move(() => history.back())
           expect(where(mode)).toEqual({ route: '/a', address: '/a', view: '/a' })
         })
 
         it('Forward: the address returns to the current route and the entry ahead is kept', async () => {
           await setup(mode, way)
-          history.back()
-          await wait()
+          await move(() => history.back())
           expect(where(mode)).toEqual({ route: '/a', address: '/a', view: '/a' })
 
           block = true
-          history.forward()
-          await wait()
+          await move(() => history.forward())
           expect(where(mode)).toEqual({ route: '/a', address: '/a', view: '/a' })
 
           block = false
-          history.forward()
-          await wait()
+          await move(() => history.forward())
           expect(where(mode)).toEqual({ route: '/b', address: '/b', view: '/b' })
         })
 
         it('a jump of two entries: the address returns to the current route', async () => {
           await setup(mode, way)
           block = true
-          history.go(-2)
-          await wait()
+          await move(() => history.go(-2))
           expect(where(mode)).toEqual({ route: '/b', address: '/b', view: '/b' })
 
           block = false
-          history.go(-2)
-          await wait()
+          await move(() => history.go(-2))
           expect(where(mode)).toEqual({ route: '/', address: '/', view: '/' })
         })
 
@@ -140,18 +155,15 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
         document.body.prepend(host)
 
         block = true
-        host.querySelector('a').click()
-        await wait()
+        await move(() => host.querySelector('a').click())
         expect(where('hash')).toEqual({ route: '/b', address: '/b', view: '/b' })
 
         // The link's own entry is still ahead; going to it is blocked the same way.
-        history.forward()
-        await wait()
+        await move(() => history.forward())
         expect(where('hash')).toEqual({ route: '/b', address: '/b', view: '/b' })
 
         block = false
-        history.back()
-        await wait()
+        await move(() => history.back())
         expect(where('hash')).toEqual({ route: '/a', address: '/a', view: '/a' })
       })
     }
@@ -161,18 +173,15 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
       host = document.createElement('div')
       host.innerHTML = '<a href="#/">home</a>'
       document.body.prepend(host)
-      host.querySelector('a').click()
-      await wait()
+      await move(() => host.querySelector('a').click())
       expect(where('hash')).toEqual({ route: '/', address: '/', view: '/' })
 
       block = true
-      history.back()
-      await wait()
+      await move(() => history.back())
       expect(where('hash')).toEqual({ route: '/', address: '/', view: '/' })
 
       block = false
-      history.back()
-      await wait()
+      await move(() => history.back())
       expect(where('hash')).toEqual({ route: '/b', address: '/b', view: '/b' })
     })
   })
@@ -204,8 +213,7 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
         expect(where(mode)).toEqual({ route: '/', address: '/', view: '/' })
 
         // '/b' is gone from the list: the entry behind is '/a'.
-        history.back()
-        await wait()
+        await move(() => history.back())
         expect(where(mode)).toEqual({ route: '/a', address: '/a', view: '/a' })
       })
 
@@ -214,8 +222,7 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
         await router.navigate('/', { replace: true })
         await wait()
         block = true
-        history.back()
-        await wait()
+        await move(() => history.back())
         expect(where(mode)).toEqual({ route: '/', address: '/', view: '/' })
       })
     }
@@ -251,8 +258,7 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
           await wait(200)
           expect(where(mode)).toEqual({ route: '/a', address: '/a', view: '/a' })
 
-          history.back()
-          await wait()
+          await move(() => history.back())
           expect(where(mode)).toEqual({ route: '/', address: '/', view: '/' })
         })
       }
@@ -273,8 +279,7 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
         await wait(200)
         expect(where('hash')).toEqual({ route: '/a', address: '/a', view: '/a' })
 
-        history.back()
-        await wait()
+        await move(() => history.back())
         expect(where('hash')).toEqual({ route: '/b', address: '/b', view: '/b' })
       })
 
@@ -289,8 +294,7 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
         host.innerHTML = '<a href="#/r">r</a>'
         document.body.prepend(host)
         block = true
-        host.querySelector('a').click()
-        await wait(200)
+        await move(() => host.querySelector('a').click())
         expect(where('hash')).toEqual({ route: '/b', address: '/b', view: '/b' })
       })
     }
@@ -312,8 +316,7 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
         await wait(200)
         expect(where('hash')).toEqual({ route: '/a', address: '/a', view: '/a' })
 
-        history.back()
-        await wait()
+        await move(() => history.back())
         expect(where('hash')).toEqual({ route: '/b', address: '/b', view: '/b' })
       })
     }
@@ -330,8 +333,7 @@ describeIfRouter('Router: a blocked navigation keeps the address on the current 
       expect(where('history')).toEqual({ route: '/a', address: '/a', view: '/a' })
 
       // '/b' was not written over.
-      history.back()
-      await wait()
+      await move(() => history.back())
       expect(where('history')).toEqual({ route: '/b', address: '/b', view: '/b' })
     })
   })

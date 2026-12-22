@@ -1780,10 +1780,12 @@ export const TemplateSystemMethods = {
             // In data-wf- only mode the bare data-* forms are not the
             // framework's: they belong to whatever library the mode exists to
             // sit beside (its data-action, its data-bind), and the per-row
-            // path leaves them alone. Strip only what the framework reads.
-            if (this.options.useWfPrefixOnly) {
+            // path leaves them alone. Strip only what the framework reads
+            // (with named prefixes, the plain form of a listed name is theirs).
+            if (this.options.useWfPrefixOnly || this.options.wfPrefixNames) {
                 for (let s = attrsToStrip.length - 1; s >= 0; s--) {
-                    if (!attrsToStrip[s].startsWith('data-wf-')) attrsToStrip.splice(s, 1);
+                    const a = attrsToStrip[s];
+                    if (!a.startsWith('data-wf-') && this._wfOnly(a.slice(5))) attrsToStrip.splice(s, 1);
                 }
             }
 
