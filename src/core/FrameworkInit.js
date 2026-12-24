@@ -4,7 +4,49 @@
  * @module
  */
 import { ContextRecords } from '../state/ContextRecords.js';
-import { listTemplateId } from './wfUtils.js';
+import { listTemplateId, WF_ERRORS, wfError } from './wfUtils.js';
+
+/**
+ * WF-525 (dev-only): somebody used an element wired with data-action or
+ * data-model, and the component it belongs to is not registered, so nothing
+ * ran. Reported on use, when it is known that nothing answered: a component
+ * may be registered at any time after its markup arrives. Once per name.
+ */
+const _unregisteredWarned = /*#__PURE__*/ new Set();
+function warnUnregisteredUse(wf, event) {
+    const component = wf._attrSelector('component');
+    const wired = `${wf._attrSelector('action')},${wf._attrSelector('model')}`;
+    const written = (el, base) => {
+        const name = el.hasAttribute(`data-wf-${base}`) ? `data-wf-${base}` : `data-${base}`;
+        return `${name}="${el.getAttribute(name)}"`;
+    };
+    const known = root => wf.componentDefinitions.has(wf._getAttr(root, 'component'));
+    const above = (el, selector) => el.parentElement && el.parentElement.closest(selector);
+    const start = event.target;
+    for (let el = start && start.closest && start.closest(wired); el; el = above(el, wired)) {
+        const action = wf._getAttr(el, 'action');
+        const base = action && wf._parseActions(action).some(a => a.eventType === event.type) ? 'action'
+            : wf._getAttr(el, 'model') !== null && (event.type === 'input' || event.type === 'change') ? 'model' : null;
+        if (!base) continue;
+        // On a component's root, an action is that component's own, and a
+        // binding belongs to the component around it.
+        const owner = (base === 'model' && above(el, component)) || el.closest(component);
+        const name = owner && wf._getAttr(owner, 'component');
+        if (!name || known(owner) || _unregisteredWarned.has(name)) continue;
+        // A list, query or pool of a registered component runs the actions in
+        // its rows, and a portal's content is still its own component's.
+        const rows = above(owner, ['list', 'query', 'pool'].map(b => wf._attrSelector(b)).join());
+        const rowsOwner = rows && rows.closest(component);
+        if ((rowsOwner && known(rowsOwner)) || el.closest('[data-portaled-from]')) continue;
+        _unregisteredWarned.add(name);
+        const similar = wf._findSimilarPropertyNames(name, [...wf.componentDefinitions.keys()]);
+        wfError(WF_ERRORS.COMPONENT_NOT_REGISTERED, {
+            warn: true,
+            context: `${written(el, base)} (${event.type}) is inside ${written(owner, 'component')}, and no component named "${name}" is registered, so nothing ran`,
+            suggestion: `${similar.length ? `Did you mean "${similar[0]}"? ` : ''}Check the name, and that the script calling wildflower.component('${name}', …) is on this page.`
+        });
+    }
+}
 
 /**
  * Methods to be mixed into WildflowerJS.prototype (with FrameworkInitTail below)
@@ -291,6 +333,12 @@ const FrameworkInitHead = {
         document.addEventListener('focusout', boundValidationBlur, true);
         // Also validate on change; clears errors immediately for selects, checkboxes, radios
         document.addEventListener('change', boundValidationBlur, true);
+
+        if (__DEV__) {
+            for (const type of ['click', 'input', 'change', 'submit']) {
+                document.addEventListener(type, event => warnUnregisteredUse(this, event), true);
+            }
+        }
     },
 };
 

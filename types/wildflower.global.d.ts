@@ -471,23 +471,46 @@ declare namespace WF {
     interface RouteManagerOptions {
         mode?: 'hash' | 'history';
         base?: string;
-        scrollBehavior?: 'top' | 'preserve' | ((to: any, from: any) => any);
+        scrollBehavior?: 'top' | 'preserve' | ((to: any, from: any, savedPosition: { x: number; y: number } | null) => any);
         [key: string]: any;
+    }
+
+    interface NavigateOptions {
+        /** Replace the current history entry instead of adding one */
+        replace?: boolean;
+        /** Query parameters, added to any in the URL */
+        query?: Record<string, unknown>;
+        /** Hash fragment, with or without its '#' */
+        hash?: string;
+        /** Data saved with the history entry; must be structured-cloneable */
+        state?: Record<string, any>;
+        /** Skip the view transition for this navigation */
+        skipTransition?: boolean;
     }
 
     interface RouteManager {
         loadRoutes(routes: any[]): RouteManager;
         onRoute(pattern: string, handlerOrConfig: any): RouteManager;
-        beforeEach(guard: (ctx: any) => any): RouteManager;
-        afterEach(hook: (to: any, from: any) => void): RouteManager;
+        /** Register it before `init()` for it to run on the first page. */
+        beforeEach(guard: (ctx: { to: any; from: any }) => any): void;
+        afterEach(hook: (ctx: { to: any; from: any }) => void): void;
         alias(aliasPath: string, targetPath: string): RouteManager;
-        init(): RouteManager;
-        navigate(url: string, options?: { replace?: boolean }): Promise<void>;
-        getRouteUrl(name: string, params?: Record<string, string | number>, query?: Record<string, unknown>): string | null;
-        isActive(pattern: string, options?: { exact?: boolean }): boolean;
+        /** `createRouter()` with a `routes` array calls it for you. */
+        init(): void;
+        navigate(
+            to: string | { name: string; params?: Record<string, string | number>; query?: Record<string, unknown> },
+            options?: NavigateOptions
+        ): Promise<void>;
+        /** Cancel a navigation that is still waiting on its guards */
+        abortNavigation(): void;
+        getRouteUrl(name: string, params?: Record<string, string | number>, query?: Record<string, unknown>, hash?: string): string | null;
+        /** Whether the current path is `path` or below it */
+        isActive(path: string, options?: { exact?: boolean }): boolean;
         getCurrentRoute(): any;
-        back(): void;
-        forward(): void;
+        /** Turn view transitions on or off */
+        setViewTransitions(enabled: boolean): void;
+        /** Listen for a view transition event; returns a function that removes the listener */
+        on(eventName: 'viewTransitionStart' | 'viewTransitionEnd' | 'viewTransitionError', callback: (data: any) => void): () => void;
         destroy(): void;
         [key: string]: any;
     }

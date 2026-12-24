@@ -2,7 +2,7 @@
  * WildflowerJS TypeScript Definitions
  * A lightweight reactive framework with no build step required
  *
- * @version 1.6.1
+ * @version 1.6.2
  * @license MIT
  *
  * The script-tag bundles assign `window.wildflower`. The ESM bundles export
@@ -136,21 +136,36 @@ export interface SubscribeOptions {
 }
 
 /**
+ * `this` inside a component's hooks, computeds, watchers and methods: the
+ * state fields directly, plus the context API. A state field with the name of
+ * a context member has the state field's type. The component's own methods and
+ * computeds are reachable untyped.
+ */
+export type ComponentThis<TState extends ComponentState = ComponentState> =
+  (string extends keyof TState
+    ? ComponentContext<TState>
+    : Omit<ComponentContext<TState>, keyof TState> & TState) & Record<string, any>;
+
+/**
  * Component definition structure
  * @template TState - The type of the component's state
  */
-export interface ComponentDefinition<TState extends ComponentState = ComponentState> {
+export type ComponentDefinition<TState extends ComponentState = ComponentState> =
+  ComponentDefinitionFields<TState> & ThisType<ComponentThis<TState>>;
+
+/** The fields of a `ComponentDefinition`. */
+export interface ComponentDefinitionFields<TState extends ComponentState = ComponentState> {
   /** Initial state for the component */
   state?: TState;
 
   /** Computed properties derived from state */
-  computed?: Record<string, (this: ComponentContext<TState>) => any>;
+  computed?: Record<string, (this: ComponentThis<TState>) => any>;
 
   /** Lifecycle: called before bindings are processed */
-  beforeInit?: (this: ComponentContext<TState>) => void;
+  beforeInit?: (this: ComponentThis<TState>) => void;
 
   /** Lifecycle: called when component is initialized */
-  init?: (this: ComponentContext<TState>) => void;
+  init?: (this: ComponentThis<TState>) => void;
 
   /**
    * Lifecycle: called after the DOM has been updated for a change. Do not
@@ -158,13 +173,13 @@ export interface ComponentDefinition<TState extends ComponentState = ComponentSt
    * them, and a store or prop change passes none. Read what the hook needs
    * from `this`, or use `watch` to act on one value's change.
    */
-  onUpdate?: (this: ComponentContext<TState>, path?: string, newValue?: any, oldValue?: any) => void;
+  onUpdate?: (this: ComponentThis<TState>, path?: string, newValue?: any, oldValue?: any) => void;
 
   /** Lifecycle: called before component is destroyed (while bindings still active) */
-  beforeDestroy?: (this: ComponentContext<TState>) => void;
+  beforeDestroy?: (this: ComponentThis<TState>) => void;
 
   /** Lifecycle: called when component is destroyed */
-  destroy?: (this: ComponentContext<TState>) => void;
+  destroy?: (this: ComponentThis<TState>) => void;
 
   /** Optional explicit type declarations for state properties (for runtime validation) */
   types?: Record<string, 'string' | 'number' | 'boolean' | 'array' | 'object' | 'function' | 'any'>;
@@ -184,7 +199,7 @@ export interface ComponentDefinition<TState extends ComponentState = ComponentSt
   pools?: Record<string, PoolConfig> | string[];
 
   /** Watch handlers keyed by state path; append `:immediate` to run once on init */
-  watch?: WatchBlock<ComponentContext<TState>>;
+  watch?: WatchBlock<ComponentThis<TState>>;
 
   /** Stores to inject on `this.stores`; init() waits for them (see subscribeTimeout) */
   subscribe?: string[] | Record<string, string[] | boolean>;
@@ -208,22 +223,22 @@ export interface ComponentDefinition<TState extends ComponentState = ComponentSt
   root?: RootBlock;
 
   /** Lifecycle: called before each DOM update pass */
-  beforeUpdate?: (this: ComponentContext<TState>) => void;
+  beforeUpdate?: (this: ComponentThis<TState>) => void;
 
   /** Lifecycle: receives errors thrown by this component's methods and lifecycle hooks */
-  onError?: (this: ComponentContext<TState>, error: Error, info?: any) => void;
+  onError?: (this: ComponentThis<TState>, error: Error, info?: any) => void;
 
   /** Called every animation frame, before pool flush. dt in ms (clamped to 250), now from performance.now() */
-  tick?: (this: ComponentContext<TState>, dt: number, now: number) => void;
+  tick?: (this: ComponentThis<TState>, dt: number, now: number) => void;
 
   /** Called when a subscribed store changes */
-  onStoreUpdate?: (this: ComponentContext<TState>, storeName: string, path: string, newValue: any, oldValue: any) => void;
+  onStoreUpdate?: (this: ComponentThis<TState>, storeName: string, path: string, newValue: any, oldValue: any) => void;
 
   /** Called when props passed from the parent change */
-  onPropsChange?: (this: ComponentContext<TState>, info: { changed: string[]; props: Record<string, any>; previous: Record<string, any> }) => void;
+  onPropsChange?: (this: ComponentThis<TState>, info: { changed: string[]; props: Record<string, any>; previous: Record<string, any> }) => void;
 
-  /** Called after a route change (spa and full builds) */
-  onRouteChange?: (this: ComponentContext<TState>, route: Route) => void;
+  /** Called after a route change (spa and full builds); `from` is null on the first load */
+  onRouteChange?: (this: ComponentThis<TState>, to: Route, from: Route | null) => void;
 
   /** Custom methods - available on this.context */
   [key: string]: any;
@@ -608,27 +623,37 @@ export interface RouteManagerOptions {
   /** Default route to navigate to if no match */
   defaultRoute?: string;
 
-  /** Custom scroll behavior function */
-  scrollBehavior?: (to: Route, from: Route | null) => void;
+  /**
+   * Custom scroll behavior. `savedPosition` is the position saved for the
+   * entry on Back and Forward, or null. Return a position or an element's
+   * selector to scroll there, or nothing to scroll in the function itself.
+   */
+  scrollBehavior?: (to: Route, from: Route | null, savedPosition: { x: number; y: number } | null) => ScrollTarget | null | undefined | false | void;
 
   /** Timeout for lazy component loading (ms) */
   loadingTimeout?: number;
 
   /** Callback when component loading starts */
-  onLoadingStart?: () => void;
+  onLoadingStart?: (to: Route, from: Route | null) => void;
 
   /** Callback when component loading ends */
-  onLoadingEnd?: () => void;
+  onLoadingEnd?: (to: Route, from: Route | null) => void;
 
   /** Callback when component loading fails */
-  onLoadingError?: (error: Error) => void;
+  onLoadingError?: (to: Route, error: Error) => void;
 
   /** Callback when component loading times out */
-  onLoadingTimeout?: () => void;
+  onLoadingTimeout?: (to: Route, from: Route | null) => void;
+
+  /** Run route changes inside the browser's View Transitions, where it has them */
+  viewTransitions?: boolean;
 
   /** Centralized route configuration array */
   routes?: RouteConfig[];
 }
+
+/** Where `scrollBehavior` asks the page to scroll: a position, or an element by selector */
+export type ScrollTarget = { x?: number; y?: number } | { selector: string } | { el: string };
 
 /**
  * Route configuration object
@@ -649,11 +674,22 @@ export interface RouteConfig {
   /** Route metadata (accessible in guards and handlers) */
   meta?: Record<string, any>;
 
-  /** Per-route navigation guard */
-  beforeEnter?: RouteGuard;
+  /** Runs before the route is entered; also receives the new route's params and query */
+  beforeEnter?: (context: {
+    to: Route;
+    from: Route | null;
+    params: Record<string, string>;
+    query: Record<string, string>;
+  }) => RouteGuardResult | Promise<RouteGuardResult>;
 
-  /** Redirect target (path or config) */
-  redirect?: string | { path: string; query?: Record<string, string> };
+  /** Runs before the route is left */
+  beforeLeave?: RouteGuard;
+
+  /** Path to redirect to */
+  redirect?: string;
+
+  /** View transition type, passed to `viewTransitionStart`; false turns the transition off for this route */
+  transition?: string | false;
 
   /** Route aliases */
   alias?: string | string[];
@@ -672,8 +708,8 @@ export interface Route {
   /** Full path */
   path: string;
 
-  /** Route name (if named) */
-  name?: string;
+  /** Route name, or null when the route has none */
+  name?: string | null;
 
   /** Extracted route parameters */
   params: Record<string, string>;
@@ -681,14 +717,11 @@ export interface Route {
   /** Query string parameters */
   query: Record<string, string>;
 
-  /** Route metadata */
-  meta?: Record<string, any>;
+  /** Route metadata, `{}` when the route has none */
+  meta: Record<string, any>;
 
-  /** Hash fragment (without #) */
+  /** Hash fragment with its '#', or '' when the address has none */
   hash?: string;
-
-  /** Full URL */
-  fullPath: string;
 }
 
 /**
@@ -704,23 +737,52 @@ export interface RouteContext {
   /** Full path */
   path: string;
 
-  /** The matched route configuration */
-  route: Route;
+  /** Hash fragment with its '#', or '' when the address has none */
+  hash: string;
+
+  /** The matched route's metadata */
+  meta?: Record<string, any>;
+
+  /** The route being left, or null on the first load */
+  from: Route | null;
 }
 
+/** What a guard answers: nothing or true to proceed, false to cancel, a path (with or without a query) to redirect */
+export type RouteGuardResult = void | undefined | boolean | string | { path: string; query?: Record<string, unknown> };
+
 /**
- * Navigation guard function
- * @returns undefined/true to proceed, false to cancel, string to redirect
+ * Navigation guard function; may be async
  */
 export type RouteGuard = (context: {
   to: Route;
   from: Route | null;
-}) => undefined | true | false | string | { path: string; query?: Record<string, string> };
+}) => RouteGuardResult | Promise<RouteGuardResult>;
 
 /**
  * After-navigation hook
  */
-export type AfterHook = (to: Route, from: Route | null) => void;
+export type AfterHook = (context: { to: Route; from: Route | null }) => void;
+
+/** Options for `router.navigate()` */
+export interface NavigateOptions {
+  /** Replace the current history entry instead of adding one */
+  replace?: boolean;
+  /** Query parameters, added to any in the URL */
+  query?: Record<string, unknown>;
+  /** Hash fragment, with or without its '#' */
+  hash?: string;
+  /** Data saved with the history entry; must be structured-cloneable */
+  state?: Record<string, any>;
+  /** Skip the view transition for this navigation */
+  skipTransition?: boolean;
+}
+
+/** The router's view transition events and the data each listener receives */
+export interface RouterEvents {
+  viewTransitionStart: { from: string | null; to: string | null; transition: any; transitionType: string };
+  viewTransitionEnd: { from: string | null; to: string | null };
+  viewTransitionError: { error: unknown; from: string | null; to: string | null };
+}
 
 /**
  * Route Manager class for client-side routing
@@ -735,6 +797,24 @@ export interface RouteManager {
   /** Whether the router has been initialized */
   readonly isInitialized: boolean;
 
+  /** Whether the browser has the View Transition API */
+  readonly viewTransitionsAvailable: boolean;
+
+  /** Whether view transitions are turned on and available */
+  readonly viewTransitionsEnabled: boolean;
+
+  /** The browser's ViewTransition while one is running, or null */
+  readonly currentTransition: any;
+
+  /** Turn view transitions on or off */
+  setViewTransitions(enabled: boolean): void;
+
+  /**
+   * Listen for a view transition event
+   * @returns A function that removes the listener
+   */
+  on<K extends keyof RouterEvents>(eventName: K, callback: (data: RouterEvents[K]) => void): () => void;
+
   /**
    * Load routes from configuration array
    * @param routes - Array of route configurations
@@ -746,19 +826,20 @@ export interface RouteManager {
    * @param pattern - URL pattern (e.g., '/users/:id')
    * @param handlerOrConfig - Handler function or route config
    */
-  onRoute(pattern: string, handlerOrConfig: ((context: RouteContext) => void) | RouteConfig): this;
+  onRoute(pattern: string, handlerOrConfig: ((context: RouteContext) => void) | Omit<RouteConfig, 'path'>): this;
 
   /**
-   * Register a global before-navigation guard
+   * Register a global before-navigation guard. Register it before `init()`
+   * for it to run on the first page.
    * @param guard - Guard function
    */
-  beforeEach(guard: RouteGuard): this;
+  beforeEach(guard: RouteGuard): void;
 
   /**
    * Register a global after-navigation hook
    * @param hook - Hook function
    */
-  afterEach(hook: AfterHook): this;
+  afterEach(hook: AfterHook): void;
 
   /**
    * Add a route alias
@@ -768,24 +849,26 @@ export interface RouteManager {
   alias(aliasPath: string, targetPath: string): this;
 
   /**
-   * Initialize the router (attach event listeners)
+   * Start the router and match the current URL. `createRouter()` with a
+   * `routes` array calls it for you.
    */
-  init(): this;
+  init(): void;
 
   /**
    * Generate URL for a named route
    * @param name - Route name
    * @param params - Route parameters
    * @param query - Query parameters
+   * @param hash - Hash fragment, with or without its '#'
    */
-  getRouteUrl(name: string, params?: Record<string, string | number>, query?: Record<string, unknown>): string | null;
+  getRouteUrl(name: string, params?: Record<string, string | number>, query?: Record<string, unknown>, hash?: string): string | null;
 
   /**
-   * Check if a route pattern matches the current URL
-   * @param pattern - Route pattern or name
-   * @param options - Match options
+   * Check if the current path is a path or below it
+   * @param path - The path, such as '/docs'
+   * @param options - `exact` matches the path alone
    */
-  isActive(pattern: string, options?: { exact?: boolean }): boolean;
+  isActive(path: string, options?: { exact?: boolean }): boolean;
 
   /**
    * Get the current route
@@ -793,21 +876,17 @@ export interface RouteManager {
   getCurrentRoute(): Route | null;
 
   /**
-   * Navigate to a URL
-   * @param url - URL to navigate to
+   * Navigate to a URL or a named route
+   * @param to - URL, or a route's name with its params and query
    * @param options - Navigation options
    */
-  navigate(url: string, options?: { replace?: boolean }): Promise<void>;
+  navigate(
+    to: string | { name: string; params?: Record<string, string | number>; query?: Record<string, unknown> },
+    options?: NavigateOptions
+  ): Promise<void>;
 
-  /**
-   * Navigate back in history
-   */
-  back(): void;
-
-  /**
-   * Navigate forward in history
-   */
-  forward(): void;
+  /** Cancel a navigation that is still waiting on its guards */
+  abortNavigation(): void;
 
   /**
    * Destroy the router (remove event listeners)
@@ -820,30 +899,45 @@ export interface RouteManager {
 // =============================================================================
 
 /**
+ * `this` inside a store's hooks, computeds, watchers and methods: the state
+ * fields directly, plus the store API. A state field with the name of a store
+ * member has the state field's type. The store's own methods and computeds
+ * are reachable untyped.
+ */
+export type StoreThis<TState extends Record<string, any> = Record<string, any>> =
+  (string extends keyof TState
+    ? StoreContext<TState>
+    : Omit<StoreContext<TState>, keyof TState> & TState) & Record<string, any>;
+
+/**
  * Store configuration object
  */
-export interface StoreConfig<TState extends Record<string, any> = Record<string, any>> {
+export type StoreConfig<TState extends Record<string, any> = Record<string, any>> =
+  StoreConfigFields<TState> & ThisType<StoreThis<TState>>;
+
+/** The fields of a `StoreConfig`. */
+export interface StoreConfigFields<TState extends Record<string, any> = Record<string, any>> {
   /** Initial store state */
   state: TState;
 
   /** Computed properties derived from state */
-  computed?: Record<string, (this: StoreContext<TState>) => any>;
+  computed?: Record<string, (this: StoreThis<TState>) => any>;
 
   /** Watch handlers for state changes, as a component's */
-  watch?: WatchBlock<StoreContext<TState>>;
+  watch?: WatchBlock<StoreThis<TState>>;
 
   /** Lifecycle: called when store is initialized; may be async */
-  init?: (this: StoreContext<TState>) => void | Promise<void>;
+  init?: (this: StoreThis<TState>) => void | Promise<void>;
 
   /** Called for changes on the paths named in `subscribe` */
-  onStoreUpdate?: (this: StoreContext<TState>, storeName: string, path: string, newValue: any, oldValue: any) => void;
+  onStoreUpdate?: (this: StoreThis<TState>, storeName: string, path: string, newValue: any, oldValue: any) => void;
 
   /**
    * Receives errors from the store's init(), computeds, watchers, tick() and
    * methods. With it, a throwing method returns undefined; without it, the
    * error is thrown to the caller.
    */
-  onError?: (this: StoreContext<TState>, error: Error, info?: any) => boolean | void;
+  onError?: (this: StoreThis<TState>, error: Error, info?: any) => boolean | void;
 
   /** Other stores this store reads through `this.stores` */
   subscribe?: string[] | Record<string, string[] | boolean>;
@@ -853,13 +947,13 @@ export interface StoreConfig<TState extends Record<string, any> = Record<string,
   autoSave?: boolean;
 
   /** Lifecycle: called before the store is destroyed */
-  beforeDestroy?: (this: StoreContext<TState>) => void;
+  beforeDestroy?: (this: StoreThis<TState>) => void;
 
   /** Lifecycle: called when the store is destroyed */
-  destroy?: (this: StoreContext<TState>) => void;
+  destroy?: (this: StoreThis<TState>) => void;
 
   /** Called every animation frame. dt in ms (clamped to 250), now from performance.now() */
-  tick?: (this: StoreContext<TState>, dt: number, now: number) => void;
+  tick?: (this: StoreThis<TState>, dt: number, now: number) => void;
 
   /**
    * Entity pools. A store has no DOM, so its pools are data only: the pool
@@ -912,6 +1006,9 @@ export interface StoreContext<TState extends Record<string, any> = Record<string
    * Wait for store to be ready
    */
   waitForReady(): Promise<void>;
+
+  /** The stores named in the store's `subscribe` field. */
+  stores: Record<string, StoreContext & Record<string, any>>;
 
   /** Data-only pool handles for the pools declared in the store's `pools` field. */
   pools: Record<string, PoolHandle>;
@@ -1354,7 +1451,7 @@ export class WildflowerJS {
    */
   component<TState extends ComponentState = ComponentState>(
     name: string,
-    definition: ComponentDefinition<TState> & ThisType<ComponentContext<TState> & TState & Record<string, any>>
+    definition: ComponentDefinition<TState>
   ): this;
 
   /**
@@ -1427,7 +1524,7 @@ export class WildflowerJS {
    */
   store<TState extends Record<string, any> = Record<string, any>>(
     name: string,
-    config: StoreConfig<TState> & ThisType<StoreContext<TState> & TState & Record<string, any>>
+    config: StoreConfig<TState>
   ): StoreContext<TState> & TState & Record<string, any>;
 
   /**

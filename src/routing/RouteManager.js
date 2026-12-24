@@ -596,6 +596,10 @@ export class RouteManager {
      *   });
      */
     beforeEach(guard) {
+        if (__DEV__ && this.isInitialized) {
+            wfWarn('beforeEach() was called after the router started, so this guard did not run for the page it started on. ' +
+                'To guard the first page, call createRouter() without routes, then beforeEach(), loadRoutes(routes) and init().');
+        }
         this.guards.beforeEach.push(guard);
     }
 
@@ -790,8 +794,8 @@ export class RouteManager {
         }
 
 
-        // Attach hash to location
-        location.hash = hash;
+        // Attach hash to location, with the '#' the address gives it
+        location.hash = hash && hash[0] !== '#' ? '#' + hash : hash;
 
         // Circular redirect detection
         const visitedPaths = options._visitedPaths || [];
@@ -1073,7 +1077,8 @@ export class RouteManager {
         // Send the visitor on to another path. When the browser is already
         // on the address being left, the target is written over it, so the
         // history holds no entry that only sends the visitor on again.
-        const redirect = (path, query) => this.navigate(path, {
+        const redirect = (path, query, hash) => this.navigate(path, {
+            hash,
             _visitedPaths: [...visitedPaths, location.pathname],
             skipTransition: transitionOptions.skipTransition,
             replace: moved,
@@ -1150,8 +1155,10 @@ export class RouteManager {
 
             // Clear isNavigating flag before redirect to prevent infinite loop
             this.isNavigating = false;
-            // Preserve query parameters on redirect
-            return redirect(redirectPath, location.query);
+            // The query and the hash go along, unless the redirect names a
+            // hash of its own
+            return redirect(redirectPath, location.query,
+                redirectPath.includes('#') ? '' : location.hash);
         }
 
         // Build route object
@@ -1185,6 +1192,18 @@ export class RouteManager {
             return true;
         };
 
+        // An object with no path, such as { name: 'login' }, is an answer the
+        // router cannot act on. The guard did not say yes, so it blocks.
+        const refused = (answer, context) => {
+            if (!answer || typeof answer !== 'object') return false;
+            wfError(WF_ERRORS.ROUTE_GUARD_ERROR, { ...(__DEV__ && {
+                context: `${context} answered with an object that has no path, so the navigation was blocked`,
+                suggestion: "Return true to allow, false to block, '/path' or { path: '/path', query } to redirect"
+            }) });
+            stay();
+            return true;
+        };
+
         // Run beforeLeave guard on current route (if any)
         if (from && from.matched && from.matched.beforeLeave) {
             try {
@@ -1201,6 +1220,7 @@ export class RouteManager {
                     this.isNavigating = false;
                     return redirect(leaveResult.path, leaveResult.query);
                 }
+                if (refused(leaveResult, __DEV__ && `beforeLeave guard for ${from.path}`)) return;
             } catch (error) {
                 wfError(WF_ERRORS.ROUTE_GUARD_ERROR, {
                     ...(__DEV__ && { context: `beforeLeave guard for ${from.path}` }),
@@ -1237,6 +1257,7 @@ export class RouteManager {
                     await redirect(result.path, result.query);
                     return true;
                 }
+                if (refused(result, errorContext)) return true;
             } catch (error) {
                 wfError(WF_ERRORS.ROUTE_GUARD_ERROR, {
                     ...(__DEV__ && { context: errorContext }),
@@ -1511,6 +1532,7 @@ export class RouteManager {
                         params: to.params,
                         query: to.query,
                         path: to.path,
+                        hash: to.hash,
                         meta: to.meta,
                         from
                     });
@@ -1607,6 +1629,7 @@ export class RouteManager {
                         params: to.params,
                         query: to.query,
                         path: to.path,
+                        hash: to.hash,
                         meta: to.meta,
                         from
                     });
@@ -1894,6 +1917,9 @@ function calculateStringSimilarity(str1, str2) {
  *   URL: https://example.com/#/users/123?tab=posts
  *   Parsed: { pathname: '/users/123', query: { tab: 'posts' } }
  *
+ * In both modes a fragment after the route is parsed as `hash`:
+ *   /users/123?tab=posts#top and #/users/123?tab=posts#top → hash: '#top'
+ *
  * ─────────────────────────────────────────────────────────────────────────────
  * BASE PATH HANDLING
  * ─────────────────────────────────────────────────────────────────────────────
@@ -1918,14 +1944,18 @@ class URLParser {
     parse(location) {
         let pathname, search, fragment = '';
 
+        // Hash mode: the whole route is inside the address's hash. Its own
+        // fragment starts at the next '#', and its query at the first '?'
+        // before that.
+        const fromHash = (hash) => {
+            [, pathname, search = '', fragment = ''] = /^#?([^?#]*)(\?[^#]*)?(#.*)?/.exec(hash);
+            pathname = pathname || '/';
+        };
+
         if (typeof location === 'string') {
             const url = new URL(location, window.location.origin);
             if (this.mode === 'hash') {
-                // Extract path from hash
-                const hash = url.hash.slice(1); // Remove leading #
-                const [hashPath, hashSearch] = hash.split('?');
-                pathname = hashPath || '/';
-                search = hashSearch ? '?' + hashSearch : '';
+                fromHash(url.hash);
             } else {
                 pathname = url.pathname;
                 search = url.search;
@@ -1935,10 +1965,7 @@ class URLParser {
             // Check if this is window.location (has .hash property) or a plain object
             if (this.mode === 'hash' && location.hash !== undefined) {
                 // Parsing from window.location in hash mode - use hash
-                const hash = location.hash ? location.hash.slice(1) : '/';
-                const [hashPath, hashSearch] = hash.split('?');
-                pathname = hashPath || '/';
-                search = hashSearch ? '?' + hashSearch : '';
+                fromHash(location.hash);
             } else {
                 // Parsing from plain object or history mode - use pathname
                 pathname = location.pathname;

@@ -7,6 +7,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.6.2] - 2026-12-24
+
+### Added
+- [A route handler and a lazy component's `init()` receive the address's `hash`](https://www.wildflowerjs.com/changelog.html#handler-hash)
+- [Development builds warn when an element is used inside a component that is not registered (WF-525)](https://www.wildflowerjs.com/changelog.html#unregistered-component-used)
+
+### Changed
+- [In TypeScript, `ComponentDefinition<T>` and `StoreConfig<T>` type the state fields on `this`](https://www.wildflowerjs.com/changelog.html#typed-definitions)
+- [The router's typings cover named routes, view transitions, `beforeLeave`, and every callback argument](https://www.wildflowerjs.com/changelog.html#router-typings)
+- [`navigate()` takes its `hash` option with or without the `#`, and a route's `redirect` carries the hash](https://www.wildflowerjs.com/changelog.html#hash-option-and-redirect)
+- [A route guard that returns an object with no `path` blocks the navigation (WF-703)](https://www.wildflowerjs.com/changelog.html#guard-answers)
+- [Development builds warn when `beforeEach()` is called after the router has started](https://www.wildflowerjs.com/changelog.html#late-guard-warning)
+
+### Fixed
+- [In hash mode, an address with both a query and a hash gives each its own value](https://www.wildflowerjs.com/changelog.html#hash-mode-query-and-hash)
+
+
 ## [1.6.1] - 2026-12-23
 
 ### Changed

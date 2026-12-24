@@ -463,6 +463,7 @@ const WF_ERRORS_DEV_ONLY = {
     BINDING_METHOD: { code: 'WF-522', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding names a component method, calls a computed, or shows a function; bindings read state and computeds' }) },
     PROP_PATH_ROW_FIELD: { code: 'WF-523', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A data-prop path on a component in a list row is read from the parent, and the row has a field with that name too' }) },
     NAME_SHADOWS_STORE: { code: 'WF-524', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A $name reference reads a component, and a store or data-query has the same name' }) },
+    COMPONENT_NOT_REGISTERED: { code: 'WF-525', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'An element inside a data-component was used, and no component of that name is registered' }) },
 
     // Action/event errors (600-699)
     ACTION_HANDLER_ERROR: { code: 'WF-601', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error in action handler' }) },

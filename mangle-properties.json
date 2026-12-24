@@ -688,7 +688,6 @@
     "originalData",
     "actionArgs",
     "templateClone",
-    "skipTransition",
     "pendingChanges",
     "lastUpdateTime",
     "isPropsPath",

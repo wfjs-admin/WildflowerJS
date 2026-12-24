@@ -1,0 +1,2904 @@
+# WildflowerJS
+
+> WildflowerJS is a reactive JavaScript framework that uses standard HTML, CSS, and JavaScript without a build step, virtual DOM, or custom syntax. It provides reactivity through data attributes (`data-bind`, `data-action`, `data-list`, etc.) and direct DOM manipulation. It loads from one script tag with no npm, import map, or bundler, and an opt-in `data-csp-safe` mode runs it under strict CSP without `unsafe-eval`.
+
+WildflowerJS was designed with a core philosophy: **trust the browser**. Instead of abstracting away the DOM with a virtual DOM layer, WildflowerJS works directly with native browser APIs that have decades of optimization.
+
+## Core Concepts
+
+- [Components](https://www.wildflowerjs.com/docs/components/): Component registration, state, computed properties, and lifecycle methods
+- [State Management](https://www.wildflowerjs.com/docs/state/): Reactive state with automatic DOM updates
+- [Data Binding](https://www.wildflowerjs.com/docs/binding/): One-way binding with `data-bind` attribute
+- [Two-Way Binding](https://www.wildflowerjs.com/docs/forms/): Form handling with `data-model` attribute
+- [Event Handling](https://www.wildflowerjs.com/docs/events/): Actions with `data-action` attribute
+- [Lists](https://www.wildflowerjs.com/docs/lists/): Array rendering with `data-list` and templates
+- [Conditionals](https://www.wildflowerjs.com/docs/conditionals/): `data-show` (CSS toggle) and `data-render` (DOM insertion/removal)
+- [Computed Properties](https://www.wildflowerjs.com/docs/computed/): Derived values that auto-update
+- [Props](https://www.wildflowerjs.com/docs/props/): Parent-to-child data passing with `data-prop-*` attributes
+- [Configurable Templates](https://www.wildflowerjs.com/docs/configurable-templates/): Parent-defined templates for child rendering
+
+## API Reference
+
+- [HTML Attributes](https://www.wildflowerjs.com/api/attributes/): Complete reference for all data-* attributes
+- [Component Definition](https://www.wildflowerjs.com/api/component-definition/): state, computed, props, types, watch, lifecycle hooks
+- [Store API](https://www.wildflowerjs.com/api/stores/): Global state management with `store()` and `getStore()`
+- [Router API](https://www.wildflowerjs.com/api/router/): Client-side routing with guards and nested routes
+- [Application API](https://www.wildflowerjs.com/api/application/): Top-level framework methods and configuration
+
+## Advanced Features
+
+- [Advanced Lists](https://www.wildflowerjs.com/docs/advanced-lists/): Filtering, sorting, external data, and performance optimization
+- [Stores](https://www.wildflowerjs.com/docs/basic-stores/): Global reactive state shared across components
+- [Advanced Stores](https://www.wildflowerjs.com/docs/advanced-stores/): Store-to-store communication, persistence, API reference
+- [Routing](https://www.wildflowerjs.com/docs/routing/): Hash and history mode client-side routing
+- [SSR](https://www.wildflowerjs.com/docs/ssr/): Server-side rendering with hydration
+- [Data Queries](https://www.wildflowerjs.com/docs/data-query/): Live external data — declare a source, the view stays current
+- [Query Writes](https://www.wildflowerjs.com/docs/data-query-writes/): Save changes back through the query — on screen immediately, rolled back on rejection
+- [Portals](https://www.wildflowerjs.com/docs/portals/): Render content outside component hierarchy
+- [Transitions](https://www.wildflowerjs.com/docs/transitions/): CSS transition integration
+- [Plugins](https://www.wildflowerjs.com/docs/basic-plugins/): Extend framework functionality
+- [Threads](https://www.wildflowerjs.com/docs/threads/): Extension that runs a store on a Web Worker; the page reads a mirror
+- [Trillium](https://www.wildflowerjs.com/docs/three/): Extension that draws stores, pools and queries with three.js; a view is a store
+- [TypeScript](https://www.wildflowerjs.com/docs/typescript/): Full TypeScript support with type definitions
+- [CSS Patterns](https://www.wildflowerjs.com/docs/css-patterns/): Component-scoped CSS without build tools
+
+## Quick Start
+
+```html
+<script src="https://unpkg.com/wildflowerjs@1.6.2/dist/wildflower.min.js"></script>
+
+<div data-component="counter">
+    <p>Count: <span data-bind="count">0</span></p>
+    <button data-action="increment">+</button>
+</div>
+
+<script>
+wildflower.component('counter', {
+    state: { count: 0 },
+    increment() { this.count++; }
+});
+</script>
+```
+
+## Choosing a Build
+
+WildflowerJS ships seven builds with one API — code written against a smaller build
+runs unchanged on any larger one. Every build includes components, stores (with
+localStorage persistence), computed properties, form validation, templates, error
+boundaries, and CSP-safe mode. Pick the smallest build whose features you need;
+**when unsure, use `full` — it is always correct.**
+
+| Build | File | Adds over the previous tier | Size (brotli) |
+|---|---|---|---|
+| nano | `wildflower.nano.min.js` | the baseline above — no `data-list`, no pools | 46 KB |
+| mini-pool | `wildflower.mini-pool.min.js` | pools (per-frame entities), still no `data-list` | 55 KB |
+| mini | `wildflower.mini.min.js` | `data-list` rendering (in place of pools) | 79 KB |
+| lite | `wildflower.lite.min.js` | lists and pools together | 85 KB |
+| core | `wildflower.min.js` | plugins, portals, transitions | 89 KB |
+| spa | `wildflower.spa.min.js` | routing | 93 KB |
+| full | `wildflower.full.min.js` | data-query, SSR | 111 KB |
+
+At runtime, `wildflower.tier` names the loaded build (`'nano'` … `'full'`) and
+`wildflower.features` (1.5.4+) says what it can do: `{ lists, pools, plugins,
+portals, transitions, router, query, ssr }`, each a boolean (`pools` includes the
+frame loop that runs `tick()`). Check a capability there, not the tier name.
+
+CDN: `https://cdn.jsdelivr.net/npm/wildflowerjs@1/dist/wildflower.<build>.min.js`
+(for core the file is just `wildflower.min.js`). During development substitute
+`.dev.js` for `.min.js` to get diagnostic warnings with error codes; switch to
+`.min.js` for production.
+
+ES modules (1.5.1+): each tier also ships as `wildflower.<build>.esm.min.js`
+(default export = the framework instance; the `wildflower` global is still
+registered). `import wildflower from 'wildflowerjs/full'` resolves it through the
+package's `import` condition; a `<script type="module">` can import the CDN URL.
+
+## Developing with the Dev Builds
+
+Load the `.dev.js` build while building and testing. Dev builds diagnose
+mistakes in the console as they happen: each warning states the actual cause,
+often includes the corrected markup, and carries a stable `WF-xxx` error code
+linking to `https://www.wildflowerjs.com/docs/error-codes?code=WF-xxx`. If a
+page misbehaves (an empty list, a binding that never updates, an action that
+does not fire), read the console first — the framework usually names the
+mistake and the fix.
+
+To check a page from code (a test, a headless browser, an agent) read the
+same diagnostics as data: dev builds keep each one on `wildflower.diagnostics`
+(newest last, the newest 200; clear with `wildflower.diagnostics.length = 0`)
+as `{ code, severity: 'warning' | 'error', message, context, suggestion,
+cause, docs, time }`, and dispatch each as a `wildflower:diagnostic` event on
+`document`. An empty array after the page has run means no diagnostics.
+
+```js
+// In a Playwright or devtools evaluate, after exercising the page:
+wildflower.diagnostics.map(d => `${d.code} ${d.context}\n  fix: ${d.suggestion}`)
+```
+
+`wildflower.diagnostics` is undefined in production builds.
+
+An extension reports its own coded diagnostic through the same path with
+`wildflower.diagnostic({ code, severity, message, context, suggestion, data,
+cause })` (`severity` is `'warning'` by default, or `'error'`). It prints
+`[KN-110] message: context` with the Suggestion and Docs lines, adds the entry
+to `wildflower.diagnostics`, dispatches the event, and returns the entry. The
+docs link is built from the code. The method exists only in dev builds, so an
+extension checks `typeof wildflower.diagnostic === 'function'` and prints its
+own line otherwise.
+
+Production `.min.js` builds strip `console.log`, `console.info`, and
+`console.debug` entirely. Debug output that must survive in a production
+build needs `console.warn` or `console.error`. Ship `.min.js` once the
+console is clean in dev.
+
+## Optimal Page Structure (Performance)
+
+**CRITICAL — the loading rule:** For best performance, put the framework and your
+app in external files, both in `<head>` with `defer`, and do not inline your
+component definitions. **If the app code must be inline, load the framework tag
+WITHOUT `defer`, placed before the inline block.** Browsers ignore `defer` on
+inline scripts, so a deferred framework tag followed by inline registrations runs
+the registrations first and the page dies with `wildflower is not defined`.
+(Keeping `defer` and wrapping every inline registration in `DOMContentLoaded` also
+works; it is easier to get wrong.)
+
+Multi-file page (external app.js):
+
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My App</title>
+    <link rel="stylesheet" href="styles.css">
+
+    <!-- All scripts in head with defer -->
+    <script defer src="https://unpkg.com/wildflowerjs@1.6.2/dist/wildflower.min.js"></script>
+    <script defer src="app.js"></script>
+</head>
+<body>
+    <div data-component="my-app">
+        <!-- App content -->
+    </div>
+</body>
+</html>
+```
+
+Single self-contained file (inline app code): no `defer` on the framework tag.
+
+```html
+<!-- No defer: the inline registrations below need `wildflower` to exist already -->
+<script src="https://unpkg.com/wildflowerjs@1.6.2/dist/wildflower.min.js"></script>
+<script>
+wildflower.component('my-app', {
+    state: { count: 0 }
+});
+</script>
+```
+
+**Why `defer` in `<head>` is best:**
+- Scripts download in parallel with HTML parsing (not sequentially)
+- Execution order is preserved (framework loads before app.js)
+- No `DOMContentLoaded` wrapper needed for external scripts
+- Results in ~50% faster FCP and ~35% lower TBT vs scripts at end of body
+- Lighthouse score improvement of ~15 points
+- Registrations that run before the page-load scan are initialized by that scan, which works in 8 ms chunks and never blocks. A registration that arrives after the scan (script at the end of `<body>`, a lazily loaded script, code run after load) takes the late path: the first 64 matching elements and up to 20 ms are handled before `wildflower.component()` returns, the rest in chunks. On a large page, `await wildflower.whenIdle()` (or listen for the `wildflower:idle` event on `document`) before reading elements a late registration initializes. Dev builds warn (WF-515) when a registration crosses into chunks.
+- A component's `init()` runs in a later task than its mount, after its `subscribe` stores are ready. `await wildflower.whenInitialized()` resolves once no `init()` is still scheduled, waiting on a store, or running (through `afterInit`, and the work an `async init()` awaits); it resolves at once when none is pending. `whenIdle()` does not wait for these; on page load await `whenIdle()` and then `whenInitialized()`.
+
+**Preventing Flash of Unstyled Content (FOUC):**
+When using `defer` scripts, add this CSS to prevent modals from briefly flashing:
+
+```css
+/* Hide cloaked elements until framework processes them */
+[data-cloak] { display: none !important; }
+```
+
+Add the `data-cloak` attribute to elements that should be hidden until the framework initializes (e.g., `data-show` elements starting false, `data-portal` elements). The framework removes `data-cloak` after initialization. The `!important` is required: `[data-cloak]` ties with any single class selector, and a later rule that sets `display` would win the tie and flash the element.
+
+**Inline Scripts with Deferred Dependencies:**
+If inline scripts depend on deferred libraries, wrap them in `DOMContentLoaded`.
+This includes every `wildflower.component(...)` / `wildflower.store(...)`
+registration in a single-file page:
+
+```javascript
+document.addEventListener('DOMContentLoaded', function() {
+    // Deferred scripts are now loaded
+    wildflower.component('my-app', { state: { count: 0 } });
+});
+```
+
+## Component Definition Pattern
+
+```javascript
+wildflower.component('component-name', {
+    // Reactive state. Plain values only: state is copied when the component
+    // is created, so a getter here is read once and never updates (dev
+    // builds warn: WF-239). Derive values in computed.
+    state: {
+        property: 'value',
+        nested: { data: true }
+    },
+
+    // Derived values (cached, auto-update). Keep computeds PURE: never write
+    // to state inside one. Array sort()/reverse() MUTATE in place, so copy
+    // before sorting: return [...this.items].sort(...). An in-place
+    // sort of state inside a computed silently breaks whatever is bound to
+    // it (dev builds warn about state writes during computed evaluation).
+    computed: {
+        derivedValue() {
+            return this.property.toUpperCase();
+        }
+    },
+
+    // Props from parent (via data-prop-* attributes). Object form only —
+    // props: ['propName'] (array shorthand) is NOT supported and is rejected
+    // in dev builds with "Invalid prop definition".
+    props: {
+        propName: { type: 'string' }
+    },
+
+    // Runtime type validation (dev builds)
+    types: {
+        property: 'string'
+    },
+
+    // Watch specific state changes
+    watch: {
+        property(newVal, oldVal) {
+            console.log('Changed:', oldVal, '->', newVal);
+        },
+        // :immediate runs handler on init with current value, then on changes
+        'theme:immediate'(newVal, oldVal) {
+            document.body.className = `theme-${newVal}`;
+        }
+        // ANTI-PATTERN: never watch a list item by numeric index
+        // ('items.0.name'). Reactivity tracks items by identity, so the index
+        // reflects the item's position when first observed; after splice or
+        // reorder the watcher fires for the wrong slot or goes silent (dev
+        // builds warn: WF-213). Watch the array, or a computed that finds the
+        // item by id. The same applies to subscribe() paths.
+        //
+        // Declare watchers HERE, or call this.subscribe(path, fn) in init().
+        // Assigning `this.watch = {...}` is SILENTLY IGNORED: watchers are
+        // registered before init() runs, and `watch` is not part of the
+        // component context. No error, no warning, no handler.
+    },
+
+    // Declarative store subscriptions (optional)
+    subscribe: {
+        'store-name': ['path1', 'path2']
+    },
+
+    // Lifecycle: after mount
+    init() {
+        console.log(this.element); // DOM element
+        console.log(this.state);   // Reactive state
+        console.log(this.props);   // Read-only props
+    },
+
+    // Lifecycle: before destroy
+    destroy() {
+        // Cleanup subscriptions, timers, etc.
+    },
+
+    // Lifecycle: after the DOM updates for a write to own state, a write to a store or
+    // component it reads, or a prop change (no parameters - use watchers for specifics)
+    onUpdate() {
+        // React to the change
+    },
+
+    // Lifecycle: when subscribed store path changes
+    onStoreUpdate(storeName, path, newValue, oldValue) {
+        // React to store changes
+    },
+
+    // Custom methods (bound to component)
+    myMethod() {
+        this.property = 'new value';
+    }
+});
+```
+
+**Reserved method names** (framework-driven; do not use for action handlers or helpers): `init`, `beforeInit`, `destroy`, `beforeDestroy`, `onUpdate`, `beforeUpdate`, `onError`, `tick`. Most common trap: `tick` runs every animation frame for ANY component that defines it (pools or not), not on click. It is also the only loop you should write: for anything that runs continuously (a simulation stepping until it settles, a clock, a game) define `tick(dt)` and gate it with a state flag; never hand-roll `requestAnimationFrame` or `setInterval` loops (see the `tick(dt)` section).
+
+**Actions before init complete** are queued and replayed in order after `init()` returns. Handlers can assume init-set state is present when they execute. A queued action in a list row is told its row when it replays; one whose element is gone by then, or whose row an earlier replayed action left holding another item, does not run. Replayed actions see the original event arg, but `event.preventDefault()` is a no-op by replay time; for forms that must reliably block submission, use `data-event-prevent` on the form element.
+
+**Objects in state**: plain objects, arrays and class instances are deeply reactive (a nested field write updates bindings). `Date`, `Map`, `Set`, `RegExp` and typed arrays are reactive by identity only: `set.add()`, `map.set()` or `date.setFullYear()` in place updates nothing, so reassign (`this.tags = new Set(this.tags).add(t)`). Declared `state` is copied per component instance. Never keep a class with `#private` fields in state; its methods throw through the reactive proxy.
+
+**Dotted paths in `data-bind` and `data-list`**: `data-list` takes a path to an array inside a state object (`data-list="tip.rows"` for `state: { tip: { rows: [] } }`). Its rows update on a push to the array, a write to a row's field, and an assignment of a new object to `tip`. A computed can return an object, and its fields are bound by path. A computed named `fmt` that returns `{ price: '$5.00', total: '$10.00' }` supplies the values for `data-bind="fmt.price"` and `data-bind="fmt.total"`, so several display strings can come from one computed, with no computed per string. An array in the returned object is a list source too (`data-list="fmt.lines"`).
+
+**`wildflower.destroyComponent(id)` alone does NOT prevent re-initialization.** The framework treats any element with a stale `data-component-id` (instance no longer in `componentInstances`) as a fresh component pending initialization. On the next scan — triggered by any DOM mutation or explicit `wildflower.scan()` — the stale id is stripped, a new instance is created, and `init()` fires again. By design (lets third-party HTML caches like DataTables replay cached DOM). To truly tear down, remove the element from the DOM AND destroy the instance:
+```javascript
+// BAD: auto-resurrect can re-init
+wildflower.destroyComponent(instance.id);
+
+// GOOD: both must happen, either order
+instance.element.remove();
+wildflower.destroyComponent(instance.id);
+```
+For the common case (removing UI), you usually don't need `destroyComponent` at all — just remove the element and the framework cleans up via its mutation observer.
+
+**`wildflower.unregister(name)`** removes a component AND/OR store *definition* (not just an instance): it destroys live instances of that component, disposes a store of that name, and frees the name to register again with a fresh definition. Registration is otherwise first-write-wins — re-registering an existing name is silently skipped, keeping the original. Use `unregister` before re-registering the same name (live-preview / hot-reload teardown, dynamic apps, tests). Re-registering a name with a *different* definition without unregistering first emits dev warning WF-215.
+
+## DOM Helpers (this.$el)
+
+jQuery-like DOM manipulation scoped to the component element. Events are auto-cleaned on component destroy.
+
+```javascript
+wildflower.component('my-component', {
+    state: { count: 0 },
+
+    init() {
+        // Select and chain operations
+        this.$el('.message')
+            .addClass('highlight')
+            .css({ color: 'blue', fontWeight: 'bold' })
+            .text('Updated!');
+
+        // Get raw DOM element for third-party libraries
+        const input = this.$el('.date-input').el;  // Returns Element or null
+        flatpickr(input, { dateFormat: 'Y-m-d' });
+
+        // Event binding (auto-cleanup when component is destroyed)
+        this.$el('.btn').on('click', () => {
+            this.count++;
+        });
+
+        // Iterate over multiple elements
+        this.$el('.item').each((el, index) => {
+            console.log(`Item ${index}:`, el.textContent);
+        });
+
+        // Form value with reactivity bridge (triggers data-model sync)
+        this.$el('input').val('new value');  // Dispatches input event
+    }
+});
+```
+
+**Selection:**
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `this.$el(selector)` | Wrapper | Select elements within component |
+| `this.$el()` | Wrapper | Select component root element |
+| `this.$el(element)` | Wrapper | Wrap raw DOM element |
+
+**Element Access:**
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `.el` | Element/null | First raw DOM element (for third-party libs) |
+| `.get(i)` | Element | Element at index |
+| `.length` | Number | Count of matched elements |
+| `.each(fn)` | Wrapper | Iterate with `fn(el, index)`, `this` = component |
+
+**Manipulation (all chainable):**
+| Method | Description |
+|--------|-------------|
+| `.addClass(names)` | Add space-separated classes |
+| `.removeClass(names)` | Remove classes |
+| `.toggleClass(name)` | Toggle class |
+| `.css(prop, val)` | Set style |
+| `.css({...})` | Set multiple styles |
+| `.attr(name, val)` | Set attribute |
+| `.text(val)` | Set text content |
+| `.html(val)` | Set HTML (auto-scans for components) |
+| `.val(val)` | Set input value (triggers input event for data-model) |
+| `.show()` / `.hide()` | Toggle display |
+
+**Events:**
+| Method | Description |
+|--------|-------------|
+| `.on(event, fn)` | Attach handler (auto-cleanup on destroy) |
+| `.off(event, fn?)` | Remove handler(s) |
+| `.trigger(event)` | Dispatch custom event |
+
+**Traversal (boundary-enforced - can't escape component):**
+| Method | Description |
+|--------|-------------|
+| `.find(sel)` | Find descendants |
+| `.parent()` | Parent element (within component) |
+| `.closest(sel)` | Closest ancestor (within component) |
+| `.children()` | Direct children |
+
+## Primitive Lists ($this)
+
+For lists of strings, numbers, or other primitives, use `$this` to bind the item value:
+
+```html
+<ul data-list="tags">
+    <template>
+        <li data-bind="$this"></li>
+    </template>
+</ul>
+```
+
+`$this` refers to the current item itself. For object arrays, use property names directly (e.g., `data-bind="name"`).
+
+**A binding on a component's root is read where the tag was written.** On a nested component's root, `data-show`, `data-render`, `data-bind`, `data-bind-html`, `data-bind-class`, `data-bind-style`, `data-bind-attr`, `data-model` and custom directives read the PARENT (`<div data-component="advanced-panel" data-show="showAdvanced">` follows the parent's `showAdvanced`), whether the child was there at load, inside a `data-render` section that turned on, or appended and scanned. On a list row's root, bare names read the row item and other names read the parent. A top-level root reads its own state, and `data-render` there has no effect (a component cannot remove its own root). `data-action` on a root always calls the component's OWN method (`<form data-component="search" data-action="submit:onSearch">`). For anything `root:` does not cover, a component can style its own root from code: `onUpdate() { this.$el().toggleClass('open', this.isOpen); }`.
+
+**The `root:` block is the component's own side of its root.** Each value is an expression in the component's OWN scope, with the grammar of the matching attribute, as in `root: { class: { open: 'isOpen' }, attr: { 'aria-expanded': 'isOpen', title: 'label' }, style: { minWidth: 'width' }, show: 'isOpen', directives: { tooltip: 'label' } }` (`directives` keys are registered directives). It merges with the tag's bindings. A class is on while either side holds it, and the root is hidden while either side hides it. When both sides set the same attribute, style property or directive, the tag's value is used and dev builds warn WF-520. A static class on the tag stays (`root:` removes only a class it added; a static class matching a `root.class` entry that is true at mount is root's, as on a server-rendered root). A static attribute or style is a starting value `root:` may update. `data-transition` on the tag animates only the tag's `data-show`; `root.show` is instant. `render` and `action` are not keys (a component cannot remove its own root, and `data-action` on the root is already its own). They, any other unknown key and any non-string value warn WF-219 and are ignored.
+
+## Components in Lists (this.listItem)
+
+When a component is rendered inside a `data-list` template, it can access the list item data via `this.listItem`:
+
+```html
+<div data-list="tasks" data-key="id">
+    <template>
+        <div data-component="task-card">...</div>
+    </template>
+</div>
+```
+
+```javascript
+wildflower.component('task-card', {
+    state: {
+        taskId: null
+    },
+
+    beforeInit() {
+        // this.listItem contains the task object for this list item
+        if (this.listItem) {
+            this.taskId = this.listItem.id;
+        }
+    }
+});
+```
+
+**Key points:**
+- `this.listItem` is available in `beforeInit()`, `init()`, and all lifecycle methods
+- Returns `null` for components not in a list
+- Provides a live reference to the data object
+- For nested lists, returns the immediate parent list's item, not an ancestor's
+- Component boundaries block inheritance: inner components don't inherit outer component's `listItem`
+
+## CSS Patterns (No Build Step)
+
+WildflowerJS is CSS-agnostic. For component-scoped styles without build tools, use the `:where()` pattern:
+
+```css
+/* Zero-specificity scoping using data-component attribute */
+:where([data-component="kanban-column"]) {
+    .header {
+        font-weight: bold;
+        padding: 1rem;
+    }
+
+    .card {
+        border-radius: 4px;
+        margin-bottom: 0.5rem;
+    }
+}
+```
+
+**Why `:where()`?**
+- Zero specificity: Global themes/utilities can still override easily
+- Zero framework overhead: Browser handles it natively, no JS processing
+- Modern browser support: Chrome 88+, Firefox 78+, Safari 14+
+
+**CSS + Reactive Styles:**
+Use CSS for static structure, `data-bind-style` for dynamic values:
+
+```html
+<div class="header" data-bind-style="{ backgroundColor: currentColor }">
+```
+
+```css
+:where([data-component="kanban-column"]) {
+    .header {
+        padding: 1rem;
+        border-radius: 8px;
+        /* backgroundColor comes from data-bind-style */
+    }
+}
+```
+
+## HTML Attributes Summary
+
+| Attribute | Purpose | Example |
+|-----------|---------|---------|
+| `data-component` | Define component root | `<div data-component="name">` |
+| `data-bind` | Bind text content | `<span data-bind="property">` |
+| `data-bind="computedName"` | Bind to computed (auto-detected, no prefix needed). Name it; never call it (`total()` renders nothing) | `<span data-bind="fullName">` |
+| `data-bind="value.method()"` | A call on a value works in the default mode (not CSP mode). The component's own methods are not in scope: `data-bind="formatTotal()"` renders nothing (dev builds warn WF-522); use a computed | `<span data-bind="price.toFixed(2)">` |
+| `data-bind-html` | Bind HTML content (XSS risk: use `setHtmlSanitizer()`; sanitize untrusted HTML with `ALLOW_DATA_ATTR: false`) | `<div data-bind-html="markup">` |
+| `data-bind-class` | Dynamic CSS classes | `<div data-bind-class="isActive ? 'active' : ''">` |
+| `data-bind-style` | Dynamic inline styles | `<div data-bind-style="{ color: textColor }">` |
+| `data-bind-attr` | Dynamic attributes (object form). `null` or `undefined` removes the attribute; `false` removes a boolean attribute, and on any other attribute it is written as `"false"` (`aria-pressed`). Bind `disabled`, `checked`, `hidden` this way instead of setting them from code. On an input, select, or textarea, `checked` and `value` also set the property, so the control follows state after the user has changed it | `<button data-bind-attr="{ disabled: !canUndo, title: hint }">` |
+| `data-model` | Two-way form binding | `<input data-model="username">` |
+| `data-model-number` | Convert value to number | `<input data-model="price" data-model-number>` |
+| `data-model-trim` | Trim whitespace | `<input data-model="name" data-model-trim>` |
+| `data-model-lazy` | Update only on blur | `<input data-model="email" data-model-lazy>` |
+| `data-action` | Event handler | `<button data-action="onClick">` |
+| `data-action="event:method"` | Specific event | `<input data-action="input:onType">` |
+| `data-event-self` | Fire only when target IS this element (not a descendant). Click-outside / scrim dismissal. | `<div data-action="close" data-event-self>` |
+| `data-event-stop` | stopPropagation | `<button data-action="open" data-event-stop>` |
+| `data-event-prevent` | preventDefault | `<form data-action="submit" data-event-prevent>` |
+| `data-event-passive` | Mark the listener passive, so the browser scrolls without waiting for it. For scroll, wheel and touch handlers that only read. Action listeners are non-passive by default, which is what lets `preventDefault` work; this trades that away for scroll responsiveness, so the two are mutually exclusive. | `<div data-action="wheel:trackDepth" data-event-passive>` |
+| `data-event-outside` | Fire when a click lands outside this element | `<div data-action="close" data-event-outside>` |
+| `data-event-key-<key>` | Gate a key handler to a focused widget (enter/escape/tab/space/arrows/etc.) | `<input data-action="keyup:submit" data-event-key-enter>` |
+| `data-event-debounce` / `data-event-throttle` | Rate-limit a handler (ms) | `<input data-action="input:search" data-event-debounce="300">` |
+| `data-show` | Toggle visibility (CSS) | `<div data-show="isVisible">` |
+| `data-render` | Toggle in DOM | `<div data-render="shouldRender">` |
+| `data-list` | Render array | `<ul data-list="items">` |
+| `data-list="computedName"` | List from computed (auto-detected, no prefix needed) | `<ul data-list="filtered">` |
+| `data-list="$entity.path"` | List from any entity | `<ul data-list="$cart.items">` |
+| `data-key` | List item key | `<ul data-list="items" data-key="id">` |
+| `data-pool` | Lightweight collection renderer (plain objects, no proxy overhead). Value is a pool NAME you populate imperatively, **not** a data path | `<div data-pool="users" data-key="id">` + `pools: { users: {} }` |
+| `data-query` | Bind element to a declared external data source. Template child = list; bare subtree = record | `<ul data-query="products"><template>…</template></ul>` |
+| `data-seed` | SSR: JSON attribute carrying fields the page doesn't display (row ids, machine values) into hydrated state | `<tr data-seed='{"id":811}'>` |
+| `data-prop-*` | Pass props to child. Value resolves against the parent (state, computed, method), or any external entity via `$entity.path`. Numbers, `true`/`false`/`null` and quoted text are literals: a bare word is a NAME, so pass text as `data-prop-theme="'dark'"` (unquoted `"dark"` gives `undefined`) | `<div data-component="child" data-prop-user="currentUser">`, `<div data-component="child" data-prop-total="$cart.total">` |
+| `data-props` | Pass multiple props (object expression) | `<div data-component="child" data-props="{ title: cardTitle, color: accent }">` |
+| `data-portal` | Teleport content | `<div data-portal="modal-target">` |
+| `data-portal-target` | Portal destination | `<div data-portal-target="modal-target">` |
+| `data-transition` | CSS transitions | `<div data-show="visible" data-transition="fade">` |
+| `data-external` | Preserve during updates | `<div data-external data-component="chart">` |
+| `data-use-template` | Reference parent template | `<div data-use-template="cardTemplate" data-with="user">` |
+| `data-item-template` | Define named template | `<template data-item-template="cardTemplate">` |
+
+## Form Validation and Cross-Field Rules
+
+`<form data-validate-on="submit,blur" data-action="save" novalidate>` validates inputs (native constraints: required, type, min, pattern...) before the action runs. Failing inputs get class `invalid`; a matching `<span data-error-for="fieldName">` shows the message; `this.formValid` (boolean) and `this.validationErrors` (object) are set on the component after every pass, on submit, blur, or change. `formValid` is the validity of the whole form, counting fields the user has not reached; `validationErrors` lists each failing field a pass has checked (after a blur or change: the field just left and the ones already listed) and each failing rule. Before the first pass `formValid` holds the value state declares, so `data-bind-attr="{ disabled: !formValid }"` starts disabled unless state has `formValid: true`. The `novalidate` attribute is required.
+
+Cross-field rules are facts about the form as a whole, declared on the component:
+
+```javascript
+wildflower.component('booking', {
+    state: { depart: '', ret: '' },
+    rules: {
+        'Return must be on or after departure': 'ret == "" || depart == "" || ret >= depart'
+    },
+    save() { /* runs only when inputs AND rules pass */ }
+});
+```
+
+- The rule NAME is the user-facing message; `<span data-error-for="Return must be on or after departure">` displays it. Failing rules also mark the inputs the check reads with class `invalid`.
+- Object form adds control: `{ check: 'pickup != "" || address != ""', when: 'delivery', message: 'Provide a pickup point or an address', fields: ['pickup', 'address'] }` — `fields` lists which inputs get marked.
+- `check` may be a function bound to the component: `check() { return Number(this.qty) > 0 }`.
+- With blur/change triggers, rules involving the touched field update live before submit.
+
+## Store Pattern
+
+```javascript
+wildflower.store('store-name', {
+    state: { value: 0 },
+
+    computed: {
+        doubled() { return this.value * 2; }
+    },
+
+    increment() {
+        this.value++;
+    }
+});
+
+// ✅ RECOMMENDED: subscribe + this.stores
+wildflower.component('example', {
+    // Subscribe enables this.stores auto-injection
+    subscribe: {
+        'store-name': ['value']
+    },
+
+    computed: {
+        // Use this.stores in computed properties
+        storeValue() {
+            return this.stores['store-name'].value;
+        },
+        storeComputed() {
+            return this.stores['store-name'].doubled;
+        }
+    },
+
+    // Use this.stores in methods
+    doIncrement() {
+        this.stores['store-name'].increment();
+    },
+
+    // React to store changes
+    onStoreUpdate(storeName, path, newValue, oldValue) {
+        if (path === 'value') {
+            console.log(`Value changed: ${oldValue} -> ${newValue}`);
+        }
+    }
+});
+
+// Alternative: wildflower.getStore() for one-off access
+const store = wildflower.getStore('store-name');
+store.increment();
+```
+
+**Store Auto-Injection (`this.stores`):** When you add a `subscribe: {}` block, the framework automatically injects store references into `this.stores`. Use it in computed properties, methods, `init()`, and lifecycle hooks. Automatic cleanup when component is destroyed.
+
+**IMPORTANT: `this.stores` requires `subscribe`.** Without a `subscribe` block, `this.stores` is NOT available. Use `wildflower.getStore('name')` instead. It works in computed properties with automatic dependency tracking (the computed re-evaluates when the store changes, no subscribe needed for reactivity).
+
+**`$` Universal Entity Accessor:** In any `data-*` attribute, `$entityName.path` accesses state and computed properties from any entity — stores, components, or plugins — with automatic reactivity:
+
+```html
+<!-- Store access -->
+<span data-bind="$user.name"></span>
+<div data-show="$auth.isLoggedIn">Welcome!</div>
+<div data-list="$cart.items" data-key="id">
+    <template><div data-bind="name"></div></template>
+</div>
+
+<!-- Component access -->
+<span data-bind="$theme-manager.mode"></span>
+<div data-show="$nav-manager.menuOpen">...</div>
+
+<!-- Plugin access -->
+<span data-bind="$auth.user.name"></span>
+
+<!-- In expressions -->
+<div data-bind-class="$auth.isLoggedIn ? 'online' : 'offline'"></div>
+```
+
+Nested paths work: `$auth.user.address.city`. Computed properties resolve automatically (no `computed:` prefix needed). Prefer `$` shorthand over verbose `external()` in HTML templates.
+
+## Store Persistence (Built-in localStorage)
+
+Stores support automatic localStorage persistence with `storageKey` and `autoSave` options:
+
+```javascript
+wildflower.store('app-settings', {
+    storageKey: 'my-app-settings',  // localStorage key
+    autoSave: true,                  // Auto-save on ANY state change
+
+    state: {
+        theme: 'light',
+        fontSize: 'medium',
+        recentItems: []
+    },
+
+    setTheme(theme) {
+        this.theme = theme;
+        // Automatically saved to localStorage!
+    }
+});
+// On page reload, state is automatically restored from localStorage
+```
+
+**Key Points:**
+- `storageKey` - The localStorage key where state will be saved
+- `autoSave: true` - Automatically saves on ANY state change, including nested properties
+- State is automatically restored when store is created
+- Works with primitives, arrays, and nested objects
+
+## Crossing Serialization Boundaries (wildflower.toRaw)
+
+Reactive state is a Proxy. It JSON-serializes and iterates like a plain
+object, but browser APIs that use the **structured-clone algorithm**
+throw `DataCloneError` when handed a Proxy. Use
+`wildflower.toRaw(value)` to get a deep plain-JS snapshot before
+crossing the boundary.
+
+APIs that need `toRaw`: IndexedDB (`store.put`, `cursor.update`),
+`postMessage` / `Worker` / `BroadcastChannel`, the Cache API, and
+`history.pushState`/`replaceState`. Plain `localStorage` (which goes
+through `JSON.stringify`) and `JSON.stringify` itself do **not** —
+those see the Proxy as a regular object.
+
+```javascript
+// IndexedDB
+await store.put(wildflower.toRaw(this.items));
+
+// postMessage / Web Worker
+worker.postMessage({ payload: wildflower.toRaw(this.config) });
+
+// history.pushState (route + state)
+history.pushState({ state: wildflower.toRaw(this.filters) }, '', '/list');
+```
+
+`toRaw` is a one-way snapshot — the returned value is a plain object
+disconnected from the reactive graph. Mutating it does not trigger
+reactivity. Read-only crossings are the common case; if you read back
+from IndexedDB / postMessage and need reactivity, assign the result
+back to a state slot so the framework re-wraps it.
+
+## Declarative Store Subscriptions
+
+Components can declaratively subscribe to store changes using `subscribe` block and `onStoreUpdate()` hook. Components automatically **wait** for subscribed stores to be ready before `init()` runs.
+
+**Two Syntaxes:**
+
+| Syntax | Wait for Store | Receive `onStoreUpdate` | Use Case |
+|--------|---------------|------------------------|----------|
+| `subscribe: ['config']` | ✅ Yes | ❌ No | Just ensure store is ready |
+| `subscribe: { 'config': [] }` | ✅ Yes | ❌ No | Same as array syntax |
+| `subscribe: { 'config': ['theme'] }` | ✅ Yes | ✅ Yes | Wait AND react to changes |
+
+**Array syntax (wait only):**
+
+Fetch-in-init suits one-shot configuration like this example. For server data
+a component will RENDER (lists, records, dashboards), prefer `wildflower.query`
+— see "Live External Data (data-query)" below — which adds loading and error
+states, retry, and freshness for free.
+
+```javascript
+// Store with async initialization
+wildflower.store('config', {
+    state: { apiUrl: '' },
+    async init() {
+        const response = await fetch('/api/config');
+        const data = await response.json();
+        this.apiUrl = data.apiUrl;
+    }
+});
+
+// Component waits for config store before init()
+wildflower.component('my-app', {
+    subscribe: ['config'],  // Array = wait only, no onStoreUpdate calls
+
+    init() {
+        // GUARANTEED: config store is fully initialized here
+        const config = wildflower.getStore('config');
+        this.setupApi(config.state.apiUrl);  // Safe to use
+    }
+});
+```
+
+**Object syntax (wait AND subscribe to changes):**
+```javascript
+wildflower.component('dashboard', {
+    state: { userName: '', cartCount: 0 },
+
+    // Declare which stores/paths to watch - enables this.stores
+    subscribe: {
+        'user': ['profile', 'preferences'],
+        'cart': ['items']
+    },
+
+    init() {
+        // For simple display, prefer $user.profile.name in HTML instead
+        // this.stores is needed for transforms or side effects:
+        this.userName = this.stores.user.profile?.name || 'Guest';
+        this.cartCount = this.stores.cart.items?.length || 0;
+    },
+
+    // Called when subscribed paths change
+    onStoreUpdate(storeName, path, newValue, oldValue) {
+        if (storeName === 'user' && path === 'profile') {
+            this.userName = newValue?.name || 'Guest';
+        } else if (storeName === 'cart' && path === 'items') {
+            this.cartCount = newValue?.length || 0;
+        }
+    },
+
+    // Use this.stores in methods
+    refreshUser() {
+        this.stores.user.refreshProfile();
+    },
+
+    addToCart(item) {
+        this.stores.cart.addItem(item);
+    }
+});
+```
+
+**Timeout Configuration:**
+```javascript
+// Global timeout (default: 5000ms)
+wildflower.config({ subscribeTimeout: 10000 });
+
+// Per-component override
+wildflower.component('critical-component', {
+    subscribe: ['auth'],
+    subscribeTimeout: 3000,  // Wait max 3 seconds (use 0 for indefinite)
+
+    onError(error) {
+        if (error.type === 'subscribe_timeout') {
+            // Handle timeout gracefully
+        }
+    }
+});
+```
+
+**Benefits:**
+- **`this.stores` auto-injection** - Clean shorthand instead of `wildflower.getStore()`
+- **Automatic store waiting** - init() only runs after stores are ready
+- Cleaner separation of subscription declaration and handling logic
+- Automatic cleanup when component is destroyed
+- Subscribe to multiple stores in one block
+- `onStoreUpdate()` provides full context: store name, path, old and new values
+- A subscription to a path also calls the hook for changes below it, as a watcher does: with `['items']` the hook is called for `items.push(x)` (path `items.length`), a write inside an item (path `items.0.qty`), and a replaced array (path `items`). The hook gets the changed path and that path's new and old values, so read the array from `this.stores.<name>.items`
+
+**Alternative approaches:**
+- `wildflower.getStore('name')` - One-off access without subscriptions
+- `watch: { 'store:storeName.path': callback }` - Fine-grained, familiar syntax
+- `store.subscribe(path, callback)` - Programmatic subscription in init()
+
+Every route above takes a state path or a computed's name, with the `computed:` prefix optional (`['total']` and `['computed:total']` are the same).
+
+## Store-Backed List Patterns
+
+Three patterns for rendering lists from store data (all work with full reactivity):
+
+```html
+<!-- Option 1: $store shorthand (simplest for direct binding) -->
+<div data-list="$cart.items" data-key="id">
+    <template><div data-bind="name"></div></template>
+</div>
+
+<!-- Option 2: computed with this.stores (recommended when filtering/transforming) -->
+<div data-list="items" data-key="id">
+    <template><div data-bind="name"></div></template>
+</div>
+```
+
+```javascript
+// ✅ BEST: Use $ directly in HTML for simple pass-through
+// <div data-list="$myStore.items" data-key="id">
+
+// Use computed only when filtering/transformation is needed:
+wildflower.component('filtered-list', {
+    state: { searchTerm: '' },
+
+    subscribe: {
+        myStore: ['items']
+    },
+
+    computed: {
+        items() {
+            const allItems = this.stores.myStore.items;
+            if (!this.searchTerm) return allItems;
+            return allItems.filter(item =>
+                item.name.toLowerCase().includes(this.searchTerm.toLowerCase())
+            );
+        }
+    }
+});
+
+// With onStoreUpdate for side effects
+wildflower.component('synced-list', {
+    state: { items: [], lastSync: null },
+
+    subscribe: {
+        myStore: ['items']
+    },
+
+    init() {
+        this.items = [...this.stores.myStore.items];
+    },
+
+    onStoreUpdate(storeName, path, newValue) {
+        if (storeName === 'myStore' && path === 'items') {
+            this.items = [...newValue];
+            this.lastSync = new Date();
+        }
+    }
+});
+```
+
+**Recommendation:** Use `subscribe` + `this.stores` with computed properties for clean, reactive store-backed lists. Use `$storeName.path` for simple cases in HTML without transformation.
+
+## Item-Level Computed Properties (Reactive Methods)
+
+Item-level computeds run per row in a list and can access store state with automatic reactivity. **The signature declares the scope:**
+
+- **Item-level:** `name(item, index, info) { ... }`. Runs per row. `item` is the current row, `index` is its position, `info = { first, last, length }`. `this` is the component context — `this.X`, `this.stores.X`, `this.props.X`. Familiar shape (matches Vue method-with-arg, React/Solid/Svelte closure-with-item).
+- **Component-level:** `name() { ... }`. Runs once per component. Used for derived values that don't depend on a list row.
+
+Item-level computeds **must** declare an `item` parameter. A zero-arg computed referenced inside a list-template binding is treated as component-level (same value for every row). If a list binding renders the same value for every row when per-row variation was expected, the computed is missing its `item` parameter.
+
+```javascript
+wildflower.component('product-list', {
+    state: {
+        products: [
+            { id: 1, name: 'Widget', price: 10 },
+            { id: 2, name: 'Gadget', price: 20 }
+        ],
+        taxRate: 0.08
+    },
+
+    // Subscribe to cart store for this.stores access
+    subscribe: {
+        cart: ['items']
+    },
+
+    computed: {
+        // Component-level (no parameters) - or use $cart.total in HTML
+        cartTotal() {
+            return this.stores.cart.total;
+        },
+
+        // Item-level (has parameters) - evaluated per list item
+        // Signature: (item, index) - matches JS array method conventions
+        inCartQty(item) {
+            return this.stores.cart.items.find(i => i.id === item.id)?.qty || 0;
+        },
+
+        // Item-level computeds can call other item-level computeds
+        isInCart(item) {
+            return this.inCartQty(item) > 0;
+        },
+
+        // Can access component state via this.state
+        priceWithTax(item) {
+            return item.price * (1 + this.taxRate);
+        },
+
+        // Second parameter is the index
+        rowClass(item, index) {
+            return index % 2 === 0 ? 'even' : 'odd';
+        }
+    }
+});
+```
+
+**Template usage is unchanged:**
+```html
+<div data-list="products" data-key="id">
+    <template>
+        <div class="product" data-bind-class="rowClass">
+            <span data-bind="name"></span>
+            <span data-bind="inCartQty"></span>
+            <span data-show="isInCart">IN CART</span>
+        </div>
+    </template>
+</div>
+```
+
+**Key Features:**
+- **Signature-based scope:** `fn(item, ...)` is item-level; `fn()` is component-level. Misuse (a zero-arg computed in a list-template binding whose body reads a `this` property the item has but the component lacks) emits dev warning WF-214 and evaluates at component scope.
+- **Store reactivity:** When store state changes, only affected list item bindings update (not the whole list).
+- **Callable from code:** `this.otherComputed(item)` works from another item-level computed, a component-level computed, a method or a watcher, and `wildflower.getComponent('name').otherComputed(item)` works from anywhere. The caller tracks what it reads. Actions, listeners and `emit()` handlers never run an item-level computed.
+- **Full context access:** `this.state`, `this.props`, `this.stores`, `this.computed` all available.
+- **Iteration dependencies:** `Object.keys()`, `for...in`, and spread over reactive state register an iteration dependency, so a computed that counts or lists keys re-runs when a key is added or deleted. Updating an existing key's value does not re-run keys-only readers.
+- **Resolves across every binding type:** `data-bind`, `data-bind-class`, `data-bind-style`, `data-bind-attr`, `data-show`, `data-render` — and as the source array of a nested `data-list` (so `<div data-list="reactionChips">` inside a comment row evaluates the `reactionChips` computed against each comment with no need to pre-decorate the parent rows). The framework first reads `item[path]` and falls back to evaluating an item-level computed of the same name when the field is undefined.
+- **Cross-scope reuse:** to use the same computed in two different list scopes (e.g. group header AND row), make sure both row shapes carry the field the computed reads. The `item` arg gives explicit access regardless of scope.
+
+**Per-row summaries: loop, don't unroll.** When the same derived values repeat
+for each of a few things (teams, categories, months), keep those things as an
+array in state and render the summary with `data-list`. Derived values are
+item-level computeds; ids and attributes built from the row are inline
+expressions in `data-bind-attr`; a field the user edits is `data-model` on the
+row's own field, and the item-level computeds that read it update. Do NOT
+write `capacityDesign`, `usedDesign`, `leftDesign`, ... one computed per thing.
+
+```html
+<div data-list="teams" data-key="name">
+  <template>
+    <div class="team">
+      <span data-bind="name"></span>
+      used <span data-bind="used" data-bind-attr="{ id: 'used-' + name.toLowerCase() }"></span>
+      left <span data-bind="left" data-bind-attr="{ id: 'left-' + name.toLowerCase() }"></span>
+      <span data-bind="health" data-bind-attr="{ id: 'health-' + name.toLowerCase() }"></span>
+      capacity <input type="number" data-model="capacity" data-model-number
+                      data-bind-attr="{ id: 'capacity-' + name.toLowerCase() }">
+    </div>
+  </template>
+</div>
+```
+
+```javascript
+wildflower.component('planner', {
+    state: {
+        teams: [{ name: 'Design', capacity: 40 }, { name: 'Build', capacity: 80 }],
+        tasks: [{ id: 1, team: 'Build', hours: 30 }, { id: 2, team: 'Design', hours: 12 }]
+    },
+    computed: {
+        used(team) {                                          // item-level
+            return this.tasks.filter(t => t.team === team.name).reduce((s, t) => s + t.hours, 0);
+        },
+        left(team) { return team.capacity - this.used(team); },
+        health(team) { return this.used(team) > team.capacity ? 'OVER' : 'OK'; },
+        busiest() {                                           // component-level
+            let top = this.teams[0];
+            for (const t of this.teams) if (this.used(t) > this.used(top)) top = t;
+            return top.name;
+        }
+    }
+});
+```
+
+Component code calls an item-level computed with a row: `this.used(team)`
+inside `left`, and inside the component-level `busiest`. Methods and watchers
+can call it the same way. In a binding, name the computed
+(`data-bind="used"`); do not call it (`data-bind="used(item)"` renders
+nothing, and dev builds warn WF-237). A binding in a row that names a method
+renders nothing too (dev builds warn WF-516); per-row values are item-level
+computeds.
+
+## Async Computed Properties
+
+A computed may return a Promise. The binding keeps showing the last value
+while a new one is in flight and updates when it resolves — no loading
+flag, no wrapper type, no subscription to manage. Use this for
+server-derived figures instead of wiring update hooks and extra state by
+hand:
+
+```javascript
+wildflower.component('cart', {
+    state: { items: [] },
+    computed: {
+        shippingQuote() {
+            const items = this.items;   // read reactive values BEFORE returning
+            return fetch('/api/shipping-quote', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ items })
+            }).then(r => r.json()).then(q => q.total);
+        }
+    }
+});
+```
+```html
+<span data-bind="shippingQuote"></span>
+```
+
+It re-evaluates when the tracked values change, like any computed. Reads
+made synchronously (before the promise is returned) are tracked; reads
+inside `.then()` callbacks are not — gather dependencies first, then
+return the promise.
+
+## Store Readiness API
+
+```javascript
+// Check if store is initialized
+const store = wildflower.getStore('my-store');
+if (store.isReady()) {
+    // Store is ready to use
+}
+
+// Wait for store to be ready (returns Promise)
+async init() {
+    const store = wildflower.getStore('config');
+    await store.waitForReady();
+    // Now safely access store data
+    this.config = store.state.settings;
+}
+
+// Wait for multiple stores
+async init() {
+    await Promise.all([
+        wildflower.getStore('theme').waitForReady(),
+        wildflower.getStore('user').waitForReady()
+    ]);
+    // All stores ready
+}
+
+// Listen for store ready events
+document.addEventListener('wildflower:store-ready', (e) => {
+    console.log(`Store ${e.detail.storeName} is ready`);
+});
+```
+
+**Store Readiness:** Stores are typically ready immediately after `store()` returns. The `waitForReady()` API is useful when component initialization order is unpredictable.
+
+## Cross-Component Access Pattern
+
+Use the `$` accessor in templates to read another component's state or computed properties:
+
+```html
+<!-- Read another component's state directly in HTML -->
+<span data-bind="$theme-manager.mode"></span>
+<div data-show="$nav-manager.menuOpen">Navigation</div>
+<span data-bind="$user-profile.fullName"></span>
+```
+
+```javascript
+// In computed properties: automatic dependency tracking
+wildflower.component('observer', {
+    computed: {
+        themeMode() {
+            const theme = wildflower.getComponent('theme-manager');
+            return theme ? theme.state.mode : 'light';
+        }
+    }
+});
+```
+
+**Automatic Dependency Tracking:** `$component.path` in templates and `getComponent()` in computed properties both have automatic reactivity. The component re-renders when the source entity's state changes.
+
+`$name` reads the first mounted component of that name. If none is mounted, the binding is empty and `getComponent()` returns `null` (keep the `theme ? ... : fallback` test). If the component being read is destroyed while another of that name is mounted, the reader switches to that one. When a component of that name mounts later, the reader reads it.
+
+**Read another entity's value inside the computed**, through `$entity.path`,
+`subscribe` + `this.stores`, `getStore()`, or `getComponent()`. A computed
+follows every read of another entity's state, including one through a
+reference kept from earlier. It cannot follow a value **copied out ahead of
+time**: the value is right once and the binding never updates again. The same goes for
+a nested object kept from before its field was replaced.
+
+```javascript
+// ❌ Copied once, outside the computed. Later changes never reach the binding.
+const cartTotal = wildflower.getStore('cart').total;
+computed: { total() { return cartTotal; } }
+
+// ✅ Read inside the computed, so the read is tracked.
+computed: { total() { return wildflower.getStore('cart').total; } }
+```
+
+## Console State Injection (Debugging)
+
+Component and store contexts are the framework's reactive proxies, so state can be driven from the browser console (or a headless page evaluation) exactly as application code would — writes trigger the full reactive cascade:
+
+```javascript
+wildflower.getStore('cart').itemCount = 5                          // store write
+wildflower.getComponentsByType('todo-list')[0].context.filter = 'done'  // component write
+```
+
+Useful for verifying reactivity end-to-end without touching source. With the WildflowerJS DevTools browser extension, selecting a component binds `window.$wf` to its context (`$wf.count = 5`), and the panel supports direct state editing. Boundaries: pool entities are plain objects (mutate via `pool.update(key, props)`, not `pool.items[i]` writes), and underscore-prefixed fields are non-reactive by design.
+
+## Child-to-Parent Events (this.emit)
+
+Use `this.emit()` for child-to-parent communication. The child emits a named event, and the parent handles it with an `on`-prefixed method:
+
+```javascript
+// Child component
+wildflower.component('color-picker', {
+    selectColor(event, element) {
+        this.emit('colorSelected', { color: element.dataset.color });
+    }
+});
+
+// Parent component: handler name is on + capitalized event name
+wildflower.component('theme-editor', {
+    onColorSelected(detail) {
+        this.primaryColor = detail.color;
+    }
+});
+```
+
+Events propagate up the component hierarchy. If the immediate parent doesn't have a handler, ancestors are checked.
+
+## Plugin Access Pattern
+
+```javascript
+// Register a plugin with reactive state. Same shape as a component or store;
+// an install(wf, options) method is optional (for directives, hooks, services).
+wildflower.plugin({
+    name: 'auth',
+    state: {
+        isLoggedIn: false,
+        user: null
+    },
+    login(user) {
+        this.isLoggedIn = true;
+        this.user = user;
+    },
+    logout() {
+        this.isLoggedIn = false;
+        this.user = null;
+    }
+});
+```
+
+```html
+<!-- Access plugin state in templates via $ -->
+<div data-show="$auth.isLoggedIn">Welcome, <span data-bind="$auth.user.name"></span></div>
+<div data-show="!$auth.isLoggedIn">Please log in</div>
+```
+
+```javascript
+// Access in computed properties - AUTOMATIC dependency tracking!
+wildflower.component('auth-guard', {
+    computed: {
+        isAuthenticated() {
+            const auth = wildflower['$auth'];
+            return auth ? auth.state.isLoggedIn : false;
+        }
+    }
+});
+
+// Access in methods (for mutations)
+wildflower.component('login-form', {
+    handleLogin() {
+        wildflower['$auth'].login({ name: this.username });
+    }
+});
+```
+
+**Automatic Plugin Dependency Tracking:** `$plugin.path` in templates and `wildflower['$pluginName']` in computed properties both have automatic reactivity.
+
+## List Template Pattern
+
+```html
+<ul data-list="items">
+    <template>
+        <li>
+            <span data-bind="name"></span>
+            <span data-bind="_index"></span> <!-- Built-in index -->
+            <button data-action="removeItem">Delete</button>
+        </li>
+    </template>
+</ul>
+```
+
+List context variables: `_index`, `_length`, `_first`, `_last`
+
+**The `data-list` element holds only its `<template>`.** Put `data-list` on the element whose children are the rows (`<ul>`, `<tbody>`, a wrapper `<div>`), with the `<template>` as its direct child. The rows take over that element: a header, a caption or any other child placed inside it is removed when the list mounts. Keep those outside it, as siblings. For a table, that means `data-list` on `<tbody>`, never on `<table>`:
+
+```html
+<table>
+    <thead><tr><th>Name</th><th>Total</th></tr></thead>
+    <tbody data-list="rows" data-key="id">
+        <template>
+            <tr><td data-bind="name"></td><td data-bind="total"></td></tr>
+        </template>
+    </tbody>
+</table>
+```
+
+**Do not put a list `<template>` inside `<svg>`.** The HTML parser treats `<template>` inside SVG subtrees as inert foreign content and removes or neuters it before any script runs, so the list has no template (dev builds diagnose this). For repeated SVG primitives, render a fixed set of bound elements or precompute a single `<path>` `d` string. Table contexts (`<tbody data-list>`) and `<select data-list>` are fine — `<template>` is spec-legal there.
+
+**Do not put `data-render` on the row's outermost element** (`<li data-render="visible">`). It is not currently supported: a list tracks each row by that element, and `data-render` removes it, so the list can no longer show the row again, remove it or reorder it reliably (dev builds warn WF-517). To hide whole rows, use `data-show` on the row, or bind the list to a computed that filters the array (`data-list="visibleItems"`). `data-render` on an element inside the row is fine.
+
+**Do not put `data-list` or `data-pool` on a component's own element** (`<ul data-component="tag-list" data-list="tags">`). An element with `data-component` is only a component, so the list or pool on it never shows the component's own data; it shows the parent component's data or nothing (dev builds warn WF-518). Put the container one level inside: `<div data-component="tag-list"><ul data-list="tags">...</ul></div>`.
+
+**A dotted `data-list` path inside a row** (`data-list="settings.options"`) reads the component when its first segment is a key of the component's `state:` block, a computed that takes no row argument, or `props` when the component declares props (state first set in `init()` does not count), and reads the row item otherwise (`data-list="group.items"`). The `computed:` prefix is optional and changes nothing. Dev builds warn WF-519 when the first row and that declaration disagree.
+
+**Duplicate keys within one definition object are invisible at runtime.** JavaScript collapses duplicate object keys at parse time (the later definition silently wins), so two computeds or two methods with the same name reach the framework as one — no warning is possible. If a computed or method stops working with no console output, grep the component file for a duplicate name before suspecting reactivity. Lint with `no-dupe-keys` to catch it at authoring time. (Cross-bucket collisions — a method vs a state or computed name — ARE detected and warned in dev builds.)
+
+**List item animations:** Use [AutoAnimate](https://auto-animate.formkit.com/) for smooth add/remove/reorder/filter animations on `data-list` containers. Load via dynamic `import()` in `init()`, disable in `destroy()`. When combining with SortableJS, disable AutoAnimate during drag (`onStart`) and re-enable after one `requestAnimationFrame` in `onEnd` to avoid ghost class animation conflicts.
+
+## Nested List Action Context
+
+When using actions inside nested lists, the `details` object includes a `parent` property containing the parent list's context. This enables operations that need both the current item AND its parent context (e.g., deleting a card from a specific column).
+
+```javascript
+wildflower.component('kanban', {
+    state: {
+        columns: [
+            { id: 'todo', name: 'To Do', cards: [{ id: 'c1', title: 'Task 1' }] },
+            { id: 'done', name: 'Done', cards: [{ id: 'c2', title: 'Task 2' }] }
+        ]
+    },
+    deleteCard(event, element, details) {
+        // details.item = the card that was clicked
+        // details.index = index of the card in its column's cards array
+        // details.parent.item = the column containing the card
+        // details.parent.index = index of the column in columns array
+        const { item, parent } = details;
+        const columnIndex = parent.index;
+        this.columns[columnIndex].cards =
+            this.columns[columnIndex].cards.filter(c => c.id !== item.id);
+    },
+    moveCard(event, element, details) {
+        // Access full context chain for complex operations
+        const card = details.item;
+        const sourceColumn = details.parent.item;
+        const sourceColumnIndex = details.parent.index;
+        // Now you have everything needed to move the card
+    }
+});
+```
+
+**HTML Template:**
+```html
+<div data-list="columns">
+    <template>
+        <div class="column">
+            <h3 data-bind="name"></h3>
+            <div data-list="cards">
+                <template>
+                    <div class="card">
+                        <span data-bind="title"></span>
+                        <button data-action="deleteCard">Delete</button>
+                    </div>
+                </template>
+            </div>
+        </div>
+    </template>
+</div>
+```
+
+**Triple-nested lists:** For 3+ levels of nesting, access grandparent via `details.parent.parent`:
+```javascript
+// companies → departments → employees
+const employee = details.item;              // { name: 'Alice' }
+const department = details.parent.item;     // { name: 'Engineering' }
+const company = details.parent.parent.item; // { name: 'TechCorp' }
+```
+
+**Details object properties in list actions:**
+| Property | Description |
+|----------|-------------|
+| `details.item` | The list item associated with the clicked element |
+| `details.index` | Index of the item in its list |
+| `details.length` | Total length of the list |
+| `details.first` | Boolean - true if first item |
+| `details.last` | Boolean - true if last item |
+| `details.list` | Reference to the full list array |
+| `details.parent` | Parent list context (for nested lists only) |
+
+## Data Pool Rendering (data-pool)
+
+**The `data-pool` value is a NAME, not a data path.** This is the one place the
+pool and list attributes do not rhyme, and it is worth reading twice. `data-list`
+takes a path and resolves it: `data-list="items"`, `data-list="filtered"`,
+`data-list="$cart.items"` all read data. `data-pool="enemies"` does not read
+anything. It names a pool that you fill imperatively with
+`this.pools.enemies.add(...)`, usually paired with a `pools: { enemies: {} }`
+block.
+
+So `data-pool="$cart.items"` does **not** render the cart's items. It creates a
+markup-only pool whose name happens to be the string `"$cart.items"`, which nobody
+ever populates, so it renders nothing (development builds flag it as WF-409 once the
+page settles). `$entity.path` works on
+every read binding (`data-bind`, `data-show`, `data-list`, ...) and does not apply
+here, because there is no read to perform.
+
+That is deliberate, not a gap. Pointing a pool at a reactive array would mean
+watching that array, and not watching is the entire reason pull mode exists (zero
+proxy overhead). To drive a pool from store-owned data, read the store in `init()`
+or `tick()` and push values into the pool's entities yourself. That explicit hand-off
+is the pattern, and it is what keeps the pool's hot path free of tracking.
+
+**Pools in a store (shared, data only).** When several components need the same
+collection, or it must stay after the component showing it is destroyed, declare
+the pool in a STORE and step it in the store's `tick(dt)`. A store has no DOM, so
+its pool holds data only. It keeps the same pools block and API (`push`, `get`,
+`update`, `remove`, `length`, iteration, `entity`, `key`, `props`, hooks) and has
+no container or template. Inside the store it is
+`this.pools.name`; a subscribed component or store reads it as
+`this.stores.storeName.pools.name` and draws it itself, usually on a canvas in its
+own `tick()`. A store's `reset()` empties its pools; `storageKey` does not
+persist them (dev warns WF-911); copy what must survive into state. A `data-pool` container never renders a store's pool (by name or as
+`$store.name`, it renders nothing, and after the page settles a development build
+identifies the store in a WF-408 or WF-409 note); to show the entities as
+elements, copy what the view needs into a pool the component declares. For counts,
+bind a store computed over `this.pools.name.length`. Plugins can declare
+data-only pools the same way.
+```javascript
+wildflower.store('swarm', {
+    pools: { bees: {} },
+    computed: { count() { return this.pools.bees.length; } },   // bind as $swarm.count
+    init() { for (let i = 0; i < 200; i++) this.pools.bees.push({ id: i, x: 0, y: 0 }); },
+    tick(dt) { for (const b of this.pools.bees) { b.x += Math.random() - 0.5; b.y += Math.random() - 0.5; } }
+});
+wildflower.component('swarm-view', {    // <div data-component="swarm-view"><canvas width="400" height="300"></canvas></div>
+    subscribe: ['swarm'],
+    init() { this._g = this.find('canvas').getContext('2d'); },
+    tick() {
+        this._g.clearRect(0, 0, 400, 300);
+        for (const b of this.stores.swarm.pools.bees) this._g.fillRect(200 + b.x, 150 + b.y, 2, 2);
+    }
+});
+```
+
+`data-pool` is an explicit-control rendering primitive for collections. Pool items are plain JS objects; you mutate them directly and call `markDirty()` to trigger updates. A pool that never calls `markDirty()` repaints every entity each frame (the `tick(dt)` animation mode); the first `markDirty()` call converts it permanently to sparse mode, where only marked entities repaint. Do not mix the two. Handles full CRUD, selection, and bulk operations faster than the push-reactive path. Also scales to real-time data (dashboards, tickers), large datasets (1K+ items), and per-frame animation (games, particles, visualizations). Start with `data-list` as the default. Use `data-pool` when you need more performance or explicit update control. Use `data-list` when items need two-way binding (`data-model`), parent computed properties, or nested lists. DOM updates are batched via a shared `requestAnimationFrame` loop.
+
+**HTML Template:**
+```html
+<div data-pool="enemies" data-key="id">
+    <template>
+        <div data-bind-style="{ left: x + 'px', top: y + 'px' }">
+            <img data-bind-attr="{ src: imgSrc }">
+            <span data-bind="label"></span>
+        </div>
+    </template>
+</div>
+```
+
+**Declarative pools block (preferred):**
+```javascript
+wildflower.component('game', {
+    pools: {
+        enemies: {
+            onAdd: 'onEnemySpawn',      // string ref to component method
+            onRemove: 'onEnemyDeath',   // fires before individual removal
+            onClear: 'onWaveEnd'        // fires once on bulk clear (skips onRemove)
+        },
+        projectiles: {}                 // no hooks needed
+    }
+});
+// Access: this.pools.enemies.add(...), this.pools.projectiles.clear()
+// Also supports: pools: ['enemies', 'projectiles'] (array shorthand, no hooks)
+```
+
+**JavaScript API.** Use the container `this.pools.name` for declared pools (the primary form). `this.getPool(name)` fetches any pool by name, including markup-only pools (a `data-pool` element with no `pools:` block) and the imperative-hooks form. It mirrors `this.getStore(name)` for stores.
+```javascript
+const pool = this.pools.enemies;
+
+// Array-like API (preferred: reads like native JS arrays):
+pool.push({ id: 1, x: 100, y: 200, imgSrc: 'orc.png', label: 'Orc' });
+pool.push(arrayOfItems);         // bulk add via DocumentFragment (single DOM op)
+pool.length;                      // current count
+for (const e of pool) { /* ... */ }  // iterate via Symbol.iterator
+pool.filter(e => e.alive);        // returns plain array
+pool.map(e => e.id);
+pool.find(e => e.id === 42);
+pool.forEach(fn); pool.some(fn); pool.every(fn); pool.reduce(fn, init);
+
+// Key-based ops (pool uses swap-with-last removal, so there is no positional
+// pop()/splice(); always delete by key):
+pool.remove(1);                   // remove by key
+pool.get(1);                      // get entity by key (or undefined)
+pool.update(1, { x: 200 });       // patch properties (sync for static pools)
+pool.clear();                     // remove all
+pool.getElement(1);               // get DOM element by key
+pool.version;                     // goes up on every change through the API; compare with a kept value, never by amount; NOT reactive (bind pool.length in markup)
+pool.props;                        // shared props object (parent-injected data)
+
+// Long-form aliases (identical semantics):
+pool.add(obj);                     // alias for push()
+pool.size;                         // alias for length
+pool.items;                        // raw backing array (shuffled by removes)
+// DOM updates happen automatically on next rAF. Zero proxy overhead
+```
+
+**Static pools:** Add `data-pool-static` (boolean, no value) to skip the rAF flush loop entirely. Items render synchronously on `add()` and `update()`. Zero idle CPU cost. Use for display tables, logs, feeds, or any collection that doesn't need per-frame updates.
+```html
+<tbody data-pool="users" data-key="id" data-pool-static>
+```
+
+**Flushing now:** `wildflower.flushPools()` runs the frame loop's pool flush synchronously, without `tick()`: every non-static pool writes its changed entities to the DOM, ignoring `data-pool-fps` for that flush. Use it where no animation frame comes, such as a renderer seeking frame by frame. Pool tiers only (`wildflower.features.pools`); returns `undefined`.
+
+**Pool props:** Shared data injected by the parent, available to all items via `props.` prefix in template expressions. One object for the entire pool. Zero per-item overhead.
+```javascript
+pools: {
+    boids: {
+        props: { shape: 'arrow', theme: 'dark' }
+    }
+}
+// Template: data-bind-class="className + ' ' + props.shape"
+// Update: this.pools.boids.props.shape = 'circle';
+// All items pick up the change on the next flush (or immediately for static pools via update())
+```
+
+**Entity shape (state defaults, computed properties, methods):** Declare `entity: { state, computed, ... }` on a pool to give every entity a shared shape. Computed properties are the key lever for per-frame animation: derive `transform`/`background`/`class` strings from raw inputs (`x`, `y`, `z`) in `entity.computed`, and `data-bind-*` reads them on flush. You only mutate the inputs in `tick(dt)`.
+```javascript
+pools: {
+    particles: {
+        entity: {
+            state: { hp: 100, vx: 0, vy: 0 },      // defaults merged into new entities (spawn values win)
+            computed: {
+                tf() { return `translate(${this.x}px,${this.y}px)`; },
+                bg() { return COLOR_LUT[Math.round(this.z * 4) & 255]; }
+            },
+            kill() { this.hp = 0; }                 // entity methods, callable as entity.kill()
+        }
+    }
+}
+// Template: <div data-bind-style="{ transform: tf, background: bg }"></div>
+// tick(dt): for (const p of pool) { p.x += p.vx * dt; p.y += p.vy * dt; }
+// tf and bg auto-recompute from the mutated inputs, no markDirty needed.
+```
+Entity `state` is a shallow merge; spawn values override template keys. Entity computed accessors are installed per-entity and skipped if the spawn already has an own property with the same name. Entity methods are any non-reserved function at the top of the `entity` block.
+
+**`tick(dt)` lifecycle hook:** Components with a `tick` method get called once per animation frame with `dt` (ms since last frame, clamped to 250ms) and `now` (performance.now timestamp). The framework manages the rAF loop. No manual setup or teardown needed. `tick` runs BEFORE pool flush, so entity mutations are visible in the DOM on the same frame. A throw in one `tick` goes to `onError` (else the console, every build) and does not stop the others; a `tick` that throws on 5 frames in a row is stopped with a message.
+```javascript
+wildflower.component('game', {
+    pools: { enemies: {} },
+    tick(dt) {
+        for (const e of this.pools.enemies.items) {
+            e.x += e.vx * dt;
+            e.y += e.vy * dt;
+        }
+    }
+    // No destroy() needed; framework cleans up
+});
+```
+`tick(dt)` works with or without pools. Useful for canvas, Three.js, or any per-frame logic.
+
+**Run / stop loops use `tick` too, not your own rAF or setInterval.** A model that "runs until it settles", a clock, a queue drainer: define `tick(dt)` on the component and gate it with a state flag. The framework's loop is always running; the flag is the switch. Buttons toggle the flag; a stop condition clears it. For a slower cadence than one step per frame, accumulate `dt` and step when it crosses your interval.
+```javascript
+wildflower.component('schelling', {
+    state: { cells: [], round: 0, running: false },
+    step() {
+        // Work on a plain copy, write the reactive array ONCE at the end.
+        // In-place writes (this.cells[i] = ...) inside the loop would trigger a
+        // re-render per write and read every neighbour through the reactive facade.
+        const cells = this.cells.slice();
+        /* ...compute one round on `cells`... */
+        this.cells = cells;
+        this.round++;
+    },
+    toggleRun() { this.running = !this.running; },
+    tick(dt) {
+        if (!this.running) return;
+        this._acc = (this._acc || 0) + dt;   // optional pacing; `_`-prefixed = plain, non-reactive field (set it here or in init(), never in state: {}, WF-236)
+        if (this._acc < 100) return;         // one round every 100 ms
+        this._acc = 0;
+        this.step();
+        if (this.allHappy) this.running = false;   // stop condition
+    }
+});
+```
+**Hot loops over a large state array (dev warning WF-216):** a step that reads a big reactive array thousands of times (every cell checking its neighbours) should read from a plain local copy and write the result back once: `const cells = this.cells.slice(); ...compute next...; this.cells = next;`. Reads through `this.cells[i]` inside the hot loop go through the reactive facade on every access; one write at the end is what the DOM needs.
+
+**Pool item events:** pool items use `data-action`, the same attribute as everywhere else. There is no `data-pool-action`. Inside the template the handler receives the entity first and the DOM event second. An event name in front of the method selects the event; the default is `click`.
+```html
+<div data-pool="tasks" data-key="id">
+    <template>
+        <div class="task">
+            <span data-bind="title"></span>
+            <button class="edit-btn" data-action="onEdit">Edit</button>
+            <button class="delete-btn" data-action="onDelete">Delete</button>
+        </div>
+    </template>
+</div>
+```
+```javascript
+onEdit(item, event) { /* the Edit button of this entity */ },
+onDelete(item, event) { this.pools.tasks.remove(item.id); }
+```
+For one listener over the whole collection, put `data-action` on the pool CONTAINER and resolve the entity with `this.getItemFromEvent(event)`. It returns `{ item, element }`, or `null` when the event landed on the container itself, and `event.target.closest('.edit-btn')` says which sub-element was hit.
+```html
+<div data-pool="tasks" data-key="id" data-action="click:onTaskClick">
+```
+```javascript
+onTaskClick(event) {
+    const hit = this.getItemFromEvent(event);
+    if (!hit) return;
+    if (event.target.closest('.delete-btn')) this.pools.tasks.remove(hit.item.id);
+}
+```
+
+**`pool.onChange` callback:** Fires synchronously on `add()`, `remove()`, and `clear()`. Pool size is already updated when callback fires.
+```javascript
+const pool = this.pools.enemies;
+pool.onChange = (p) => {
+    document.getElementById('count').textContent = p.size;
+};
+```
+
+**Supported template bindings:** `data-bind`, `data-bind-style`, `data-bind-attr`, `data-bind-class`, `data-show`
+
+**Key constraints:**
+- Pool templates can only reference entity properties; component state, computed properties, and store values are NOT available inside pool templates
+- `data-key` on the container, or `key` in the pools block (`pools: { enemies: { key: 'uid' } }`), names the unique identifier property (defaults to `id`); a store or plugin pool has no container, so it uses the block `key`. When both are given the attribute wins, and a development build warns if they disagree (WF-417)
+- Pools are automatically cleaned up when the owning component is destroyed or the owning store is unregistered
+
+**Pool aggregates (`pool.length`, `pool.size`) are reactive in computeds and effects.** A `computed` reading them re-evaluates when entities are added, removed, or cleared, including pools read before they finish registering:
+```javascript
+// The natural pattern works:
+computed: { count() { return this.pools.enemies.length; } }
+```
+The reactivity is on-demand: pools never read from a computed/effect carry zero reactive machinery, plain reads (handlers, tick loops) stay a bare map lookup, and per-frame entity FIELD mutation remains non-reactive (the pool performance contract is unchanged). Note `pool.items.length` is a plain array read and is NOT reactive; use `pool.length`.
+
+**Direct DOM writes for HUD/stats:** In pool components, use `document.getElementById('fps').textContent = fps` for display-only counters (FPS, score, entity count). Don't route per-frame values through `data-bind`. The reactive overhead is unnecessary. Use `data-bind` for user-interactive or store-driven values.
+
+**`data-pool-cull` requires `left`/`top` positioning.** Spatial culling uses `getBoundingClientRect()` which returns the untransformed position. Entities positioned via `transform: translate()` will report (0,0) and be incorrectly culled. Use `left`/`top` for culled pools, `transform` for non-culled pools.
+
+**data-pool vs data-list:**
+| | `data-list` | `data-pool` |
+|---|---|---|
+| Items | Reactive proxy objects | Plain JS objects |
+| Updates | Automatic on state mutation | Batched via rAF loop |
+| Template scope | Full component context (state, computed, stores) | Entity properties only |
+| Use case | Ordered reactive collections (todos, tables) | High-frequency independent entities (game sprites, live cursors) |
+| Overhead | Proxy per item | Zero proxy overhead |
+
+**Per-frame animation through `data-list` has one cliff:** the per-frame fast path (direct style/text/attr writers) disables for the whole component when the component defines ANY computed or watcher. If a component animates list rows at 60fps AND declares computeds/watchers, either split the animated list into its own computed-free component or use a pool (the designed tool for per-frame work).
+
+## Dynamic Style Binding in Lists
+
+To apply per-item styles in lists, use item-level computed properties that return style objects:
+
+```javascript
+wildflower.component('styled-list', {
+    state: {
+        columns: [
+            { id: 'todo', name: 'To Do', color: '#fff3e0', cards: [...] },
+            { id: 'done', name: 'Done', color: '#e8f5e9', cards: [...] }
+        ]
+    },
+    computed: {
+        // Item-level computed (has parameter) - returns style OBJECT
+        columnStyle(item) {
+            return {
+                backgroundColor: item.color || '#f5f5f5',
+                borderColor: item.color
+            };
+        },
+        // Works in nested lists too - receives the nested item
+        cardStyle(item) {
+            const colors = { high: '#ffebee', medium: '#fff8e1', low: '#e8f5e9' };
+            return {
+                backgroundColor: colors[item.priority] || '#ffffff'
+            };
+        }
+    }
+});
+```
+
+**HTML Template:**
+```html
+<div data-list="columns">
+    <template>
+        <!-- columnStyle receives column item, returns {backgroundColor: '...'} -->
+        <div class="column" data-bind-style="columnStyle">
+            <h3 data-bind="name"></h3>
+            <div data-list="cards">
+                <template>
+                    <!-- cardStyle receives card item -->
+                    <div class="card" data-bind-style="cardStyle">
+                        <span data-bind="title"></span>
+                    </div>
+                </template>
+            </div>
+        </div>
+    </template>
+</div>
+```
+
+**CRITICAL - Style Binding Syntax:**
+- `data-bind-style="styleFn"` - Computed returns object like `{backgroundColor: 'red', color: 'white'}`
+- `data-bind-style="styleObject"` - Direct path to an object in state
+- **NOT** `data-bind-style="backgroundColor:colorProp"` - This syntax is INVALID
+
+**Key Pattern:** The computed function receives the list item as its first parameter. This works at any nesting level - the framework automatically passes the correct item for that template context.
+
+## Strict CSP (Content Security Policy)
+
+WildflowerJS runs under strict CSP (no `unsafe-eval`, no `unsafe-inline`) with `data-csp-safe` and no build step: templates are real `<template>` elements, and binding expressions fall back to a built-in AST parser instead of `new Function()`.
+
+Rules for CSP-constrained pages (enterprise, browser extensions, government):
+
+```html
+<!-- 1. data-csp-safe: framework starts in CSP-safe mode and never attempts
+     eval — zero securitypolicyviolation events, zero report-uri noise.
+     Without it the framework still auto-detects and falls back, at the cost
+     of one benign violation report from the startup capability probe. -->
+<script src="wildflower.min.js" data-csp-safe defer></script>
+
+<!-- 2. App code in a same-origin file, never inline (script-src 'self'
+     blocks inline scripts). Styles likewise in a stylesheet, not style="". -->
+<script src="app.js" defer></script>
+```
+
+3. Keep binding expressions CSP-parser-safe. The AST parser supports arithmetic, comparison, logical, bitwise, ternary, unary, property access (dot/bracket), `external()` calls, parentheses, and array and object literals (`{ left: x + 'px', 'aria-label': label }`; keys are names or quoted strings). It does NOT support method calls (`str.toUpperCase()`), arrow functions, template literals, destructuring/spread, shorthand or computed object keys, object methods, or globals (`Math`, `Date`). Put that logic in computed properties.
+
+Runtime alternative when the script tag isn't yours: `wildflower.config({ forceCSPMode: true })` — switches new expression compilation to the CSP-safe parser, but runs too late to suppress the startup probe.
+
+## SPA Routing (spa and full builds)
+
+`wildflower.createRouter` gives client-side routing with history integration,
+params, and guards:
+
+```javascript
+const nav = wildflower.store('nav', { state: { page: 'home' } });
+
+const router = wildflower.createRouter({
+    mode: 'hash',   // '#/path' URLs — works from any server or a local file.
+                    // Use 'history' for clean /path URLs (needs server rewrites).
+    routes: [
+        { path: '/',          name: 'home',     handler: () => wildflower.getStore('nav').page = 'home' },
+        { path: '/products',  name: 'products', handler: () => wildflower.getStore('nav').page = 'products' },
+        { path: '/users/:id', name: 'user',     handler: ({ params }) => loadUser(params.id) }
+    ]
+});
+
+router.navigate('/products');                                // programmatic
+router.navigate('/search', { query: { q: 'hello' } });        // with query params
+```
+
+The standard view pattern: each route's handler sets a store field, and each
+view section binds to it — `<section data-show="$nav.page === 'home'">`. In
+hash mode, plain `<a href="#/products">` links navigate natively; the back and
+forward buttons work with no extra code. In either mode the router takes a
+click on a plain same-site path link (`<a href="/users/42">`) and navigates
+with no page load. It leaves the click to the browser when the link has
+`data-no-router`, a `target` other than `_self`, or `download`; when a
+modifier key is held; when the `href` starts with `#`, `mailto:`, `tel:`,
+`javascript:`, a scheme (`https://`), or `//`; when the link goes to another
+origin; or when an earlier handler called `preventDefault()` (1.5.8+ for that
+last case). Components may define an
+`onRouteChange(to, from)` method — called automatically on every navigation
+(registered and cleaned up with the component; `to.params` / `to.query` carry
+the route data).
+
+Guards: `router.beforeEach(({ to, from }) => ...)` runs before every
+navigation — return `true` to allow, `false` to cancel, or a path string to
+redirect. With a `routes` array the router matches the current URL as soon as
+it is created, so to guard the first page too, create it without `routes`,
+call `beforeEach()`, then `router.loadRoutes([...])` and `router.init()`.
+Per-route: pass `beforeEnter` (same contract) and `meta: {...}` in the route
+definition. `router.afterEach(({ to }) => ...)` runs after.
+
+## Cross-Component Reactivity Pattern
+
+When multiple components need to react to shared UI state (e.g., closing all add dialogs when a modal opens):
+
+```javascript
+init() {
+    const store = wildflower.getStore('mystore');
+    if (store) {
+        // Close local dialog when any modal opens
+        store.subscribe('editingItem', () => {
+            if (store.state.editingItem && this.isAdding) {
+                this.isAdding = false;
+            }
+        });
+    }
+}
+```
+
+This pattern ensures UI consistency across components without tight coupling.
+
+## Modal / Dialog Pattern
+
+Five decisions, each with an idiomatic primitive. Full guide: /docs/modals.
+
+```html
+<div data-component="share-doc">
+    <button data-action="open">Share</button>
+
+    <!-- data-event-self: close only on a click of the scrim itself, not
+         a click bubbling up from the dialog. data-cloak: no open-flash
+         on first paint. Add data-portal="body" only if an ancestor has
+         transform/filter/contain trapping position:fixed. -->
+    <div class="scrim" data-show="open"
+         data-action="close" data-event-self data-cloak>
+        <div class="dialog">
+            <!-- data-bind on <input> writes the .value PROPERTY. -->
+            <input data-bind="shareUrl" readonly>
+            <button data-action="copy" data-bind-class="{ok: copied}">Copy</button>
+        </div>
+    </div>
+</div>
+```
+
+```javascript
+wildflower.component('share-doc', {
+    state: { open: false, shareUrl: '', copied: false },
+    open() {
+        this.shareUrl = makeUrl();
+        this.open = true;
+        this._focusOnUpdate = true;          // instance prop, not state: one-shot, never bound
+    },
+    close() { this.open = false; },
+    // onUpdate fires post-rAF (DOM committed): the $nextTick equivalent.
+    onUpdate() {
+        if (this._focusOnUpdate) { this._focusOnUpdate = false; this.$el('input').el?.select(); }
+    },
+    // Esc-to-close is GLOBAL while open -> document listener, not
+    // data-event-key-escape (that form needs focus scoped to an element).
+    init() {
+        this._onKey = (e) => { if (e.key === 'Escape' && this.open) this.close(); };
+        document.addEventListener('keydown', this._onKey);
+    },
+    destroy() { document.removeEventListener('keydown', this._onKey); }
+});
+```
+
+Decision summary: scrim click-outside -> `data-event-self` (not a manual `event.target` check); readonly input value -> `data-bind` (not `data-bind-attr`); post-render focus -> instance-prop flag + `onUpdate` (not `setTimeout`); Esc-to-close -> document listener (not `data-event-key-escape`, which is for focus-scoped widget shortcuts); multi-class -> `data-bind-class` object form. For accessibility (role/aria-modal/focus-trap/restore-focus) and multi-mode dialogs see /docs/modals.
+
+## Optional
+
+- [Performance Optimization](https://www.wildflowerjs.com/docs/optimization/): Tips for optimizing WildflowerJS applications
+- [Testing](https://www.wildflowerjs.com/docs/testing/): A test page in the browser that uses the public API, with nothing to install
+- [Error Boundaries](https://www.wildflowerjs.com/docs/error-boundaries/): Graceful error handling
+- [For AI Assistants](https://www.wildflowerjs.com/docs/ai-assistant/): Detailed documentation optimized for AI code assistants
+
+## Data Query Reference Details
+
+Additional surface for `data-query` (the primitive itself is documented in
+the next section). Ships in the Full build, alongside SSR.
+
+**More options:** `initial: [...]` seeds rows shown before the first fetch
+resolves; a seeded query treats that fetch as a background refresh, so no
+loading state flashes over visible content. `stream: '/url'` gives the
+`'sse'` rung a dedicated event-stream endpoint (defaults to `from`).
+
+**Retry (`retry: N`):** a failed fetch re-runs up to N times on a fixed
+doubling curve (1 s, 2 s, 4 s … capped at 30 s). That number is the entire
+configuration: no policy object, and no per-status rules to configure. **The default is 0**, so
+a flaky endpoint shows `error` unless you declare it; `retry: 3` covers "answers
+500 a few times before succeeding". While the ladder runs the query holds its
+state (rows stay, `error`/`syncError` stay unset, `isLoading`/`isStale` persist);
+any success resets the count. Network failures and 5xx retry; most 4xx are
+final and are not re-sent (401, 408, 429 are the exceptions).
+
+**Error split:** `error` means the initial load failed and there is no
+data. `syncError` means a background refresh or a save failed and the rows
+on screen are kept — a background failure never wipes visible rows. `isStale` is true
+while a refresh is in flight: `<p data-show="$products.isStale">Refreshing…</p>`.
+
+**Lifecycle:** queries are active while bound elements are on the page. After
+the last one leaves, no refresh, retry, or `invalidateQueries()` fetches for
+the query, and about five seconds later it stands down (timers stopped,
+streams closed). Nothing to clean up manually. A `data-query` element your
+own code detaches and re-attaches resumes after `wildflower.scan(element)`.
+Param values are strings, numbers, booleans, or arrays; an object is sent as
+the text `[object Object]` (WF-943 in development builds).
+
+**Persistence details:** `persist: true` stores under `wf:query:<name>`;
+`persist: 'my-key'` chooses the key (a key that already holds something else
+is left alone, and the query runs without persistence). Only confirmed server truth is ever
+stored — optimistic values never touch disk — and snapshots older than 24
+hours are discarded. Server-rendered (SSR-adopted) content always wins the
+first paint over a snapshot. `wildflower.clearPersisted()` removes every
+persisted snapshot in storage, whichever page saved it, and returns the count
+(pass names to clear specific queries) — call it on logout so one user's rows
+never restore for the next.
+
+**SSR handoff:** inside `data-ssr="true"`, server-rendered content is the
+query's first result. The rendered rows/record parse back into the query
+automatically (the DOM is the seed — no seed payload needed), there is no
+loading flash, and the freshness ladder keeps the page live from there.
+Fields the page does not display (usually the row key) ride a `data-seed`
+JSON attribute on the row: `<tr data-seed='{"id":811}'>`. On client-rendered
+pages markup text is NOT a seed (bindings render empty until data arrives) —
+use `initial:` there.
+
+## Live External Data (data-query)
+
+`data-query` binds an element to a named external data source and keeps it
+current. Use it for data that lives OUTSIDE your components: a server
+endpoint, a feed, anything your code can fetch. (Data already in component or
+store state does not need a query — bind it directly, and derive views with
+computed properties as usual.)
+
+For server data, a query is usually the better choice than fetching in
+`init()`: you get loading and error states, retry, refresh, and consistent
+updates for free. Plain `fetch()` remains fine when you need none of those.
+
+**Declare a query (global, like stores):**
+
+```javascript
+wildflower.query('products', {
+    from: '/api/products.json',   // URL string, or a function returning data
+    key: 'id',                    // row identity for list rendering (default 'id')
+    refresh: ['focus', 'etag:60'],// when to re-fetch (see ladder below)
+    retry: 3                      // re-run a failed fetch (1 s, 2 s, 4 s); default 0
+});
+```
+
+`from` takes ONE of two forms. There are no other source types, no connector
+config, and no query language:
+- **A URL string** — fetched as JSON. `params: {...}` appends request
+  parameters. May carry `:token` path segments (below).
+- **A function** — returns the data (or a Promise of it). Use this to wrap
+  any transport you like (WebSocket, a sync library, IndexedDB). Signal
+  changes yourself with `wildflower.getQuery('name').invalidate()`.
+
+**A URL source handles auth, envelopes, and path parameters — reach for the
+function form only when none of these fit:**
+
+```javascript
+wildflower.query('comments', {
+    from: '/api/articles/:slug/comments',   // :token filled from params
+    key: 'id',
+    params: () => ({ slug: wildflower.getStore('route').slug }),
+    select: (d) => d.comments,              // unwrap an envelope response
+    headers: () => ({ Authorization: 'Token ' + auth.token })
+});
+```
+
+- `params` may be an OBJECT or a FUNCTION. A function is resolved once per
+  request, on every request including internal refetches, so a paged query
+  stays on its current page. A param consumed by a `:token` leaves the query
+  string.
+- `select` turns the parsed response into rows. WITHOUT it, a non-array
+  response becomes ONE row whose fields are the envelope's
+  (`{articles:[...], articlesCount:47}` → one row with two odd fields).
+- Returning to a URL already fetched repaints from an in-memory cache (last 15
+  resolved URLs) while revalidating. Automatic, nothing to declare. But a query
+  holds ONE result set: two views needing different slices AT ONCE are two
+  named queries, not one query with two keys.
+- `headers` is an object or a synchronous function, called once per request
+  attempt (retries included). For one API across many queries, set it once:
+  `wildflower.config({ headers: { self: () => ({ Authorization: ... }) } })`
+  — keys are origins, `'self'` is the page's own origin.
+- Token grammar is identifier-only and path-only, so `http://localhost:3000/x`
+  and `?filter=type:book` contain NO tokens and need no escaping.
+- An unresolvable token NEVER sends a request. On a READ that is "not ready,"
+  NOT an error: nothing is sent, no error is set, existing rows stay, and a
+  query with no data reports `isLoading`. It loads when the value lands (set
+  the value, then `refresh()`). This is the `enabled:` equivalent — there is no
+  such option and none is needed. On a WRITE it rejects and identifies the token.
+- Dev builds log WF-972 ONCE per waiting token. That is expected, not a fault
+  to fix: it is how a misspelled token, which would never fetch, still shows
+  up in the console. Production builds log nothing.
+
+**refresh ladder (URL sources):** `'once'` (default) · a number (poll seconds)
+· `'etag:N'` (conditional GET, re-checks at most every N seconds) · `'sse'`
+(server pushes via EventSource) · `'focus'` (re-fetch when the tab regains
+focus) · `'reconnect'` (when the browser comes back online).
+Combine in an array: `refresh: ['focus', 30]`.
+
+**`'sse'` needs the stream's URL.** The rung opens an EventSource at `stream:`
+when declared, otherwise at `from`. A JSON endpoint is not an event stream
+(the browser rejects it: wrong MIME type), so whenever the data URL and the
+stream URL differ, which is the usual case, declare both:
+`{ from: '/api/tickets.json', refresh: ['sse'], stream: '/api/ticket-stream' }`.
+The rung hears unnamed messages. A stream that names its messages
+(`event: update`) needs `streamEvent: 'update'` (a name or an array);
+Laravel's `response()->eventStream()` names every message `update`.
+EventSource sends no headers, so a stream authenticates by its URL or a
+cookie. A cookie-authenticated stream on another origin (a Mercure hub on
+its own subdomain) takes `stream: { url: 'https://hub.example.com/...',
+withCredentials: true }`; the server answers with the page's exact origin and
+`Access-Control-Allow-Credentials: true`.
+
+**When the server pushes (SSE), the `'sse'` rung IS the wiring.** Do not
+hand-roll `new EventSource(...)` + message listeners + state assignment:
+
+```javascript
+// Hand-rolled — do not do this:
+//   const es = new EventSource('/api/device');
+//   es.onmessage = (e) => { /* parse, assign state, handle reconnect */ };
+// The query form — connection, parsing, reconnect, and rendering included.
+// `stream:` is the EventSource URL; omit it only when `from` itself is the stream.
+wildflower.query('device', { from: '/api/device', refresh: ['sse'], stream: '/api/device-events' });
+```
+
+**Render it — the element's shape picks the mode:**
+
+```html
+<!-- LIST: a <template> child renders one instance per row -->
+<ul data-query="products">
+    <template><li data-bind="name"></li></template>
+</ul>
+
+<!-- RECORD: no template — the single result object becomes the binding
+     context for the subtree. Existing markup text acts as initial content
+     until data arrives (ideal over server-rendered pages). -->
+<article data-query="currentUser">
+    <h2 data-bind="name">Loading…</h2>
+    <p data-bind="bio"></p>
+</article>
+```
+
+**The `[data-query]` container must sit inside a component** — queries bind
+during component binding, so a container outside every `data-component`
+renders nothing (dev builds warn: WF-963). A page with no other component
+needs only an empty shell:
+
+```html
+<div data-component="shell">
+    <ul data-query="products"><template><li data-bind="name"></li></template></ul>
+</div>
+<script>wildflower.component('shell', {});</script>
+```
+
+**Query state is bindable via the `$` accessor** (fields: `rows`, `count`,
+`isLoading`, `error`, `syncError`, `isStale`, `lastSync`, `pendingWrites`):
+
+```html
+<p data-show="$products.isLoading">Loading…</p>
+<p data-show="$products.error">Failed. <button data-action="retry">Retry</button></p>
+<span data-bind="$products.count"></span> items
+```
+
+**JS access:** `wildflower.getQuery('products')` anywhere — `.rows`,
+`.refresh({ params, append, clear })` (re-fetch now; request parameters always go
+inside `params`; `clear: true` drops the current rows first when a different
+list is loading, not the next page), `.invalidate()`
+(mark stale, re-fetch per policy). Reading `.rows` inside a computed property
+tracks automatically — the computed re-evaluates when the query updates, no
+subscription needed (same behavior as `wildflower.getStore()`).
+
+**Client-side refinement (filter/sort/slice) is a computed, not a query
+option.** The query delivers the data; computeds derive views; `data-list`
+renders derivations — exactly as with any other data:
+
+```javascript
+wildflower.component('catalog', {
+    state: { filter: '' },
+    computed: {
+        visible() {
+            const rows = wildflower.getQuery('products').rows;
+            const f = this.filter.toLowerCase();
+            return [...rows]                               // copy before sort
+                .filter(p => p.name.toLowerCase().includes(f))
+                .sort((a, b) => a.name.localeCompare(b.name));
+        }
+    }
+});
+```
+```html
+<input data-model="filter">
+<ul data-list="visible" data-key="id"><template>…</template></ul>
+```
+
+**Writes:** declare `to` on the query and save with `write()` — see "Saving
+Changes (data-query writes)" below. For a transport you own end to end,
+mutate through your normal actions, then
+`wildflower.getQuery('products').invalidate()` so the view re-syncs.
+
+**Dependent queries** (one query's params come from another's rows) chain
+through the store subscription hook — queries are store-backed entities:
+
+```javascript
+wildflower.component('workbench', {
+    state: {},
+    subscribe: { currentUser: ['rows'] },
+    onStoreUpdate(store) {
+        const user = this.stores.currentUser.rows[0];
+        if (user) wildflower.getQuery('assignments').refresh({ params: { userId: user.id } });
+    }
+});
+```
+
+Do NOT chain from inside a computed — computeds are reads, and dev builds
+warn when one mutates state during its own evaluation.
+
+**Consistency:** all query updates apply on the same flush as everything
+else — bindings never show one query updated and another stale.
+
+**Reload persistence:** `persist: true` on the declaration keeps the last
+confirmed rows in the browser; the next page load paints them instantly,
+then revalidates against the source. Do not hand-roll localStorage caching
+for query data — this is the built-in form:
+
+```javascript
+wildflower.query('products', {
+    from: '/api/products.json',
+    key: 'id',
+    persist: true
+});
+```
+
+## Paged and Infinite Results (data-query)
+
+Numbered pages need no new surface: `refresh({ params: { page: 3 } })`
+swaps the window, and the previous rows stay visible with `isStale` true
+during the transition.
+
+To ACCUMULATE instead of swap (infinite lists, load-more), pass `append`
+on the call:
+
+```javascript
+wildflower.component('feed-view', {
+    state: { page: 1 },          // you own the page cursor
+    loadMore() {
+        this.page++;
+        wildflower.getQuery('feed').refresh({
+            params: { page: this.page },
+            append: true
+        });
+    }
+});
+```
+
+- `append` requires a `key`. Rows arriving with a key already present
+  update that row in place instead of duplicating it.
+- After the first append, background updates MERGE into what is shown:
+  `invalidate()`, the focus/reconnect/poll rungs, and SSE messages add
+  new rows at the head, update existing rows in place, and keep the
+  user's place. An explicit `refresh()` (without `append`) replaces
+  everything and starts over. One sentence: invalidate syncs what you're
+  looking at; refresh starts over.
+- Track the page number or cursor, and any hasMore flag, in your own
+  state. The query does not model your pagination scheme; you own the
+  params, as always.
+- `isLoading` is true only while the query has no usable data yet (the
+  very first load). Appends and background refreshes never blank the
+  list; they set `isStale` instead. No extra first-load flag is needed.
+
+**Deletions.** A windowed fetch cannot see that a row disappeared
+elsewhere on the server. If your source marks deleted rows (soft
+delete), declare the field and the engine removes them by key wherever
+they arrive (fetches, appends, or SSE messages):
+
+```javascript
+wildflower.query('feed', {
+    from: '/api/feed',
+    key: 'id',
+    deleted: 'deleted',    // rows with a truthy `deleted` field are removed
+    refresh: ['focus']
+});
+```
+
+For sources that hard-delete (nothing left to send), call `refresh()` to
+resync the window in full.
+
+## Saving Changes (data-query writes)
+
+Declare `to` — where a changed item GOES — and save with `write()`. The
+change lands on screen immediately; the server's answer confirms it or rolls
+it back. Do not hand-roll optimistic updates (apply + refetch +
+undo-on-error) for query data — this is the built-in form:
+
+```javascript
+wildflower.query('tasks', {
+    from: '/api/tasks',
+    key: 'id',
+    deleted: 'removed',          // tombstone field, used for deletes below
+    to:   '/api/tasks/:id',      // update at PATCH, delete at DELETE
+    body: (item) => item,        // REQUIRED, or no body is sent
+    confirmation: (d) => d.task  // omit to refetch instead of reconciling
+});
+
+// A partial object: the key plus ONLY the fields that changed.
+wildflower.getQuery('tasks').write({ id: 42, done: true });
+```
+
+`to` takes a URL string, a MAP of named operations, or a function (the
+escape hatch, for transports the declarative form cannot express).
+
+```javascript
+// Named operations: the toggle idiom (one URL, opposite verbs), plus create.
+wildflower.query('feed', {
+    from: '/api/articles',
+    key: 'slug',
+    to: {
+        favorite:   { url: '/api/articles/:slug/favorite', method: 'POST',
+                      confirmation: (d) => d.article },
+        unfavorite: { url: '/api/articles/:slug/favorite', method: 'DELETE',
+                      confirmation: (d) => d.article }
+    },
+    create: { url: '/api/articles', method: 'POST',
+              body: (item) => ({ article: item }),
+              confirmation: (d) => d.article }
+});
+
+wildflower.getQuery('feed').write('favorite', { slug: 'x', favorited: true });
+wildflower.getQuery('feed').create({ title: 'New post' });   // key is minted
+```
+
+- `body` is REQUIRED for a request to carry one. Operations differ in payload
+  inside one query (a body-less DELETE beside an envelope POST), so nothing
+  is guessed. Query-level `body`/`confirmation` apply to `update` and
+  `create` only; other operations declare their own on their entry.
+- A `body` is sent as JSON, EXCEPT a returned `FormData`, `URLSearchParams`
+  or `Blob`/`File`, which goes to fetch untouched with the browser's own
+  Content-Type (1.5.6+; earlier versions stringified it to `{}`). File upload:
+  a named operation, `avatar: { url: '/contacts/:id/avatar', method: 'POST',
+  body: (item) => { const f = new FormData(); f.append('avatar', item.file);
+  return f; }, confirmation: (saved) => saved }`, called as
+  `write('avatar', { id, file: input.files[0] })`. A Content-Type in the
+  query's `headers` is not sent with a write body (1.5.8+; a `Blob` with no
+  type keeps it). On earlier versions never set one for FormData (the
+  multipart boundary lives in it).
+- `confirmation(body, item)` present = parse the response and reconcile it
+  as server truth; return `item` to keep the write with no refetch, throw to
+  reject and roll back. ABSENT = the ok response is transport, and the query
+  refetches.
+- `create` is its own key, NOT a `to` entry: it mints the temp key itself
+  (pass your own to use it instead), its URL is the COLLECTION, and a
+  rejection removes the row. `create()` is the call, not `write('create',…)`.
+- `update` and `delete` are reserved names. An operation the query does not
+  declare is an error naming it; it never falls back to update.
+- Include the CHANGED FIELDS, not just the key: a key-only write claims
+  nothing, so a rejection rolls nothing back.
+
+- NAME THE ROW: a write to a LIST must carry the key. A keyless item names no
+  row and is REJECTED (WF-969), never merged into the first one. This follows
+  the query's SHAPE, not whether you wrote `key:` — it defaults to `id`, so a
+  query rendering a list is keyed either way. A RECORD query (bound with no
+  `<template>`) holds one record and so takes an unkeyed payload; `create()`
+  on one is an error (WF-982), since there is no second record to make.
+
+- `write()` merges only the fields it names into the matching row, on
+  screen immediately. If the server rejects (the `to` promise rejects),
+  exactly those fields roll back; nothing else moves.
+- `write()` returns a promise: `await` it to sequence follow-up work,
+  `.catch` to react to a rejection (the rollback has already happened).
+- `to` resolving with a record reconciles the row with no refetch. Resolving
+  with nothing makes the query refetch instead. Both are correct.
+- The resolved record follows JSON MERGE PATCH (RFC 7396): a field present
+  with a value applies; present as `null` DELETES it from the row; ABSENT
+  is left untouched. An endpoint that only echoes back changed fields (e.g.
+  a PATCH confirming `{id, stock}`) is therefore safe by default, and other
+  fields on the row survive with no extra work. To actually clear a field,
+  resolve with it explicitly `null`.
+- NEW rows: declare `create` and call `create({ title: 'New task' })`; the
+  framework mints the temp key and the server's record replaces it with the
+  real id. With a FUNCTION `to` (no `create` declared), mint it yourself:
+  `write({ id: 'tmp-' + Date.now(), title: 'New task', done: false })`.
+- DELETES need `deleted:` on the query, ALWAYS. With a declared tombstone
+  field (`deleted: 'removed'` above), `write({ id: 42, removed: true })`
+  removes the row immediately; rejection brings it back. This is true of a
+  NAMED delete too: `to: { delete: {...} }` plus `write('delete', { id: 42 })`
+  sends the request either way, but WITHOUT `deleted:` the row stays on screen
+  until the next sync (WF-975) — the delete button appears to do nothing.
+  Declaring `to: '/api/items/:id'` as a bare string does not change this;
+  `deleted:` is what removes the row, `to` is only where the request goes.
+- A refetch arriving while a write is in flight never overwrites the
+  written fields — in-flight writes own their fields until they settle.
+- `$q.pendingWrites` counts unsettled writes, reactively: bind a saving
+  indicator (`<p data-show="$tasks.pendingWrites > 0">Saving…</p>`) or
+  gate navigation while it is above zero.
+
+**Writes and page unload:** the browser cancels every in-flight request
+when the page reloads or navigates away — no framework can prevent that.
+An unsent write is simply lost; after reload the query shows last
+confirmed server truth (optimistic values are never persisted). For
+writes that must survive unload, pass `keepalive: true` to the fetch
+inside your `to` function (bodies up to 64KB). To sequence navigation
+behind a save, `await write()` first, or hold navigation while
+`$q.pendingWrites > 0`.
+
+**Several views of the same entity:** each query keeps its own copy, so a
+write through one leaves the others alone until they refresh. To converge
+siblings as soon as a write settles:
+
+```javascript
+await wildflower.getQuery('order-detail').write({ id: 42, status: 'shipped' });
+await wildflower.invalidateQueries('orders', 'dashboard-counts');
+```
+
+## Threads (extension): a Store on a Web Worker
+
+Threads is an extension: one extra script after the framework, on every
+tier. Use it when a store does heavy work (filtering or aggregating tens
+of thousands of rows, a simulation step) that would otherwise block the
+page. `wildflower.thread(name, definition, options)` takes the same shape
+as `wildflower.store()`: `state`, `computed`, and methods at the top level.
+The worker runs the definition as a real store. The page gets a store of
+the same name, the mirror, which components use like any store:
+`subscribe: ['name']`, `this.stores.name`, `$name.field` bindings.
+
+For a single-file page, pass `{ inline: true }`:
+
+```html
+<script src="wildflower.js"></script>
+<script src="threads.wf.js"></script>
+<script>
+  wildflower.thread('stats', {
+    state: { rows: [], query: '' },
+    // Kept in the worker, never sent to the page.
+    workerOnly: ['rows', 'filtered'],
+    computed: {
+      filtered() {
+        var q = this.query.toLowerCase();
+        return this.rows.filter(function (r) { return r.name.toLowerCase().indexOf(q) !== -1; });
+      },
+      count() { return this.filtered.length; },
+      top() { return this.filtered.slice(0, 20); }
+    },
+    generate(n) {
+      var out = [];
+      for (var i = 0; i < n; i++) out.push({ id: i, name: 'item ' + i });
+      this.rows = out;
+    }
+  }, { inline: true });
+</script>
+```
+
+On the page:
+
+```javascript
+var stats = wildflower.getStore('stats');
+await stats.generate(50000);   // a method runs in the worker and returns a Promise
+stats.query = 'item 12';       // an input: sent to the worker, which recomputes
+await stats.settled();         // resolves once every write and call has landed
+stats.count;                   // an output, pushed by the worker when it changes
+```
+
+Rules:
+
+- **Inputs and outputs.** State not listed in `workerOnly` is an input the
+  page can write. Computed properties not listed in `workerOnly` are
+  outputs the worker sends back. Keep outputs small (a count, a page of
+  rows) and keep large collections in `workerOnly`.
+- **Methods** called on the page run in the worker and return a Promise.
+  Inside the definition there is no DOM, `window`, or `localStorage`.
+- **Inline functions are sent as source text**, so they cannot use
+  variables or functions declared outside the definition. A function that
+  does fails in the worker with a "not defined" error on the store's
+  `error` field. Put helpers in the definition as methods and constants in
+  `state`.
+- **Replace worker-only arrays, never mutate them in place:**
+  `this.rows = this.rows.concat(row)`, not `this.rows.push(row)`.
+- **Values cross by structured clone:** plain objects, arrays, primitives,
+  typed arrays, Date, Map, Set. A function or a DOM node cannot cross.
+- **Runtime fields on the mirror:** `isLoading` is true until the worker's
+  first answer, `pending` counts unacknowledged writes and calls, `error`
+  holds the last failure from the worker, and `settled()` returns a Promise.
+
+## Trillium (extension): three.js views as stores
+
+Trillium is an extension (`@wildflowerjs/three`, used in code as
+`wildflower.three`): one extra script after the framework, on the tiers
+with pools (mini-pool, lite, core, spa, full), WildflowerJS 1.5.4 or later,
+three.js 0.160 or later. The app keeps its own renderer, scene, camera and
+controls. Trillium draws pools and arrays into `InstancedMesh`es every
+frame, and the view is a store, so what is hovered, what is selected, the
+canvas size and the frame rate are fields to bind in markup.
+
+```html
+<script defer src="wildflower.lite.min.js"></script>
+<script defer src="three.wf.min.js"></script>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js" } }
+</script>
+<script type="module" src="app.js"></script>
+```
+
+```javascript
+// app.js
+import * as THREE from 'three';
+wildflower.three.use(THREE);   // once, before view()
+
+wildflower.store('swarm', {
+    pools: { bees: {} },
+    tick(dt) { for (const b of this.pools.bees) { b.x += b.vx * dt / 1000; } }
+});
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+document.getElementById('stage').appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+camera.position.set(0, 0, 4);
+
+const beeMesh = new THREE.InstancedMesh(
+    new THREE.SphereGeometry(0.03), new THREE.MeshBasicMaterial(), 2000);   // 2000 = capacity
+scene.add(beeMesh);
+
+const hive = wildflower.three.view('hive', {
+    renderer, scene, camera,
+    fit: document.getElementById('stage')   // renderer, pixel ratio and aspect follow this element
+});
+hive.instanced(wildflower.getStore('swarm').pools.bees, beeMesh, {
+    name: 'bees', position: ['x', 'y', 'z'], color: 'color'
+});
+```
+
+```html
+<span data-bind="$hive.stats.fps"></span> fps
+<p data-show="$hive.selected">Bee <span data-bind="$hive.selected.id"></span></p>
+```
+
+Rules:
+
+- **A view is a store** named by `view(name, ...)`. The name must not be
+  taken by another store (throws 3D-103). Remove it with
+  `wildflower.unregister(name)`: that frees the scene's geometries,
+  materials, textures and instance buffers (unless `dispose: false`). The
+  renderer and any controls stay the app's to dispose.
+- **Sources.** `instanced(source, mesh, spec)` takes a pool, read every
+  frame, or a function returning an array (a query's rows:
+  `() => wildflower.getQuery('quakes').rows`). A function's array is read
+  again only when the function returns a different array; add
+  `live: true` for an array changed in place.
+- **`sync: 'frame' | 'change'`** on a pool binding. `'frame'` (default)
+  writes the pool every frame: use it for a pool a `tick()` moves.
+  `'change'` writes only after `pool.version` goes up (push, remove, clear,
+  update, swap, markDirty), so a pool that sits still costs nothing. With
+  `'change'`, a field changed in place is NOT drawn until
+  `pool.markDirty(key)` or `pool.update(key, props)` reports it; the
+  development build checks every mapped field once a second and warns
+  3D-111 when a change was not reported.
+- **Mappable fields** in `spec`: `position` (three field names, required),
+  `direction` (three field names; the instance's +Z points along them),
+  `rotationY`, `scale` (one uniform number), `color` (a `0xRRGGBB` number or
+  `[r, g, b]` in linear space), `attributes` (`{ shaderName: 'field' }`,
+  per-instance values for your own shaders), `key` (default `'id'`),
+  `name`, `pickable`. Each of `rotationY`, `scale` and `color` takes a field
+  name or a function of the entity. `buffer()` draws a flat typed array
+  (such as frames from a Threads worker) with `stride`, `offset` and `count`.
+- **Capacity is the mesh's instance count**, fixed when the
+  `InstancedMesh` is created. A source with more entities draws the ones
+  that fit; the development build warns once (3D-106). Size the mesh for
+  the most entities you expect.
+- **Frustum culling is off** on every mesh Trillium binds, because the
+  instances move every frame and the mesh's bounding sphere would be stale.
+  Do not turn it back on: meshes would vanish while still on screen.
+  Picking recomputes the bounding sphere itself, after each write.
+- **`hovered` and `selected`** hold `{ binding, id, entity }`. `entity` is a
+  copy made when it changed, so it does not move with the entity. Use
+  `selected.id` to look up the live one: `pool.get(view.selected.id)`.
+  `selected` is set by a click that did not drag and cleared by a click on
+  empty space. `hovered` is a computed that picks only while something reads it.
+- **Picking** casts a ray against each binding's geometry on the CPU. A
+  vertex shader that moves or stretches vertices is not seen by picking,
+  so give such a binding `pickable: false`. `view.pick(event)` returns
+  `{ entity, binding, name, point, hits }` with your own entity, not a copy.
+- **`render: 'change'`** on `view()` draws a frame only after a binding
+  writes, the camera moves (detected automatically, so orbit controls need
+  nothing), or the canvas resizes; a still scene then costs almost nothing.
+  Anything else you change in the scene yourself (move a mesh, swap a
+  material, toggle `visible`) needs `view.invalidate()`. Keep the default,
+  `'frame'`, when `before()` animates the scene every frame. `maxFps: n` caps
+  the whole frame rate. `stats.fps` counts frames drawn.
+- **Shader parameters: `view.uniform(target, source)`.** `target` is
+  anything with a `.value` (a TSL `uniform()` node, or one entry of a
+  `ShaderMaterial`'s `uniforms`); `source` is a function read each frame,
+  e.g. `view.uniform(reveal, () => ui.reveal)` with a slider bound to
+  `ui.reveal`. A changed value is written (Color/vector/array copied into
+  the target's own object) and drawn under `render: 'change'`, so no
+  `invalidate()`. Don't write uniforms from `watch` by hand.
+  `WebGPURenderer` (from `three/webgpu`) works: `await renderer.init()`
+  before `view()`. Pin the three.js version in the import map.
+- **`tick()` or `before()`.** Change data in a store's `tick(dt)`. Do work
+  on three.js objects (`controls.update()`, one mesh that follows the
+  selection) in the view's `before` option, which runs once per frame after
+  every `tick()` and pool update, right before the render.
+- **Labels** in the page: `view.follow(element, () => ({ x, y, z }))` keeps
+  an element over a 3D point and hides it behind the `occluder` option (a
+  `THREE.Sphere`, a `THREE.Box3`, meshes, or `(x, y, z) => boolean`).
+
+## Kinetic (extension): a page as a video
+
+Kinetic's own reference is https://kinetic.wildflowerjs.com/llms.txt. The
+guide written for assistants ships in the npm package: read it at
+https://cdn.jsdelivr.net/npm/@wildflowerjs/kinetic@0.3/skills/wildflower-kinetic/SKILL.md,
+or where only the package registry is reachable, `npm pack @wildflowerjs/kinetic`
+and open package/skills/wildflower-kinetic/ in the tarball.
+Beside it, references/start.md has two complete pages to start from (a
+video, and an interactive lesson that is also its own video), and
+references/patterns.md has working patterns, one idea at a time.
+
+The smallest working page, `index.html`:
+
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <script defer src="https://cdn.jsdelivr.net/npm/wildflowerjs@1.6.2/dist/wildflower.lite.dev.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/@wildflowerjs/kinetic@0.3/dist/kinetic.wf.js" data-preview></script>
+    <script defer src="scenes.js"></script>
+    <style>
+        [data-composition-id] { position: relative; overflow: hidden; background: #efe8db; font-family: sans-serif; }
+        [data-composition-id]:not([data-kinetic-ready]) { visibility: hidden; }
+    </style>
+</head>
+<body>
+    <div data-composition-id="hello" data-start="0" data-duration="4" data-width="1280" data-height="720" data-fps="30">
+        <div data-component="title" data-start="0" data-duration="4" style="position: absolute; inset: 0; padding: 64px">
+            <h1 style="margin: 0; font-size: 120px">Hello</h1>
+            <p class="line" style="font-size: 36px"></p>
+        </div>
+    </div>
+</body>
+</html>
+```
+
+and `scenes.js`:
+
+```javascript
+wildflower.kinetic.layers.scene('title', {
+    layers: [
+        {
+            id: 'heading', kind: 'html', src: 'h1',
+            place: { translate: [0, { at: [0, 0.8], to: [40, 0], ease: 'spring' }] },
+            look: { opacity: { at: [0, 0.5], to: [0, 1] } },
+        },
+        { id: 'line', kind: 'text', src: '.line', content: { text: 'A page that is also a video.', typewriter: { start: 0.6, cps: 20 } } },
+    ],
+});
+```
+
+Open `index.html` in Chrome, from disk or served: it loads only scripts.
+`data-preview` adds the bar that plays, checks and renders it.
+
+The page above is written as layers, as most pieces are from Kinetic 0.3.
+The rules below are for a scene in code, `scene()`, which has not changed;
+for layers, read Kinetic's own reference
+(https://kinetic.wildflowerjs.com/llms.txt).
+
+Where the page will open decides a few things. As one file, the page's own
+code goes in `<script type="module">` at the end of the body (a plain inline
+`<script>` runs before the deferred scripts and finds no `wildflower`).
+Opened from disk, it plays, checks and renders but cannot fetch anything
+beside it (a query's data, audio, footage, maps, animated images; an `<img>`
+beside it renders as nothing), so data goes in a script file (`const ROWS =
+[...]` in `data.js`, loaded with `<script defer src>`) and media needs the
+folder served. Served (localhost or https), everything works. A chat's or
+an assistant's file preview runs the page in a sandboxed frame that can
+block fetches and scripts from other sites, so check and render in Chrome itself. Rendering needs
+Chrome (HTML-in-Canvas is on by default from Chrome 157); nothing has to be
+installed for it.
+
+Kinetic is an extension (`@wildflowerjs/kinetic`, used in code as
+`wildflower.kinetic`): one extra script after the framework, on every tier,
+WildflowerJS 1.5.5 or later. A Kinetic page is a WildflowerJS page, so
+everything else in this file applies to it, and every framework attribute
+works in it. It turns a WildflowerJS page into a video,
+where every value is a function of time, previewed, checked and rendered in
+the browser, and `render.batch(rows)` renders a page once per row of a JSON
+or CSV file, each row as the composition's variables. It is
+HyperFrames-compatible (HyperFrames is by HeyGen; Kinetic is not affiliated
+with HeyGen): it uses the attributes HyperFrames reads, so with the
+runtime's script tag added the same page runs under HyperFrames. `<audio>` clips in the composition play in the preview and are
+mixed into the file `render()` writes, and `<video>` footage is seeked to
+the frame in the preview, in `check()` and in the render.
+A scene is a component whose every frame is a function of time: the
+renderer seeks, the scene's computeds answer, and there is no timeline to
+register. The page previews in a plain tab and renders through
+`wildflower.kinetic.render()`. Rows (`data-list`) need a
+tier with lists (not nano or mini-pool), and queries need the full tier.
+The same scenes run in two modes: video mode, the video that plays
+straight through and renders, and interactive mode, a lesson on the page whose
+steps hold and wait for the learner (Interactive mode, below).
+
+Rules:
+
+- **No function calls in bindings.** Put motion in computeds (`styleAt(this.local, tracks)`) and bind the result by name.
+- **Bind style objects by path:** `data-bind-style="style"`, where `style` is a computed or a `keyframes` entry that returns the object. A `keyframes` entry of several tracks folds its transform keys into `transform`, so `this.rise.translateY` is undefined (KN-159); for the number, give it its own entry or call `styleAt()`.
+- **Tracks go in `keyframes`.**
+- **The root needs** `data-composition-id`, `data-start="0"`, `data-duration` (seconds), `data-width`, and `data-height`; `data-fps` defaults to 30 (KN-110). Only a page with the HyperFrames runtime on it also needs `data-no-timeline` (KN-111). Kinetic gives the root its `data-width` and `data-height` where the CSS leaves the size at auto, so the CSS does not repeat them; a size the CSS sets stays.
+- **Load order:** the framework, then Kinetic, then the scene scripts. For many videos from one page, `render.batch()` renders the page once per row of a JSON or CSV file, with no runtime tag. A page that runs under HyperFrames adds its runtime after Kinetic and before the scene scripts (https://kinetic.wildflowerjs.com/docs/hyperframes/ has what changes with it on the page).
+- **Build with the development files, the framework's `.dev.js` (`wildflower.lite.dev.js` or `wildflower.full.dev.js`) and `kinetic.wf.js`:** their error messages say what is wrong, while `kinetic.wf.min.js` throws the same errors with a message that carries only the code, where the error came from (such as `render({ audioBitrate })`) and a link to the code's entry on the error-codes page. There is one page: to finish it, swap the two script lines for the `.min.js` builds. A finished video page drops `data-preview`; a finished lesson has no bar either, and its last step offers a "Start again" button that calls `go(0)`.
+- **The clock is the store `kinetic`:** `$kinetic.time` in a binding, `this.stores.kinetic` in a scene, `wildflower.getStore('kinetic')` from a script.
+- **Sound is an `<audio>` clip** inside the root: `<audio id="music" src="music.mp3" data-start="0" data-duration="20" data-volume="0.8" data-fade-in="1" data-fade-out="2">`, with `data-media-start` to trim the head and a relative start such as `data-start="intro - 0.6"` for a sound on a cut. `data-playback-rate` (0.1 to 10) plays the file faster or slower with its pitch moving. Not `loop`, `autoplay` or `controls` (KN-136), and never sound a scene plays itself. A file that fails to load or decode holds readiness (KN-135); one on another origin needs CORS headers. Visuals that follow the sound read `level(this.time, 'bass')` or `spectrum(this.time, 16)` in a computed (0 with no audio clip, KN-137). A piece cut to music names its moments once, on the clip, in the file's own seconds: `data-tempo` (beats per minute), `data-downbeat` (where a bar starts), `data-meter` (4 by default) and `data-markers="{ drop: 14.28 }"`; `timeOf('drop + 0.4')` turns a marker or an element's id into composition seconds (the grammar of `data-start`), and `tempo()` gives `{ beat, meter, at(n), of(t) }` for the one clip with `data-tempo` (or `tempo('music')`); the Beat grid page (https://kinetic.wildflowerjs.com/docs/beat-grid/) finds the values in the browser.
+- **Footage is a `<video>` clip** inside the root: `<video id="crowd" src="crowd.mp4" data-start="2" data-duration="5" data-media-start="12.5" muted playsinline>`, timed like any clip; without a length it runs for the rest of its file at its `data-playback-rate` (0.1 to 10), a clip timed from it starts where that file ends, and past the file's end its last frame holds. Each frame shows the source frame on screen 1 ms after the composition frame's time (the same frame number for footage at the composition's rate). `muted` is the picture alone, and `data-has-audio="true"` (with `data-volume` and the fades) makes its sound an audio clip, also with `muted` beside it (KN-139 warns that the two contradict); a file with no sound track and `data-has-audio` is KN-135. Kinetic seeks the element to its frame on a paused seek and on every `check()` and `render()` seek, plays it natively while the clock plays (re-seeked past 50 ms of drift), and keeps it muted; a scene never sets its `currentTime` or calls `play()`. Not `autoplay`, `controls`, `loop` or `data-automation`, and give it `muted` or `data-has-audio="true"` (KN-139). A file that fails to load, decode or play holds readiness (KN-138). Footage with keyframes far apart renders correctly but slower; re-encoding it with a keyframe every second fixes that, in any video tool, for example `ffmpeg -i in.mp4 -c:v libx264 -g 30 -crf 18 -c:a copy out.mp4`.
+- **Queries and `waitFor` need the full tier.** List every query a scene reads in `waitFor` so frame 0 waits for it; on another tier it does nothing (KN-101). Its computeds still run once when the scene is set up, before the rows arrive, so a computed that reads `getQuery(...).rows` must cope with an empty list (`this.rows[0]` needs a guard).
+- **Write a scene's pools in `seek(local)`** with `update()`. Every seek flushes the page's pools (`wildflower.flushPools()`) before the frame is captured, so the markup needs no attribute, and a pool added later is flushed too.
+- **Shapes from data inside an `<svg>` are a pool, never a list.** The HTML parser leaves a `<template>` inside `<svg>` inert, so `data-list` draws nothing there (WildflowerJS's development build warns and points to pools); `data-pool` works: `<svg><g data-pool="flows" data-key="id"><template><path data-bind-attr="attrs"></path></template></g></svg>`, each entity's `attrs` (`{ d }`) written in `seek(local)`. Pools need the mini-pool tier or above.
+- **Quote every text prop:** `data-prop-role="'Director'"`, `data-prop-color="'#892dbf'"`, one word or many, since a bare word names a value; numbers and booleans go bare (`data-prop-n="3"`).
+- **To stagger, subtract `stagger()` from the time you pass to any helper** (styleAt, ramp, interpolate); never a delay of your own arithmetic: `styleAt(this.local - stagger(i, n, { each: 0.05 }), tracks)`.
+- **A declared default wins.** A default in the root's `data-composition-variables` is what an input reads, in a render and in a plain tab, over the input's own `default` (KN-134 when they differ). `inputs` are composition-wide; per-clip text goes in each clip's markup or a `data-` attribute read as `this.element.dataset.x`.
+- **Put the composition inside no component of your own.** A binding on a scene's root tag reads the scene, unless the composition sits inside a component or the scene inside another scene; then it reads that component (WF-521 from a development build of WildflowerJS when the name is the scene's alone, KN-154 for one of Kinetic's own values in a scene inside a scene). Kinetic's fit wrapper is no component. Style the root with `root: { style: { background: 'bg' } }` (`class`, `attr`, `show` and `directives` likewise), which reads the scene in both cases.
+- **Format numbers with `wildflower.kinetic.format()`.** `toLocaleString()` with no locale reads differently on another render machine (KN-145).
+- **Never `Date.now()`, `performance.now()`, `Math.random()`, timers, `fetch()` or CSS transitions in a frame.** Derive from `local`, and use `random(seed)`, `noise(x, seed)`, `noise2()` and `noise3()` (KN-140 to KN-143).
+- **Seeks land on whole frames.** An impact between two frames shows the moment before and the moment after, never the contact, so put an impact's time on a frame (`n / fps`) and decide it with `this.clipFrame`, the clip's frame number, a whole number (`this.clipFrame >= 19`, no tolerance). A clip whose `data-start` or end falls between two frames changes on the later one (KN-114): write an edge as `n / fps` to 8 decimals (`11.03333333`), and to put an edge on a beat, round the beat's time to its frame.
+- **A length needs a unit.** A track on `width`, `height`, `top`, `left`, `fontSize`, `borderRadius`, a margin, a padding or `gap` carries `unit: 'px'`, and `offsetDistance` carries `unit: '%'` or `'px'`; the browser drops a bare number there (KN-122). The transform keys and `blur` carry their own default units (`px` for `perspective`, the translates and `blur`; `deg` for the rotations and skews).
+- **A text track keeps its text.** `to` can be strings with numbers in them: `['inset(0% 100% 0% 0%)', 'inset(0% 0% 0% 0%)']` on `clipPath`, `drop-shadow()` with a colour on `filter`, `fontVariationSettings`, gradient stops. Every keyframe has the same text, character for character, with only the numbers and colours changing; `0px` against `10%` is KN-120 at definition, naming the keyframe, with the first difference in the development build's message. No `unit`, no `'identity'`.
+- **SVG path data is a text track.** A `d` string (bound with `data-bind-attr="{ d: shape }"`) or `path("…")` on `clipPath`, `offsetPath` or CSS `d` is read by the SVG path grammar, so `M190-30C130` moves as numbers and arc flags never move. Keyframes need the same commands and flags (KN-120 otherwise, whose development message says to use `matchPaths()`). `matchPaths([a, b])` makes any two paths morphable; `shape()` makes polygons, stars, sectors and arrows from numbers a track can drive. A shape count (`sides`, `points`) is whole, so morph between counts with `matchPaths()`.
+- **Transform tracks on SVG elements** turn about the `viewBox` origin unless the element has `transform-box: fill-box; transform-origin: center`, and replace its `transform` attribute, so position the shape with a wrapping `<g transform="translate(...)">`.
+- **A spring needs room to settle.** A keyframe that arrives while a spring segment is still moving cuts it off and the value jumps (KN-123). Lengthen the segment, or put the spring on the last two keyframes, where it runs on. `ease` can be an array, one per segment, to spring in and ease out on one property: `ease: ['spring', 'linear', 'power3.in']` for four keyframes.
+- **Hold the stage until it is bound with Kinetic's cloak:** `[data-composition-id]:not([data-kinetic-ready]) { visibility: hidden }`, kept in the page since Kinetic's script is deferred. Kinetic sets `data-kinetic-ready` on the root once the page may be shown. Unlike WildflowerJS's `[data-cloak]`, which lifts when the components initialise and uses `display: none`, it lifts when Kinetic is ready (fonts, media decoded, effects drawn, the first seek landed) and uses `visibility`, which keeps the layout Kinetic measures.
+- **A clip name in `data-start` means after that clip ends**, which chains scenes: `data-start="intro"`, `"intro + 0.5"`, `"intro - 0.5"`, and `"intro.end"` is the same as `"intro"`. `data-start="voice.start"` starts with the clip `voice` (`"voice.start + 0.5"` and `"voice.start - 0.5"` too), as subtitles over a voice-over do. The `.start` form is Kinetic's own: HyperFrames' renderer does not read it, so a page that uses it renders through Kinetic only; for a page HyperFrames renders, keep two clips together in a group, a nested composition with both clips at `data-start="0"` inside it. An element whose id is the whole value (`id="voice.start"`) wins over the edge, and a name that matches no element starts the clip at 0 (KN-113).
+- **A transition is an overlap.** Start the incoming clip before the other ends (`data-start="intro - 0.5"`) and give it `data-clip-transition="push from-right power3.inOut"` (the three attributes carry `data-clip-` so they never meet the framework's own `data-transition`); the overlap is the transition's length, and it takes no length of its own. It needs exactly one sibling with `data-start` running at its start and ending before it (KN-116; a backdrop that runs past it does not count). A clip with nothing before or after takes `data-clip-enter="wipe from-left 0.6"` or `data-clip-exit="fade 12f"` (seconds, `0.6s`, or frames, `12f`). The kinds are `fade`, `push`, `cover`, `reveal`, `wipe`, `iris`, `clock`, `zoom`, `blur` and `flip`; a bad token is KN-115. Kinetic writes `translate`, `scale`, `rotate` (never `transform`), `opacity`, `clip-path`, `filter` and `z-index` on the clip's own tag during the window only, so a scene styles an element inside the clip, not its root tag (KN-156). The clips can be scenes or plain HTML.
+- **Which to use, where an outcome has several routes** (https://kinetic.wildflowerjs.com/docs/which-to-use/). Blur: an element blurring in or out is a `blur` track in `keyframes`; a part of the frame (tilt-shift, a soft patch) is `blur(el, { scene: this, radius, marks })` on an empty element over it; a cut between clips is `data-clip-transition="blur"`; depth of field is `filter: blur()` from `focus(z, plane)`; single letters take `text()`'s per-letter `blur`; the whole frame's softness is the finish's `soften`; movement is the shutter, or `smear()` in the preview. Grain: film grain over the whole frame is the finish's `grain`, `config({ finish: { grain: 0.3 } })`, and the default; grain that varies across the frame, such as heavier at the edges, is `shade(canvas, { scene: this, kind: 'grain', fps: 30, marks })`; the finish's `dust` is specks, not grain; the page shows the finish on the root or on the element in it marked `data-finish`. Music: the beat of steady music, most music made in a DAW, is `data-tempo`, `data-downbeat`, and `data-meter` on the audio clip read with `tempo()`, and the default; a beat file read by `beat(t, beats)` is for music whose tempo drifts (live playing, old recordings); loudness is `level()` or `spectrum()`; a named moment is `data-markers` and `timeOf()`. Fading a clip: `data-clip-enter="fade 0.5"` and `data-clip-exit="fade 0.5"`, markup only, are the default, and `data-clip-transition="fade"` fades between two clips; `edges` and `presence` are for a scene whose code needs how far in or out it is, such as to stagger its children; an `opacity` track beside a move, `ramp()` and `transition()` cover the rest.
+- **Halftone, luma and dissolve transitions are kinds too**, never an SVG filter of your own: each masks the clip with a grayscale map, so the map's dark parts come in first. `halftone [from-left] [24px] [45deg] [soft]` opens dot cones on a turned grid (cell 28px and 45deg by default; no direction opens every dot at once), `luma url(maps/burn.png) [invert] [soft]` follows an image's brightness, and `dissolve [3px] [soft]` follows seeded noise (grain 2px). `soft` widens the edge from 1/30 of the tones to 1/8. In `data-clip-transition` only the incoming clip is masked; in `data-clip-exit` the clip goes in the map's order. They write `filter: url(#kinetic-map-N)`, an SVG filter Kinetic keeps in one hidden `<svg>` in the root. A `luma` map that fails to load or decode holds readiness (KN-117, a console error on every build), one from another origin needs CORS, and a luma clip added after readiness stays hidden through its transition until the next `ready()`. The filter covers only the clip's own box, so content outside it is cut during the transition and a clip with an empty box (a zero-height wrapper) shows nothing (KN-115). `transition()` throws KN-100 for these three.
+- **A layer made in a scene takes `scene: this`**: `effect()`, `shade()`, `blur()`, `text()` and `lottie()` with it run on that scene's local time and are disposed with the scene, wherever and whenever they were made (after an `await` too); without it they run on composition time until `disstyleAt()`. `scene` is the scene's component, never its element or name (KN-100), and `set()` cannot change it.
+- **A halftone, stipple, dither or duotone look on an image, footage or a canvas is `effect(canvas, { scene: this, source, kind, ...params })`**, made in `init()` and moved with `this.fx.set({ cell, angle, density, ink, paper })` in `seek(local)`; `disstyleAt()` stops one sooner. Printed shading from marks is `shade(canvas, { scene: this, kind, marks })`, and a blur where marks paint `blur(element, { scene: this, radius, marks })` (https://kinetic.wildflowerjs.com/docs/shading/); both return `{ set(params), redraw(), disstyleAt() }`, and `redraw()` paints a frozen layer's marks again when something they read changed. It draws with WebGL 2 after each seek, once the footage has landed, so a `<video data-start>` source shows the seek's frame, and only when the parameters, size or source frame changed. Parameters: halftone `cell` (12), `angle` (45), `shape` ('circle', 'square', 'line'), `density`, `ink`, `paper`, `color` ('ink' or 'source'); stipple `scale`, `seed` (whole), `density`, `contrast`, `ink`, `paper`; dither `matrix` (2, 4, 8), `levels` (2 to 16), `scale`, `ink`, `paper`; duotone `shadow`, `highlight`, `contrast`, `density`. The source is stretched over the canvas; an effect whose canvas leaves the page is disposed at the next seek. KN-100 for a bad kind, parameter, value or source, or no WebGL 2; KN-204 once, at the first draw of a source from another origin without CORS, after which that source is skipped until it changes. HTML is no source: for still HTML use an SVG filter, kept still (any change reruns it) and on only inside its clip's window (a filter with `feFlood`, `feImage` or `feTurbulence` paints through `visibility: hidden`, which Kinetic's own hiding covers and a runtime's does not).
+- **A Lottie animation is lottie-web's `loadAnimation({ ..., autoplay: false })`, kept as `this.anim` and handed to `lottie(this.anim, { scene: this, start, rate, loop })` in the same task of a scene's `init()`**, with `this.anim.destroy()` in the scene's `destroy()` (lottie-web keeps every animation until then; Kinetic lets go of it too); the page loads lottie-web (Kinetic does not include it), and the scene never plays or seeks it itself. On every seek, once loaded, Kinetic calls `goToAndStop((t - start) * rate * frameRate, true)`, t the scene's local time (the composition time without `scene`): frame 0 before `start`, the last frame (`totalFrames - 1`) past the end unless `loop: true`, subframes on. The svg and canvas renderers both check and render. Readiness waits for it to load and for its image layers' SVG `<image>` elements; `data_failed`, or lottie-web's `error` before it has loaded, is KN-180, which holds the render (a file that is not JSON fires neither in lottie-web 5.13 and leaves readiness waiting; an event before `lottie()` is missed, so call it in the same task as `loadAnimation()`). Export it as one file, not in segments. KN-100 for an object without `goToAndStop()` and `addEventListener()` or a bad option.
+- **An animated GIF, WebP or APNG is `animatedImage(src)`, made at the top of the scene file and drawn with `sticker.draw(canvas, local)` in `seek(local)`**, never a plain `<img>` in a render (it plays on the browser's clock). It decodes every frame once per URL with WebCodecs' `ImageDecoder`, and keeps each decoded (width × height × 4 bytes; 300 frames at 1080p are about 2.5 GB, so keep it small and use footage for long clips); the handle has `duration`, `frames`, `frameAt(t, { loop })` and `draw(canvas, t, { loop })`, which stretches the frame over the canvas whatever the context's transform (give the canvas the image's width and height). Frames last as long as the file says (10 ms or less: 100 ms), the first shows before 0, and past the end it plays as the file says (for ever, or n + 1 times then the last frame held); `loop: true` wraps for ever and `loop: false` holds after one play. Readiness waits for the decode; a fetch or decode that fails is KN-181, which holds the render, and a file on another origin needs CORS. A KN-180 or KN-181 after frame 0 marks the page failed, so `check()` fails too. Without `ImageDecoder` (Safari at the time of writing) `animatedImage()` throws KN-100; show the file in a plain `<img>` there.
+
+A scene is a component definition plus `keyframes`, `edges`, `inputs`,
+`waitFor` and `seek`:
+
+```javascript
+wildflower.kinetic.scene('promo', {
+    // Tracks as data: each entry becomes a computed of `local`. A track is
+    // { at, to, ease, unit, round }, with `at` in the clip's seconds and `to`
+    // numbers, colours or text; `ease` is one ease or an array with one per segment.
+    keyframes: {
+        card: { opacity: { at: [0, 0.5], to: [0, 1] } },     // an object of tracks: a style object
+        x:    { at: [0, 1], to: [0, 100], unit: 'px' },      // one track: one value
+        flip: { perspective: { at: [0, 1], to: [900, 900] }, rotateY: { at: [0, 1], to: [0, 180] } },
+        wipe: { clipPath: { at: [0, 0.6], to: ['inset(0% 100% 0% 0%)', 'inset(0% 0% 0% 0%)'] } }
+    },
+    edges: { enter: 0.3, exit: 0.3 },          // ramps for the `enter` and `exit` computeds
+    inputs: { price: { type: Number, required: true, validator: (v) => v > 0 } },
+    waitFor: ['sales'],                        // queries frame 0 waits for (full tier)
+    computed: { fade() { return { opacity: String(this.presence) }; } },   // a value the code reads; a clip's plain fade is data-clip-enter/exit
+    seek(local) { /* after every seek; a returned promise holds the frame capture */ }
+});
+```
+
+Every scene gets these computeds, so a definition must not use the names:
+`time` (composition seconds), `local` (seconds since the clip's
+`data-start`, held at the clip's edges: 0 before it and the clip's duration
+after it, where the scene is hidden, so its computeds and `seek(local)` stop
+running there; `check()` still calls `seek(local)` on every seek), `clipFrame`
+(`Math.round(local * fps)`), `fps` (the clock's frames per second, so a
+scene never hard-codes the root's `data-fps`), `progress` (0 to 1
+from the clip's start to its last captured frame, `duration - 1/fps`),
+`remaining` (seconds to the clip's end), `enter` and `exit` (0 to 1 over
+`edges`; the exit ramp ends on the last captured frame, so a fade out is
+complete in the file), `presence` (`enter * (1 - exit)`, for a scene whose code needs how far in or out it is), `vars`
+(the composition variables: the root's declared defaults under
+`window.__hfVariables`, or the row in a `render.batch()` render) and `inputs` (declared
+values from `vars`, checked before `init()`). Twelve keys fold into
+`transform`, written in this order: `perspective()`, `translate(X, Y)` from
+`translateX` and `translateY` (the absent one as `0px`), `translateZ()`,
+`rotateX()`, `rotateY()`, `rotate()` (in the screen's plane), `skewX()`,
+`skewY()`, `scale()`, `scaleX()`, `scaleY()`. They take numbers, and a
+`transform` track beside any of them is KN-120. A turn about x or y shows
+depth only with the `perspective` key or a CSS `perspective` on the parent. A
+`blur` track becomes `filter: blur()`. Numbers in a text track are written
+with at most four decimals, no trailing zeros and no `-0`.
+
+A Trillium view (`wildflower.three.view()`) whose canvas sits inside a scene
+is drawn once per seek through `view.draw()` (Trillium 0.2), after the seek's
+footage has landed, so the canvas holds the captured frame; the draw counts
+toward the seek's time (KN-170), and a view that throws fails the seek
+without stopping the others. Create its renderer with
+`preserveDrawingBuffer: true` (a WebGL canvas without it reads back blank;
+KN-190 in development) and call `renderer.compile(scene, camera)` in
+`init()`, so the shaders are built before frame 0. Aim the camera from time
+in `seek(local)`, which runs before the frame's bindings; the view's
+`before()` runs when it draws, after them, so a camera aimed there projects
+from the previous seek. A computed that calls `view.projectPoint(x, y, z)`
+(canvas CSS px, or null behind the camera) for an HTML tag reads
+`this.local` and a `viewReady` flag set in `init()` once the view is made,
+since `init()` runs after the computeds' first evaluation. A footage clip as
+a `THREE.VideoTexture` needs `view.video(texture)`, so it is uploaded at the
+frame the clip was sought to.
+
+Motion, text and data are pure functions on `wildflower.kinetic`:
+
+```javascript
+const { interpolate, styleAt, ease, spring, settle, ramp, mix, stagger, posterize, loop, hold, focus, random, noise, noise2, noise3, transition } = wildflower.kinetic;
+interpolate(t, [0, 1], [0, 100], { ease: 'power2.out', extrapolate: 'clamp', round: true });
+   // extrapolate: 'clamp' (default), 'extend', 'identity', 'wrap' (the keyframes repeat), 'mirror' (back and forth)
+interpolate(t, [0, 1, 2], [60, 0, -60], { ease: ['spring', 'power3.in'] });   // one ease per segment
+interpolate(t, [0, 2], ['#0000ff', '#ffff00'], { space: 'oklch' });   // colours in OKLCh, also on a track: teal midway, where 'rgb' gives grey
+styleAt(t, tracks);                  // a style object from tracks, or one value from one track
+ease('back.inOut');               // CSS names, GSAP names, 'spring', or a function of progress
+spring(t, { stiffness: 100, damping: 10, mass: 1 });   // no overshoot when damping >= 2 * Math.sqrt(stiffness * mass)
+spring(t, { duration: 0.8, bounce: 0.3 });   // within 2% of `to` from 0.8 s on; bounce 0 never overshoots; also { spring: { duration, bounce } }
+settle({ stiffness: 100, damping: 10 });     // the seconds a spring of either form takes to stay within 2%
+ramp(t, 1.2, 2, 'power3.inOut');  // t's progress from 1.2 to 2 s, 0 to 1, clamped, eased
+mix(-300, 0, p);                  // a + (b - a) * p; two colours give 'rgb(...)', mixed as interpolate does; { space: 'oklch' }
+mix('inset(0% 100% 0% 0%)', 'inset(0% 0% 0% 0%)', p);   // two text values with the same text; KN-100 otherwise
+styleAt(this.local - stagger(i, n, { each: 0.05, from: 'center' }), tracks);   // item i of n's delay
+   // from: 'first', 'last', 'center', 'edges', 'random' (with seed) or an index; total in place of each; grid: [cols, rows], axis; ease
+posterize(t, 12);                 // t stepped to 12 frames a second: animation on twos
+loop(t, 1, 3);                    // t before 1, then cycling through [1, 3)
+hold(t, 2, 0.5);                  // t before 2, 2 until 2.5, then t - 0.5
+focus(z, plane, { range: 200, max: 12 });   // blur px for a thing at depth z with the focal plane at plane; steps quantises
+random(seed)();                   // seeded, 0 to 1
+noise(x, seed);                   // seeded, -1 to 1
+noise2(x, y, seed); noise3(x, y, z, seed);   // the same in 2-D and 3-D, 0 on the integer lattice
+transition('push', p, { direction: 'from-left' });   // { in, out }: a transition's two style objects at eased p, for inside a scene
+
+const { camera, depth, shake } = wildflower.kinetic;
+camera(t, { z: { at: [0, 2.5], to: [0, 260] }, x: 0, y: 0, pan: 0, tilt: 0, roll: 0, zoom: 1 }, { perspective: 1000, shake: shake(t, 'handheld') });   // the world's style
+depth(-1600);                     // a layer's style: translateZ(-1600px) scale(2.6), so it fills the frame at rest; { fill: false } drops the scale
+shake(t, 'handheld', { seed: 1, amount: 1, speed: 1 });   // { x, y, roll } from layered noise; also 'rumble', and 'impact' with t = seconds since the hit
+
+const { wiggle, distribute, falloff } = wildflower.kinetic;
+wiggle(t, { frequency: 2, amplitude: 10, seed: 1 });   // After Effects' wiggle: -10 to 10, a new smooth value every 1/2 s; one call per axis, each with its own seed
+distribute('circle', n, { cx, cy, radius });   // [{ i, x, y, heading, u }] for n points; also 'line' { from, to }, 'grid' { columns, cell }, 'spiral' { radius }, 'scatter' { width, height, seed }, 'path' { d }
+falloff('radial', p, { x, y, radius, inner: 0 });   // a weight 0 to 1 for the point p; also 'linear' { angle, width }, 'band', 'ring' { radius, width }, 'shape' { d }; every kind takes ease and invert
+
+const { matchPaths, shape } = wildflower.kinetic;
+matchPaths([SQUARE_D, CIRCLE_D], { segments: 8 });   // same forms back, as cubics with the same commands: a track's `to`
+shape('polygon', { sides: 6, radius: 100, cx, cy, rotate });   // also 'star' { points, outer, inner }, 'sector' { radius, inner, from, to }, 'arrow' { from, to, width, head }
+
+const { split, typewriter, scramble, format, ticks, rank, captions, srt, beat } = wildflower.kinetic;
+split(text, 'letter');            // rows { i, key, text, space } for a data-list; or 'word'
+typewriter(t, text, 20);          // the text typed so far, at 20 characters a second
+scramble(t, text, { duration: 1, seed: 1 });   // settles left to right from scrambled characters; chars, fps
+format(1234.5, { maximumFractionDigits: 0 });   // 'en-US' unless { locale } says otherwise
+ticks(0, 87, 5);                  // round axis values
+rank(t, rows, (row, keyframe) => row.values[keyframe]);   // bar race: value and fractional position
+captions(t, words, { maxWords: 5, maxChars: 40, maxGap: 1, sentences: true, hold: 0.4 });   // the current line from a word-timed transcript, [{ text, start, end }] in seconds
+   // a new line starts at a sentence's end, after a pause over maxGap s, or at maxWords or maxChars; a line stays until the next starts, at most hold s after its last word
+srt(fileText);                    // SRT or WebVTT as such a transcript, one word each; call once, not per seek
+beat(t, beatFile, { decay: 0.2 });     // a pulse from a beat file, { beats: [{ time, strength }] }
+
+const { level, spectrum } = wildflower.kinetic;
+level(t, 'bass');                      // 0 to 1 at the frame nearest t: 'bass', 'mid', 'treble' or 'all' (RMS)
+level(t, 'all', { clip: 'music' });    // one audio clip alone, by its id
+spectrum(t, 16);                       // 1 to 64 levels, 20 Hz to 16 kHz on a log scale, low to high
+```
+
+`camera()` returns `{ transform, transformStyle: 'preserve-3d',
+transformOrigin: '50% 50%' }` for the world, an element inside the scene that
+holds the layers, bound with `data-bind-style`. The directions are the
+camera's, so the scene moves the other way: `x` right (truck), `y` down
+(crane) and `z` into the scene (dolly) in px, `pan` right, `tilt` up and
+`roll` clockwise in degrees, and `zoom` scales the picture with no change in
+parallax. Each key is a track of numbers with no `unit` (KN-120) or a
+number, and a key left out or `undefined` is at rest. The moves run along
+the scene's axes and the turns are about the camera's own position, as on a
+dolly track. Each layer binds `depth(z)` (negative is farther) with the
+camera's `perspective`. A wrapper between the world and a layer needs
+`transform-style: preserve-3d`, and one with `opacity` below 1, a `filter`,
+`overflow`, `clip-path`, `mask`, `mix-blend-mode` or `isolation` draws its
+layers flat, so a fade goes on the layer itself. The world takes none of
+those and no background, which would hide every layer behind z = 0: the
+backdrop goes on the scene's root or the farthest layer, and a crop on the
+scene's root or the stage. A dolly whose `z` reaches `P - z` for a layer at
+depth `z` draws that layer over the frame and then not at all, with no
+error.
+
+For motion blur in the file, `render({ shutter: 180 })` (or `{ angle,
+samples }`, 180 and 8 by default; 0, false or null is off; `config({ shutter: 180 })` for every render,
+the Render button's included) makes each frame the average of `samples`
+seeks at `t + (k / samples) * (angle / 360) / fps`, forward from the frame's
+time and short of the next, so a cut on a frame stays a cut; `this.clipFrame`
+and the store's `frame` keep the frame's own number through its samples. It
+blurs DOM, camera moves, Trillium views and footage (footage at the
+composition's rate stays sharp at 180 degrees, and at 360 with the default 8
+samples up to 60 fps; with many samples at 360, from 34 at 30 fps or 17 at
+60 fps, the last ones leave a faint trace of the next source frame), takes
+about `samples` times as long. The shutter needs Kinetic's own clock: with a
+runtime's player on the page `render()` does not apply it (one seek a frame,
+the store's `shutter` stays 0, KN-205 once per page in development). For blur in the
+preview too, `smear(t, tracks, { samples: 8, angle: 180, fps })` (tracks as
+`styleAt()` takes, or a function `(s) => style`) returns rows `{ key, style }`
+for a `data-list` of copies, copy k posed at `t + (k / N) * (angle / 360) / fps`
+at 1/N of its opacity with `mix-blend-mode: plus-lighter` (the tracks' opacity,
+1 when it has none, never the stylesheet's, so a base opacity goes in the
+tracks). The list's element
+needs `isolation: isolate`, or the copies brighten the scene behind them. In
+a render with a shutter `smear()` returns one row at `t`, so the element is
+not blurred twice; it reads the store's `shutter`, so its computed runs again
+when that render starts and ends. Bad arguments are KN-100.
+
+```html
+<div style="isolation: isolate" data-list="copies" data-key="key">   <!-- copies() { return smear(this.local, { rotate: { at: [0, 2], to: [0, 1440] } }); } -->
+  <template><div class="wheel" data-bind-style="style"></div></template>
+</div>
+```
+
+Control, readiness, self-test and rendering:
+
+```javascript
+await wildflower.kinetic.ready();            // frame 0 may be captured: first scan, fonts, waitFor queries, images, audio decode, footage's first frames, transition maps, effect images, Lottie loads, animated images
+const report = await wildflower.kinetic.check({ samples: 30 });
+// { ok: true, frames, samples, ready, errors }
+// { ok: false, reason: 'readiness failed' | 'a seek threw', frames, samples, ready, errors, firstError? }
+// { ok: false, frame, time, element, property, first, second, ready, errors }
+const r = await wildflower.kinetic.check({ reading: true, layout: true, frames: 6 });   // passes in the page, from kinetic.tools.js (KN-103 when it cannot load)
+// r.reading.short, r.layout.found, r.images [{ t, frame, png: Blob }], r.console (the KN lines), r.skipped (pixel passes without HTML-in-Canvas)
+// also lesson, pace, seam, jumps, diff, isolate, strip, view: https://kinetic.wildflowerjs.com/docs/readiness/#check-passes
+const { blob, frames, ms } = await wildflower.kinetic.render();   // an MP4 through WebCodecs at the root's data-fps, with the audio clips' sound
+await wildflower.kinetic.render.batch(rowsOrFile, { name: 'title' });   // one MP4 per row: an array, { rows }, or a JSON or CSV File; save 'folder' (from a click), 'download' or false
+// render({ audio: false }) for the video alone; audioCodec 'mp4a.40.2' (AAC-LC, the default) or 'opus'; audioBitrate 192000
+// render({ shutter: 180 }): motion blur, each frame the average of 8 seeks over half of it
+// render({ name: 'intro' }): the file is intro.mp4 (the root's data-composition-id by default); download: false keeps it in the result only
+wildflower.kinetic.version;                  // this build's version, a string
+wildflower.kinetic.compat.hyperframes;       // the HyperFrames runtime version this build was tested against
+wildflower.kinetic.seek(1.5);  wildflower.kinetic.play();  wildflower.kinetic.pause();
+wildflower.kinetic.play({ from: 0, to: 9 });   // plays 0 to 9 s and holds the last frame, 9 - 1/fps
+wildflower.kinetic.config({ fps: 30, channel: 'event', autoplay: true, preview: false, loop: true, fit: false, sound: true, shutter: false, mode: 'auto' });
+```
+
+`check()` seeks a sample of frames twice in different orders and compares
+what the root held each time, each footage clip's `currentTime` included. Its report carries `ready` (the root's
+`data-kinetic-ready`) and `errors` (console errors, uncaught errors and
+unhandled rejections during the seeks), and fails with `reason: 'readiness
+failed'`, with `reason: 'a seek threw'` and `firstError`, or with the first
+frame that differs. It cannot see a binding that shows nothing or an empty
+list, since those are the same on every seek. `render(options)` takes `fps`, `from`, `to`,
+`codec` ('avc1.640028'), `bitrate` (8e6), `audio` (true), `audioCodec`
+('mp4a.40.2' or 'opus'), `audioBitrate` (192000), `shutter`, `source` (an
+element or a canvas), `width`, `height`, `name`, `download` (true),
+`onProgress(frame, frames)` and `signal` (an `AbortSignal`, as `fetch()`
+takes: aborting stops the render, puts the page and the clock back, and
+rejects with `signal.reason`; the preview bar's Render button is Cancel
+while a render runs), and resolves to `{ blob, name, frames, width,
+height, fps, codec, audioCodec, ms }`. It needs WebCodecs, which Chrome has
+in a secure context, https, localhost or a page opened from disk (KN-200 on
+plain http from another host), and draws the composition's DOM with
+`drawElementImage`, which Chrome has only with HTML-in-Canvas enabled until
+Chrome 157: paste chrome://flags/#canvas-draw-element into the address bar,
+set the entry to Enabled and restart Chrome (KN-201;
+https://developer.chrome.com/blog/html-in-canvas-origin-trial); a canvas
+`source` renders in any Chrome. A page opened from disk cannot fetch its own
+files (an audio clip, a map, an animated image or a query beside it fails
+readiness) and draws an `<img>` beside it as nothing, with no KN-204, so
+serve a page that has files beside it. `drawElementImage` draws media from another
+origin black, so `render()` first throws KN-204, listing each `<img>`, `<video>`
+or SVG `<image>` from another origin without `crossorigin="anonymous"` (its
+server must also send `Access-Control-Allow-Origin`), and each CSS image from
+another origin, which is black even with CORS. With the HyperFrames runtime on
+the page, a render's fps has to divide the root's `data-fps`, or `render()`
+throws KN-206 (https://kinetic.wildflowerjs.com/docs/hyperframes/#fps). With an audio clip the file has a sound track:
+the clips mixed sample-exact over the render's range and encoded as AAC (Opus
+when the browser has no AAC encoder, KN-202), with an edit list over AAC's
+priming (Opus's pre-skip is in `dOps` alone; KN-203 when the delay cannot be
+measured). The preview plays the clips with Web Audio in step with
+the clock, plays one frame's slice on a paused seek, and starts sound only
+after a gesture (the bar's speaker or play button, or any click or key
+without the bar); `config({ sound: false })` keeps it silent. The clock is the store
+`kinetic` (`time`, `frame`, `fps`, `duration`, `playing`, `levels`, the
+count of level-table changes, `shutter`, the angle of the render with a
+shutter that is running, 0 otherwise, and interactive mode's `mode` and step
+fields); Kinetic drives it
+from `requestAnimationFrame` (a runtime on the page drives it through
+`hf-seek` instead) and hides each clip outside its window, with
+`data-kinetic-hidden` as well, which clips it to nothing so an SVG filter
+that makes its own pixels paints nothing there either. That clock wraps at the end; `config({ loop:
+false })` holds the last frame instead. `play({ from, to })` seeks to `from` (default: the
+current time), plays, and holds the last frame before `to` (default: the
+duration). `config()` throws KN-100 for an unknown
+option. `?preview` on the URL, or `data-preview` on the
+script tag, adds a preview bar at the bottom of the window (play, pause,
+scrub, frame steps, a speaker with sound, Render); it never appears with `embed` in the URL or
+while a renderer is capturing. With the bar
+asked for, Kinetic also fits the stage to the window (`fit`, settable on its
+own): the root goes into a plain `<div class="kinetic-fit">`, no component,
+and is scaled down to its width. With `embed` in the URL (and in a
+renderer's capture) Kinetic hides everything beside the composition and
+leaves the root at the window's top left, so a page needs no CSS for it.
+Inside an iframe, an `embed` page takes `{ type: 'kinetic:play' }` (with
+`from` and `to` for a range), `{ type: 'kinetic:pause' }`, `{ type:
+'kinetic:seek', time }` and `{ type: 'kinetic:state' }` from its parent by
+postMessage, and posts `{ type: 'kinetic:time', time, frame, playing,
+duration, fps }` after every seek, play and pause, `{ type: 'kinetic:ready',
+ready, duration, fps, width, height }` once readiness has settled, and
+`{ type: 'kinetic:error', message }` for a seek with no number.
+
+A scene with `keyframes` and a staggered title:
+
+```html
+<script defer src="wildflower.lite.dev.js"></script>
+<script defer src="kinetic.wf.js"></script>
+
+<div data-composition-id="main" data-start="0" data-duration="6" data-fps="30" data-width="1920" data-height="1080">
+  <div data-component="launch" data-start="1" data-duration="4">
+    <div data-bind-style="card">
+      <h1 data-list="letters" data-key="key"><template><span style="display: inline-block" data-bind="text" data-bind-style="style"></span></template></h1>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+  const { split, styleAt, stagger } = wildflower.kinetic;
+  const rise = {
+    opacity:    { at: [0, 0.4], to: [0, 1] },
+    translateY: { at: [0, 0.5], to: [24, 0], ease: 'spring' }
+  };
+  wildflower.kinetic.scene('launch', {
+    keyframes: { card: { opacity: { at: [0, 0.5, 3.5, 4], to: [0, 1, 1, 0] } } },
+    computed: {
+      letters() {
+        const rows = split('Launch');
+        return rows.map((r) => ({ ...r, style: styleAt(this.local - stagger(r.i, rows.length, { each: 0.05 }), rise) }));
+      }
+    }
+  });
+</script>
+```
+
+Interactive mode. `$kinetic.mode` is `'interactive'` or `'video'`. `config({ mode })` is
+`'auto'` (the default: video with the preview bar up, interactive otherwise),
+`'interactive'` or `'video'`; a renderer's runtime on the page, a render
+capturing, `check()` and `render()` put the page in video mode whatever the
+setting. In video mode the clock plays straight through and each step's
+`script` writes its store paths on every seek; in interactive mode each step plays
+and holds, and the learner's controls write the same paths. A step is a
+clip with an `id` and `data-step` (chain them with `data-start="circle"`);
+its range runs to the next step's start.
+
+```javascript
+wildflower.store('sine', { state: { angle: 30, choice: null }, computed: { answered() { return this.choice !== null; } } });
+wildflower.kinetic.step('circle', {
+    wait: 2,                          // interactive: holds 2 s into the step; default the shorter of its range and its clip; false plays on
+    script: { 'sine.angle': { at: [2, 5.5], to: [30, 120], ease: 'power2.inOut' } },   // video: a track in the step's seconds
+});
+wildflower.kinetic.step('ask', {
+    wait: 1,
+    until: 'sine.answered',           // interactive: once truthy, plays the rest of the step and holds on its last frame for Next; canAdvance waits for it
+    entry: { 'sine.choice': null },   // interactive: written as the step is entered
+    script: { 'sine.choice': { at: [0, 2], set: [null, 270] } },   // video: settings, strings, numbers, booleans or null
+});
+wildflower.kinetic.scene('sine-circle', { subscribe: ['sine'], follow: { angle: 'sine.angle' }, computed: { point() { return at(this.angle); } } });
+wildflower.kinetic.next(); wildflower.kinetic.back(); wildflower.kinetic.go('ask');   // interactive: enter a step with its entry; video: seek to its start
+wildflower.kinetic.config({ mode: 'video' }); wildflower.kinetic.play({ from: 0 });   // "watch it as a video"; config({ mode: 'interactive' }) gives the learner's values back
+document.addEventListener('kinetic:step', (e) => { /* e.detail { step, index }: interactive mode, after the entering seek */ });
+```
+
+The store also has `step` and `stepIndex` (the step whose range holds
+`time`, both modes, written in the seek's batch), `stepCount`, `stepStart`,
+`stepLength`, `waiting` (interactive mode, true once the hold's seek has settled)
+and `canAdvance`, which a Next button binds to: in interactive mode it
+follows the step's `until` path (true when there is none), wherever the
+step is; always true in video mode. `next()` enters the next step at once,
+wherever the step is, the rest of it unplayed, and Kinetic never moves to
+the next step by itself; Back always works. At a hold the clock stands
+still, so `local` does too, and what the learner changes moves only through
+`follow` springs or bindings to state: design a hold around a control and
+what follows it. In interactive
+mode `play()` plays on to the step's hold, and at or past it plays the step
+again. With `autoplay` on, an interactive page with steps enters its first step when
+readiness resolves, never when it fails. In video mode a path's value comes
+from the scripts alone, never from the store, so any seek order gives the
+same frame; a write to a scripted path by anything else is undone within a
+microtask (KN-146), a watcher's write inside the script's own write too,
+once per path between two seeks (a watcher that writes it again every time
+keeps its value, with KN-146 printed), so disable every control that writes
+a scripted path, and every quiz button, in video mode
+(`data-bind-attr="{ disabled: $kinetic.mode === 'video' }"`). Switching to
+video keeps the learner's values aside and switching back writes them
+back; `check()` and `render()` seek back first, still in video mode. A
+script path whose store does not exist, or that names a computed, fails
+readiness (KN-100). `follow` eases toward a store path by a spring only
+(`'spring'`, `{ spring: { stiffness, damping, mass } }` or `{ spring: {
+duration, bounce } }`, `{ duration: 0.4 }` by default; another ease and
+`overshootClamping` are KN-100): interactive, a sum of one step response per change
+on the page's clock; video, the same spring on the target's script, sampled
+on the root's `data-fps`. The script's writes are real store writes, so
+interactive-only effects go in action handlers, `entry` or the `kinetic:step`
+event, and a store with scripted paths has no `autoSave`. A step that
+explains a change is a task the learner does, with `until` waiting for it.
+Once `until` is truthy at the hold, interactive mode plays the rest of the
+step's range and holds on its last frame, waiting for Next (a hold at the
+range's end stays where it is), so a question holds before its explanation: `wait` earlier than
+the step's end, the explanation a clip after it, and a wrong answer's
+feedback a binding on the store shown during the hold. Hints and "try it"
+prompts read the mode (`data-show="$kinetic.mode === 'interactive'"`), so
+the video has none of them. `check({ lesson: true })` walks each step and
+reports its hold (the last frame before its `wait`) and its `until`.
+A lesson page has no renderer runtime tag, and no `data-preview` unless it calls `config({ mode: 'interactive' })`, since under `'auto'` the bar puts it in video mode (KN-158). In interactive mode on a page with
+steps KN-132 and KN-143 are off. KN-118 warns about a `data-step` with no
+`id` or `data-start`, two steps with one `id`, a step inside a step, two
+steps that start together and a first step after 0; KN-157 about `step()` for no element, an `until` or
+`follow` store missing at readiness, a `wait` past the range and a settings
+entry after 0 in the first step that scripts its path.
+
+Diagnostics print as `[KN-nnn]` (through `wildflower.diagnostic()` with a development build of WildflowerJS, which keeps them in `wildflower.diagnostics`). The ranges are 10x install and the seek
+channel, 11x the composition's markup, 12x tracks and eases, 13x inputs,
+readiness and audio clips, 14x determinism hazards during a seek, 15x the scene definition,
+16x `check()`, 17x seek cost, 18x Lottie and animated images, 19x Trillium and 20x `render()`. KN-100,
+KN-120, KN-121, KN-200, KN-201, KN-203 (an audio encoder delay that
+cannot be measured), KN-204 (media from another origin) and KN-206 (a
+runtime player's frames miss the render's) throw on every build. KN-130, KN-131, KN-133, KN-135,
+KN-180 (a Lottie animation's `data_failed`) and KN-181 (an animated image
+that cannot be fetched or decoded) print a `console.error` and hold the
+render at its readiness timeout on every build. Every other code is a development-only `console.warn`. Each
+is listed at /docs/error-codes.
