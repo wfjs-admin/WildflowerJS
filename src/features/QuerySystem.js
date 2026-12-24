@@ -3912,6 +3912,14 @@ export const QuerySystemMethods = {
                     // throw goes to applyError with the last accepted
                     // validator still in place).
                     const rows = wf._querySelect(controller, data);
+                    // A newer read began while this body was on its way, and a
+                    // fetch() of the page's own did not reject it: dropped
+                    // whole. Kept, its validator would earn a 304 that vouches
+                    // for rows no longer on screen.
+                    if (id !== controller.runId) {
+                        controller.missedArrival = true;
+                        return;
+                    }
                     // Stored once the body PARSED and was selected, and before
                     // it is applied.
                     //

@@ -509,6 +509,9 @@ export const TemplateSystemMethods = {
             const closestComponent = templateEl.closest(this._attrSelector('component'));
             if (closestComponent !== element) continue;
 
+            // Skip a slot element already rendered with its own fallback
+            if (templateEl._isTemplateRendered) continue;
+
             // Skip if inside a data-render block with false condition
             // These will be processed when the data-render becomes true
             if (this._isInsideFalseDataRender && this._isInsideFalseDataRender(templateEl)) {
@@ -658,6 +661,12 @@ export const TemplateSystemMethods = {
             el._isTemplateRendered = true;
             el.setAttribute('data-use-template-rendered', '');
         }
+
+        // The inline fallback of an ordinary element is that element, slot
+        // attributes included: marked as rendered, so no later pass takes it
+        // for a slot, and as the framework's own insertion, so the mutation
+        // observer does not bind it as another library's markup.
+        if (fragment.nodeType === 1) fragment._isTemplateRendered = fragment._wfInserted = true;
 
         // Insert after placeholder
         placeholder.parentNode.insertBefore(fragment, placeholder.nextSibling);

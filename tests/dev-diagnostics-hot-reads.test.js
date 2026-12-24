@@ -109,6 +109,75 @@ describe.skipIf(isMinifiedBuild())('Dev-mode hot-loop facade-read warning (seali
         expect(hotReadWarnings('bulkVal7')).toEqual([])
     })
 
+    // Takes `ms` of real time without giving the page a turn, as slow work does.
+    function hold(ms) {
+        const until = performance.now() + ms
+        while (performance.now() < until) { /* hold the thread */ }
+    }
+
+    it('stays silent for one synchronous sweep that runs slowly', async () => {
+        const inst = await mountComponent('hr-slow-oneshot', {
+            state: { label: 'x', slowBulkVal: 1 },
+            sweep() {
+                let s = 0
+                for (let block = 0; block < 10; block++) {
+                    for (let i = 0; i < 1100; i++) s += this.state.slowBulkVal
+                    hold(4)
+                }
+                return s
+            }
+        })
+
+        inst.context.sweep()
+        await new Promise(r => setTimeout(r, 100))
+
+        expect(hotReadWarnings('slowBulkVal')).toEqual([])
+    })
+
+    it('stays silent for one slow sweep that awaits settled promises', async () => {
+        const inst = await mountComponent('hr-slow-async', {
+            state: { label: 'x', slowAsyncVal: 1 },
+            async sweep() {
+                let s = 0
+                for (let block = 0; block < 10; block++) {
+                    for (let i = 0; i < 1100; i++) s += this.state.slowAsyncVal
+                    hold(4)
+                    await null
+                }
+                return s
+            }
+        })
+
+        await inst.context.sweep()
+        await new Promise(r => setTimeout(r, 100))
+
+        expect(hotReadWarnings('slowAsyncVal')).toEqual([])
+    })
+
+    it('warns for a slow loop that repeats on every animation frame', async () => {
+        const inst = await mountComponent('hr-slow-frames', {
+            state: { label: 'x', slowFrameVal: 1 },
+            burn() {
+                let s = 0
+                for (let block = 0; block < 2; block++) {
+                    for (let i = 0; i < 1100; i++) s += this.state.slowFrameVal
+                    hold(4)
+                }
+                return s
+            }
+        })
+
+        for (let frame = 0; frame < 10; frame++) {
+            await new Promise(r => requestAnimationFrame(r))
+            inst.context.burn()
+            // The first frame alone is one synchronous sweep.
+            if (frame === 0) expect(hotReadWarnings('slowFrameVal')).toEqual([])
+        }
+        await new Promise(r => setTimeout(r, 50))
+
+        expect(hotReadWarnings('slowFrameVal').length).toBe(1)
+    })
+
     it('stays silent for ordinary read rates', async () => {
         const inst = await mountComponent('hr-calm', {
             state: { label: 'x', calmVal9: 2 },

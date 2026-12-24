@@ -1210,10 +1210,9 @@ function wakeIndexReaders(target, from) {
 // gives anything else for it, the object's own proxy included, is a
 // TypeError. That is a data property that is neither writable nor
 // configurable; a getter's result is no such slot, and is wrapped as usual.
-// Only an object that takes no new keys is asked for the descriptor, so a
-// read of ordinary state pays one isExtensible call.
+// The descriptor costs more than the rest of a nested read, so the state
+// tree asks once for each parent and child (see `from` in wrapTree).
 function isFixedSlot(target, key) {
-  if (Object.isExtensible(target)) return false;
   const d = Object.getOwnPropertyDescriptor(target, key);
   return d !== undefined && d.writable === false && d.configurable === false;
 }
@@ -1330,7 +1329,7 @@ function reactive(obj) {
 // exists; here the subscriber is the facade's onStateChange.
 // ---------------------------------------------------------------------------
 
-const treeProxies = new WeakMap(); // rawTarget -> { proxy, prefix }
+const treeProxies = new WeakMap(); // rawTarget -> { proxy, prefix, from }
 // Arrays live in their own table for the same reason as arrayNodeTable above:
 // every rendered list item is tree-wrapped, so this table carries thousands of
 // dead keys after a clear, and the cleared list's replacement array would pay
@@ -1466,21 +1465,25 @@ function warnComputedWrite(desc) {
 // the pattern that pays it thousands of times per frame. Untracked reads are
 // counted per (object, property); each BURST-th read of one property is a
 // "crossing", timestamped once (performance.now() per 1024 reads, not per
-// read). Crossings closer than GAP_MIN ms apart are the same synchronous
-// batch (one-shot init sweeps stay silent); farther than GAP_MAX apart is
-// not sustained (run resets). RUNS consecutive frame-scale crossings =
+// read). Crossings in one turn of the event loop are one batch, however long
+// the turn takes, so a one-shot init sweep stays silent on a slow machine too;
+// a zero-delay timer set at the first crossing marks the end of the turn.
+// Crossings closer than GAP_MIN ms apart are one batch as well; farther than
+// GAP_MAX apart is not sustained (run resets). RUNS consecutive crossings =
 // a sustained hot loop → warn once per property name, teaching the hoist.
 // The warn text is emitted through a reporter the entity-handle facade
 // installs (wfError/WF-216); this module stays clean-room (imports nothing),
 // so a plain-console fallback covers standalone-core usage. Production
 // builds compile the call sites out entirely.
 const DEV_HOT_BURST = 1024;   // reads of one property per crossing
-const DEV_HOT_GAP_MIN = 2;    // ms; closer crossings = same synchronous batch
+const DEV_HOT_GAP_MIN = 2;    // ms; closer crossings = same batch
 const DEV_HOT_GAP_MAX = 250;  // ms; farther crossings = not sustained
 const DEV_HOT_RUNS = 3;       // consecutive frame-scale crossings to warn
 const devHotCounts = (typeof __DEV__ !== 'undefined' && __DEV__) ? new WeakMap() : null;
 const devHotWarned = (typeof __DEV__ !== 'undefined' && __DEV__) ? new Set() : null;
 let devHotReporter = null;
+let devHotTurn = 0;           // goes up when a turn with a crossing in it ends
+let devHotTurnOpen = false;
 
 export function __setDevHotReadReporter(fn) { devHotReporter = fn; }
 
@@ -1488,13 +1491,19 @@ function devCountRead(target, key) {
     let m = devHotCounts.get(target);
     if (m === undefined) { m = new Map(); devHotCounts.set(target, m); }
     const rec = m.get(key);
-    if (rec === undefined) { m.set(key, { n: 1, tPrev: 0, runs: 0 }); return; }
+    if (rec === undefined) { m.set(key, { n: 1, tPrev: 0, runs: 0, turn: -1 }); return; }
     if (++rec.n < DEV_HOT_BURST) return;
     rec.n = 0;
     const now = performance.now();
     const dt = now - rec.tPrev;
     rec.tPrev = now;
-    if (dt < DEV_HOT_GAP_MIN) return;                    // same synchronous batch
+    if (!devHotTurnOpen) {
+        devHotTurnOpen = true;
+        setTimeout(() => { devHotTurnOpen = false; devHotTurn++; }, 0);
+    }
+    const sameTurn = rec.turn === devHotTurn;
+    rec.turn = devHotTurn;
+    if (sameTurn || dt < DEV_HOT_GAP_MIN) return;        // same batch
     if (dt > DEV_HOT_GAP_MAX) { rec.runs = 1; return; }  // idle gap: new run
     if (++rec.runs < DEV_HOT_RUNS) return;
     rec.runs = 0;
@@ -1523,7 +1532,13 @@ function isTreeModelled(v) {
   return Object.prototype.toString.call(v) === OBJECT_TAG;
 }
 
-function wrapTree(obj, prefix, notify, computedResolver) {
+// `from` is the number of the parent this object was last read through and
+// found not to be a fixed slot of. A repeat read through the same parent
+// compares two numbers. A number, and not the parent itself, so a child that
+// outlives its parent does not hold it.
+let treeSeq = 0;
+
+function wrapTree(obj, prefix, notify, computedResolver, from) {
   if (obj === null || typeof obj !== 'object') return obj;
   if (!isTreeModelled(obj)) return obj;
   const cached = treeProxiesFor(obj).get(obj);
@@ -1533,6 +1548,7 @@ function wrapTree(obj, prefix, notify, computedResolver) {
   // tracked and the fields a setter writes wake nobody.
   const proto = Object.getPrototypeOf(obj);
   const isClass = proto !== Object.prototype && proto !== null && !Array.isArray(obj);
+  const id = ++treeSeq;
 
   const handler = {
     get(target, key, receiver) {
@@ -1543,7 +1559,8 @@ function wrapTree(obj, prefix, notify, computedResolver) {
         // onStateChange storm into a single `.length` structural notify (see
         // ARRAY_MUTATORS comment). Reads/writes still run through the proxy, so
         // graph nodes stay correct; only the framework dispatch is batched.
-        if (typeof key === 'string' && ARRAY_MUTATORS.has(key) && Array.isArray(target)) {
+        // A frozen array's own function of that name is a fixed slot.
+        if (typeof key === 'string' && ARRAY_MUTATORS.has(key) && Array.isArray(target) && !isFixedSlot(target, key)) {
           return function (...args) {
             if (__DEV__ && activeObserver !== null) warnComputedWrite('mutated a reactive array with .' + key + '()');
             const oldLen = target.length;
@@ -1603,7 +1620,6 @@ function wrapTree(obj, prefix, notify, computedResolver) {
       }
       if (value !== null && typeof value === 'object' && isTreeModelled(value)) {
         if (typeof key === 'symbol') return value; // Symbol-keyed internals are not path-observable
-        if (isFixedSlot(target, key)) return value; // a fixed slot gives the object it holds
         // On a cache HIT, return the existing child proxy WITHOUT building the
         // `prefix + key + '.'` path string; wrapTree would only use that string to
         // construct a NEW proxy on a miss, and discards it on a hit (it caches by raw
@@ -1612,8 +1628,15 @@ function wrapTree(obj, prefix, notify, computedResolver) {
         // per-frame workloads (e.g. animating thousands of list rows). Behavior is
         // identical: a cached proxy keeps the prefix from its first access either way.
         const cached = treeProxiesFor(value).get(value);
-        if (cached) return cached.proxy;
-        return wrapTree(value, prefix + key + '.', notify, computedResolver);
+        // Freezing an object fixes slots already read, so one that takes no new
+        // keys is asked every time.
+        if (cached && cached.from === id && Object.isExtensible(target)) return cached.proxy;
+        if (isFixedSlot(target, key)) return value; // a fixed slot gives the object it holds
+        if (cached) {
+          cached.from = id;
+          return cached.proxy;
+        }
+        return wrapTree(value, prefix + key + '.', notify, computedResolver, id);
       }
       return value;
     },
@@ -1730,7 +1753,7 @@ function wrapTree(obj, prefix, notify, computedResolver) {
   };
 
   const proxy = new Proxy(obj, handler);
-  treeProxiesFor(obj).set(obj, { proxy, prefix });
+  treeProxiesFor(obj).set(obj, { proxy, prefix, from });
   return proxy;
 }
 

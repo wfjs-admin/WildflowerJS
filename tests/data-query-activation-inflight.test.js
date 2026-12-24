@@ -79,6 +79,13 @@ suite('activation with a request in flight', () => {
         wildflower.scan(container)
     }
 
+    // The query notices at a poll that nothing shows it. The poll is a second
+    // apart, so that none falls inside the waits that count requests.
+    async function idle(controller) {
+        for (let i = 0; i < 100 && controller.active; i++) await settle(50)
+        expect(controller.active).toBe(false)
+    }
+
     it('refresh() before the section mounts: activation does not re-issue the request', async () => {
         const q = uname('q'); const c = uname('c')
         wildflower.query(q, { from: '/api/items', key: 'id' })
@@ -110,7 +117,7 @@ suite('activation with a request in flight', () => {
 
     it('return after idle: refresh then re-observe costs one request', async () => {
         const q = uname('q'); const c = uname('c')
-        wildflower.query(q, { from: '/api/items', key: 'id', refresh: 0.2 })
+        wildflower.query(q, { from: '/api/items', key: 'id', refresh: 1 })
         wildflower._queryTeardownGraceMs = 150
         mount(q, c)
         await settle(200)
@@ -118,8 +125,7 @@ suite('activation with a request in flight', () => {
         expect(controller.active).toBe(true)
 
         container.innerHTML = ''
-        await settle(600)
-        expect(controller.active).toBe(false)
+        await idle(controller)
         const before = calls.length
 
         holds = true
@@ -141,15 +147,14 @@ suite('activation with a request in flight', () => {
 
     it('a resumed activation with nothing in flight still does its conditional catch-up', async () => {
         const q = uname('q'); const c = uname('c')
-        wildflower.query(q, { from: '/api/items', key: 'id', refresh: 0.2 })
+        wildflower.query(q, { from: '/api/items', key: 'id', refresh: 1 })
         wildflower._queryTeardownGraceMs = 150
         mount(q, c)
         await settle(200)
         const controller = wildflower._queryControllers.get(q)
 
         container.innerHTML = ''
-        await settle(600)
-        expect(controller.active).toBe(false)
+        await idle(controller)
         const before = calls.length
 
         mount(q, c)

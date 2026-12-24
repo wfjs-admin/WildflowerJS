@@ -322,6 +322,19 @@ const rollup = require(ROLLUP_DIR);
 const terser = require(TERSER_DIR);
 const baseNameCache = JSON.parse(fs.readFileSync(MANGLE_JSON, 'utf8'));
 
+// Two properties given one short name are one property in a production build:
+// on the same object, each overwrites the other, and tests may not notice.
+const nameByShort = new Map();
+const sharedNames = [];
+for (const [name, short] of Object.entries(baseNameCache.props.props)) {
+    if (nameByShort.has(short)) sharedNames.push(`  "${short}": ${nameByShort.get(short).slice(1)} and ${name.slice(1)}`);
+    else nameByShort.set(short, name);
+}
+if (sharedNames.length > 0) {
+    console.error(`mangle.json gives one short name to more than one property:\n${sharedNames.join('\n')}\nGive each its own.`);
+    process.exit(1);
+}
+
 // -----------------------------------------------------------------------------
 // Inline replace-plugin: substitutes __DEV__ and feature flags before rollup
 // sees the source. Replaces @rollup/plugin-replace functionality (~10 lines vs

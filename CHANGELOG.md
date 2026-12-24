@@ -7,6 +7,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.6.1] - 2026-12-23
+
+### Changed
+- [The hot-loop warning in development builds stays silent for a single long loop (WF-216)](https://www.wildflowerjs.com/changelog.html#hot-loop-turns)
+
+### Fixed
+- [A page no longer freezes when a `data-use-template` slot on an ordinary element shows its inline fallback](https://www.wildflowerjs.com/changelog.html#slot-inline-fallback)
+- [`abortNavigation()` during a route guard ends the navigation, even when the guard then redirects](https://www.wildflowerjs.com/changelog.html#abort-during-guard)
+- [A component replaced from inside its own transition hook shows the new component's content](https://www.wildflowerjs.com/changelog.html#transition-replaced-component)
+- [A `data-query` drops an out-of-date response's `ETag` along with its rows](https://www.wildflowerjs.com/changelog.html#late-query-response)
+- [An object with a field locked by `Object.defineProperty()` can be assigned to state and read like any other object](https://www.wildflowerjs.com/changelog.html#locked-fields-in-state)
+
+
 ## [1.6.0] - 2026-12-22
 
 ### Added

@@ -51,6 +51,8 @@
     "_computedTrackingContext",
     "_byId",
     "_transitionLock",
+    "_transitionRun",
+    "_endTransition",
     "_toggleBoundClass",
     "_normalizeStoreShorthands",
     "_htmlInitialQueue",

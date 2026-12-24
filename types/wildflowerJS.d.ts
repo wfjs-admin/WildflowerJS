@@ -2,7 +2,7 @@
  * WildflowerJS TypeScript Definitions
  * A lightweight reactive framework with no build step required
  *
- * @version 1.6.0
+ * @version 1.6.1
  * @license MIT
  *
  * The script-tag bundles assign `window.wildflower`. The ESM bundles export

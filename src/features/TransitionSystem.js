@@ -30,6 +30,8 @@ export const TransitionSystemMethods = {
         // _transitionTarget: the visibility state we're at or transitioning to
         // _transitionInProgress: whether a transition animation is running
         // _transitionLock: prevent re-entrant calls during hook execution
+        // _transitionRun: which transition is the element's current one; a
+        // step of any other does nothing
 
         // First render: initialize without animation
         if (element._transitionTarget === undefined) {
@@ -71,9 +73,10 @@ export const TransitionSystemMethods = {
         // Set new target BEFORE starting transition
         element._transitionTarget = isVisible;
         element._transitionInProgress = true;
+        element._transitionRun = {};
         // The elements this component has a transition under way on, for its
-        // teardown (_cancelTransitions); each leaves the set when its
-        // transition ends.
+        // teardown (_cancelTransitions); each leaves the set once the last
+        // hook of its transition has run.
         if (instance) (instance._transitionEls || (instance._transitionEls = new Set())).add(element);
 
         if (isVisible) {
@@ -87,7 +90,8 @@ export const TransitionSystemMethods = {
      * still pending is cancelled, so no hook runs for a component that is
      * gone, and each element it ran a transition on is left with no
      * transition class and no record of one. The next component to take the
-     * element shows or hides it as on a first render.
+     * element shows or hides it as on a first render, even when one of those
+     * hooks is what removed this component and is still running.
      * @param {Object} instance - Component instance
      * @private
      */
@@ -102,8 +106,8 @@ export const TransitionSystemMethods = {
             element._transitionRAF = element._transitionTimeout = null;
             const transitionName = this._getAttr(element, 'transition');
             if (transitionName) this._cleanupTransitionClasses(element, transitionName);
-            element._transitionTarget = undefined;
-            element._transitionInProgress = false;
+            element._transitionTarget = element._transitionRun = undefined;
+            element._transitionInProgress = element._transitionLock = false;
         }
     },
     /**
@@ -118,6 +122,7 @@ export const TransitionSystemMethods = {
     {
         const enterClass = `${transitionName}-enter`;
         const enterActiveClass = `${transitionName}-enter-active`;
+        const run = element._transitionRun;
 
         // Call JS hook: onBeforeEnter (check both instance.context and instance directly)
         const hookContext = instance?.context || instance;
@@ -130,7 +135,7 @@ export const TransitionSystemMethods = {
             }
             // The hook removed its own component: the transition was given
             // up there (_cancelTransitions), and nothing more is done.
-            if (element._transitionTarget !== true) return;
+            if (element._transitionRun !== run) return;
         }
 
         // For render mode, we need to insert the element first
@@ -150,6 +155,7 @@ export const TransitionSystemMethods = {
             // (cloneNode doesn't copy custom JS properties)
             element._transitionTarget = savedTransitionTarget;
             element._transitionInProgress = savedTransitionInProgress;
+            element._transitionRun = run;
             // The frame and the timer belong to the inserted element, so it
             // is the one the component keeps for its teardown.
             if (instance && instance._transitionEls) {
@@ -176,7 +182,7 @@ export const TransitionSystemMethods = {
             element._transitionRAF = null;
 
             // Check if transition was canceled
-            if (element._transitionTarget !== true) return;
+            if (element._transitionRun !== run) return;
 
             element.classList.add(enterActiveClass);
 
@@ -189,7 +195,7 @@ export const TransitionSystemMethods = {
                     element._transitionLock = false;
                 }
                 // Given up inside the hook: no timer, no onAfterEnter.
-                if (element._transitionTarget !== true) return;
+                if (element._transitionRun !== run) return;
             }
 
             // Step 5: Wait for transition to complete, then clean up
@@ -199,16 +205,15 @@ export const TransitionSystemMethods = {
                 element.classList.remove(enterActiveClass);
                 element._transitionTimeout = null;
                 element._transitionInProgress = false;
-                if (instance && instance._transitionEls) instance._transitionEls.delete(element);
 
                 // Call JS hook: onAfterEnter
-                if (hookContext?.onAfterEnter) {
-                    element._transitionLock = true;
-                    try {
+                try {
+                    if (hookContext?.onAfterEnter) {
+                        element._transitionLock = true;
                         hookContext.onAfterEnter.call(hookContext, element);
-                    } finally {
-                        element._transitionLock = false;
                     }
+                } finally {
+                    this._endTransition(element, instance);
                 }
             }, duration);
         });
@@ -225,6 +230,7 @@ export const TransitionSystemMethods = {
     {
         const leaveClass = `${transitionName}-leave`;
         const leaveActiveClass = `${transitionName}-leave-active`;
+        const run = element._transitionRun;
 
         // Call JS hook: onBeforeLeave (check both instance.context and instance directly)
         const hookContext = instance?.context || instance;
@@ -236,7 +242,7 @@ export const TransitionSystemMethods = {
                 element._transitionLock = false;
             }
             // The hook removed its own component: nothing more is done.
-            if (element._transitionTarget !== false) return;
+            if (element._transitionRun !== run) return;
         }
 
         // Step 1: Add leave class (captures current/initial state for leave)
@@ -250,7 +256,7 @@ export const TransitionSystemMethods = {
             element._transitionRAF = null;
 
             // Check if transition was canceled
-            if (element._transitionTarget !== false) return;
+            if (element._transitionRun !== run) return;
 
             element.classList.add(leaveActiveClass);
 
@@ -264,7 +270,7 @@ export const TransitionSystemMethods = {
                 }
                 // Given up inside the hook: no timer, no hiding, no
                 // onAfterLeave.
-                if (element._transitionTarget !== false) return;
+                if (element._transitionRun !== run) return;
             }
 
             // Step 4: Wait for transition to complete, then hide/remove
@@ -272,7 +278,6 @@ export const TransitionSystemMethods = {
             element._transitionTimeout = setTimeout(() => {
                 element._transitionTimeout = null;
                 element._transitionInProgress = false;
-                if (instance && instance._transitionEls) instance._transitionEls.delete(element);
 
                 // Hide FIRST (before removing classes) to prevent the
                 // element's base CSS from triggering a reverse transition
@@ -288,16 +293,26 @@ export const TransitionSystemMethods = {
                 }
 
                 // Call JS hook: onAfterLeave
-                if (hookContext?.onAfterLeave) {
-                    element._transitionLock = true;
-                    try {
+                try {
+                    if (hookContext?.onAfterLeave) {
+                        element._transitionLock = true;
                         hookContext.onAfterLeave.call(hookContext, element);
-                    } finally {
-                        element._transitionLock = false;
                     }
+                } finally {
+                    this._endTransition(element, instance);
                 }
             }, duration);
         });
+    },
+    /**
+     * A transition's last hook has run: its component no longer keeps the
+     * element for its teardown.
+     * @private
+     */
+    _endTransition(element, instance)
+    {
+        element._transitionLock = false;
+        if (instance && instance._transitionEls) instance._transitionEls.delete(element);
     },
     /**
      * Get the CSS transition duration for an element

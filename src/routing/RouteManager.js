@@ -1175,10 +1175,21 @@ export class RouteManager {
             if (moved && from) this._stepToCurrent();
         };
 
+        // An abort asked for while a guard was deciding ends the navigation
+        // before the guard's answer is acted on, before the address or the
+        // current route is written, as a guard that says no does.
+        const aborted = () => {
+            if (!this._navigationAborted) return false;
+            this._navigationAborted = false;
+            stay();
+            return true;
+        };
+
         // Run beforeLeave guard on current route (if any)
         if (from && from.matched && from.matched.beforeLeave) {
             try {
                 const leaveResult = await from.matched.beforeLeave({ to, from });
+                if (aborted()) return;
                 if (leaveResult === false) {
                     return stay();
                 }
@@ -1207,10 +1218,11 @@ export class RouteManager {
         }
 
         // Shared guard result processing: false blocks, string redirects.
-        // Returns true if navigation should stop (blocked or redirected).
+        // Returns true if navigation should stop (aborted, blocked or redirected).
         const processGuardResult = async (guardPromise, errorContext) => {
             try {
                 const result = await guardPromise;
+                if (aborted()) return true;
                 if (result === false) {
                     stay();
                     return true;
@@ -1249,14 +1261,8 @@ export class RouteManager {
             )) return;
         }
 
-        // An abort asked for while a guard was deciding ends the navigation
-        // here, before the address or the current route is written, as a
-        // guard that says no does. Nothing below this point awaits before
-        // the handlers run.
-        if (this._navigationAborted) {
-            this._navigationAborted = false;
-            return stay();
-        }
+        // Nothing below this point awaits before the handlers run.
+        if (aborted()) return;
 
         // Take the place of the entry the browser is on. For navigate() it
         // is the entry being left, and the number is already this._pos. For
