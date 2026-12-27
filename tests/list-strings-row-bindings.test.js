@@ -202,6 +202,34 @@ describe.skipIf(!hasFeature('lists'))('lists of plain values with other row bind
         expect(classes().every(Boolean)).toBe(true)
     })
 
+    for (const count of [9, 10, 300]) {
+        it(`${count} rows with a class from the component's own state`, async () => {
+            const words = (p, n = count) => Array.from({ length: n }, (_, i) => (i % 50 ? p + i : 0))
+            const { ctx } = await mount({ state: { tags: words('a'), open: true } }, () => list('<li data-bind-class="{ on: open }"><b data-bind="$item"></b></li>'))
+            const drawn = (tags, on) => {
+                expect(texts('b')).toEqual(tags.map(String))
+                expect(classes().filter(Boolean).length).toBe(on ? tags.length : 0)
+            }
+            drawn(words('a'), true)
+
+            ctx.open = false
+            await settle()
+            drawn(words('a'), false)
+
+            // As many again at the end, then other values, then only two.
+            ctx.open = true
+            ctx.tags.push(...words('b'))
+            await settle()
+            drawn([...words('a'), ...words('b')], true)
+            ctx.tags = words('c')
+            await settle()
+            drawn(words('c'), true)
+            ctx.tags = words('d', 2)
+            await settle()
+            drawn(words('d', 2), true)
+        })
+    }
+
     for (const name of ['$item', '$this']) {
         it(`a nested list bound with ${name} keeps its text when a store the outer row reads changes`, async () => {
             const { store } = await mount({

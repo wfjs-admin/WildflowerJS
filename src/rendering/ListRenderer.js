@@ -2800,6 +2800,13 @@ export const ListRendererMethods = {
                             _last: false
                         };
                     }
+                    // What each name the class expressions read is without a
+                    // row: a row that has no such field reads this.
+                    const copyVars = reusableMergedCtx && compiledMetadata._classCopyVars;
+                    const withoutRow = copyVars && copyVars.map((v) => reusableMergedCtx[v]);
+                    // One bit for each of those names that some row so far has.
+                    // Past 32 names bits are shared, which only repeats a write.
+                    let fromRow = 0;
 
                     // No style, attr, root model or root show binding reaches
                     // this path: a template with any of them never gets
@@ -2874,34 +2881,41 @@ export const ListRendererMethods = {
 
                         // Apply class bindings (skip call entirely when no evaluators)
                         if (classEvaluators.length > 0) {
-                            if (reusableMergedCtx) {
+                            let rowCtx = reusableMergedCtx;
+                            if (rowCtx) {
                                 // Copy item props into the reused class context from the
                                 // RAW target, not the proxy: Object.assign on a reactive
                                 // proxy pays ownKeys + per-key descriptor + get traps;
                                 // the raw object is a plain copy. Create-time apply isn't
                                 // dependency-tracking (the per-item effect wires reactivity
                                 // separately), so the copied values are identical.
-                                const rawT = sm._proxyTargets?.get(itemProxy) || itemProxy;
-                                const copyVars = compiledMetadata._classCopyVars;
+                                // A plain value has no fields to copy.
+                                const rawT = rowFields(sm._proxyTargets?.get(itemProxy) || itemProxy);
                                 if (copyVars) {
                                     // Targeted copy: only the props the class expressions
                                     // reference (O(class-expr vars) vs O(item width)). Vars
                                     // absent from the raw item are component-state (or list-
-                                    // context) and are skipped, keeping the pre-loaded value.
+                                    // context) and are skipped, unless an earlier row
+                                    // that has the field left its value there.
                                     for (let cvi = 0; cvi < copyVars.length; cvi++) {
                                         const v = copyVars[cvi];
-                                        if (v in rawT) reusableMergedCtx[v] = rawT[v];
+                                        if (v in rawT) {
+                                            rowCtx[v] = rawT[v];
+                                            fromRow |= 1 << cvi;
+                                        } else if (fromRow & (1 << cvi)) {
+                                            rowCtx[v] = withoutRow[cvi];
+                                        }
                                     }
                                 } else {
                                     // Full copy: a null class evaluator's fallback reads
                                     // Object.keys(mergedCtx), so it needs every item prop.
-                                    Object.assign(reusableMergedCtx, rawT);
+                                    rowCtx = { ...reusableMergedCtx, ...rawT };
                                 }
-                                reusableMergedCtx._index = i;
-                                reusableMergedCtx._first = i === 0;
-                                reusableMergedCtx._last = i === newArray.length - 1;
+                                rowCtx._index = i;
+                                rowCtx._first = i === 0;
+                                rowCtx._last = i === newArray.length - 1;
                             }
-                            self._applyClassBindingsToRow(row, itemProxy, i, newArray.length, classEvaluators, componentState, instance, context, reusableMergedCtx);
+                            self._applyClassBindingsToRow(row, itemProxy, i, newArray.length, classEvaluators, componentState, instance, context, rowCtx);
                         }
 
                         // Store binding data for context creation

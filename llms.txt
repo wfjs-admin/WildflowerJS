@@ -45,7 +45,7 @@ WildflowerJS was designed with a core philosophy: **trust the browser**. Instead
 ## Quick Start
 
 ```html
-<script src="https://unpkg.com/wildflowerjs@1.6.3/dist/wildflower.min.js"></script>
+<script src="https://unpkg.com/wildflowerjs@1.6.4/dist/wildflower.min.js"></script>
 
 <div data-component="counter">
     <p>Count: <span data-bind="count">0</span></p>
@@ -72,11 +72,11 @@ boundaries, and CSP-safe mode. Pick the smallest build whose features you need;
 |---|---|---|---|
 | nano | `wildflower.nano.min.js` | the baseline above — no `data-list`, no pools | 47 KB |
 | mini-pool | `wildflower.mini-pool.min.js` | pools (per-frame entities), still no `data-list` | 55 KB |
-| mini | `wildflower.mini.min.js` | `data-list` rendering (in place of pools) | 80 KB |
+| mini | `wildflower.mini.min.js` | `data-list` rendering (in place of pools) | 81 KB |
 | lite | `wildflower.lite.min.js` | lists and pools together | 86 KB |
 | core | `wildflower.min.js` | plugins, portals, transitions | 90 KB |
 | spa | `wildflower.spa.min.js` | routing | 95 KB |
-| full | `wildflower.full.min.js` | data-query, SSR | 112 KB |
+| full | `wildflower.full.min.js` | data-query, SSR | 113 KB |
 
 At runtime, `wildflower.tier` names the loaded build (`'nano'` … `'full'`) and
 `wildflower.features` (1.5.4+) says what it can do: `{ lists, pools, plugins,
@@ -154,7 +154,7 @@ Multi-file page (external app.js):
     <link rel="stylesheet" href="styles.css">
 
     <!-- All scripts in head with defer -->
-    <script defer src="https://unpkg.com/wildflowerjs@1.6.3/dist/wildflower.min.js"></script>
+    <script defer src="https://unpkg.com/wildflowerjs@1.6.4/dist/wildflower.min.js"></script>
     <script defer src="app.js"></script>
 </head>
 <body>
@@ -169,7 +169,7 @@ Single self-contained file (inline app code): no `defer` on the framework tag.
 
 ```html
 <!-- No defer: the inline registrations below need `wildflower` to exist already -->
-<script src="https://unpkg.com/wildflowerjs@1.6.3/dist/wildflower.min.js"></script>
+<script src="https://unpkg.com/wildflowerjs@1.6.4/dist/wildflower.min.js"></script>
 <script>
 wildflower.component('my-app', {
     state: { count: 0 }
@@ -2412,7 +2412,7 @@ The smallest working page, `index.html`:
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <script defer src="https://cdn.jsdelivr.net/npm/wildflowerjs@1.6.3/dist/wildflower.lite.dev.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/wildflowerjs@1.6.4/dist/wildflower.lite.dev.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/@wildflowerjs/kinetic@0.3/dist/kinetic.wf.js" data-preview></script>
     <script defer src="scenes.js"></script>
     <style>
