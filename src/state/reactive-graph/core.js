@@ -196,6 +196,7 @@ function track(source) {
     if (o.sources[i] === source) { o._depIndex = i + 1; return; }
     trimSourcesFrom(o, i);
   }
+  if (__FEATURE_LISTS__ && listFrame !== null && o === listFrame.observer && linkFramed(o, source)) return;
   const sIdx = o.sources.length;          // where source lands in observer.sources
   const oIdx = source.observers.length;   // where observer lands in source.observers
   o.sources.push(source);
@@ -213,18 +214,51 @@ function trimSourcesFrom(node, from) {
   const slots = node.sourceSlots;
   while (srcs.length > from) {
     const source = srcs.pop();
-    const sourceSlot = slots.pop();
-    const obs = source.observers;
-    const obsSlots = source.observerSlots;
-    const lastObs = obs.pop();
-    const lastSlot = obsSlots.pop();
-    if (sourceSlot < obs.length) {
-      // Move the popped tail into the hole and fix its back-pointer.
-      obs[sourceSlot] = lastObs;
-      obsSlots[sourceSlot] = lastSlot;
-      lastObs.sourceSlots[lastSlot] = sourceSlot;
-    }
+    dropObserver(source, slots.pop());
   }
+}
+
+// Swap-remove one observer of a source.
+function dropObserver(source, slot) {
+  const obs = source.observers;
+  const obsSlots = source.observerSlots;
+  const lastObs = obs.pop();
+  const lastSlot = obsSlots.pop();
+  if (slot < obs.length) {
+    // Move the popped tail into the hole and fix its back-pointer (a framed
+    // link has none).
+    obs[slot] = lastObs;
+    obsSlots[slot] = lastSlot;
+    if (lastSlot !== -1) lastObs.sourceSlots[lastSlot] = slot;
+  }
+}
+
+// Links a source to a list effect that read it under a frame. The effect never
+// retracks, so an ordinary edge to a leaf of a replaced object would keep that
+// leaf for as long as the list lives. A framed link to a plain value is on the
+// value's side alone: the leaf is held by the object it belongs to, and goes
+// with it. The effect cannot unlink itself when it is disposed, so each time a
+// source's observers double, the disposed ones are dropped. False for a
+// computed not linked yet, whose edge the pull phase needs both ways.
+const framedTo = new WeakMap(); // source with many observers -> { linked, sweepAt }
+function linkFramed(o, source) {
+  // Another observer that reads the source in between takes its _trackRun
+  // stamp, so a link is looked for: among a few by hand, among many in a set.
+  const obs = source.observers;
+  if (obs.length > 8) {
+    let many = framedTo.get(source);
+    if (!many) framedTo.set(source, many = { linked: new WeakSet(obs), sweepAt: 16 });
+    if (many.linked.has(o)) return true;
+    many.linked.add(o);
+    if (source.kind === SOURCE && obs.length >= many.sweepAt) {
+      for (let i = obs.length - 1; i >= 0; i--) if (obs[i].flags & F_DISPOSED) dropObserver(source, i);
+      many.sweepAt = Math.max(16, obs.length * 2);
+    }
+  } else if (obs.includes(o)) return true;
+  if (source.kind !== SOURCE) return false;
+  obs.push(o);
+  source.observerSlots.push(-1);
+  return true;
 }
 
 // Remove every source edge of `node` (dispose / full retrack).
@@ -261,7 +295,8 @@ function trackRead(target, key) {
 }
 
 // Run `fn` with `node` installed as the active observer and `frame` as the
-// read partition. Tracking is UN-suppressed for the duration: edges append to
+// read partition. Tracking is UN-suppressed for the duration: a plain value
+// links on its own side alone (linkFramed), and a computed's edge appends to
 // the node's existing source set (the reuse cursor sits at sources.length
 // between runs, and _trackRun dedupe spans the node's last __runId, so a dep
 // already linked by a previous frame apply links once). Designed for a STABLE
@@ -572,6 +607,7 @@ function runNode(node) {
   if (frozen) {
     suppressTracking = true;        // keep existing edges, do not retrack
   } else {
+    suppressTracking = false;       // a frozen effect may be what asked for this run
     node.__runId = ++RUN_ID;
     node._depIndex = 0;              // reuse cursor: re-link by diffing, not rebuild
     node.flags |= F_RUNNING;
@@ -1872,6 +1908,7 @@ function untrack(fn) {
 // ---------------------------------------------------------------------------
 
 function __nodeOf(getterOrDispose) { return getterOrDispose && getterOrDispose.__node; }
+function __nodeFor(target, key) { return nodeTableFor(target).get(target)?.get(key); }
 
 export {
   reactive,
@@ -1908,6 +1945,7 @@ export {
   F_PULL,
   // probes
   __nodeOf,
+  __nodeFor,
   // constants (for white-box tests)
   CLEAN,
   CHECK,

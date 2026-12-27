@@ -12,7 +12,7 @@
 import { getCSPSafeEvaluatorWithArgs } from '../core/CSPExpressionEvaluator.js';
 import { _EXPR_FOOTGUN_RE } from '../core/ExpressionEvaluator.js';
 import { applyAttrObj, applyStyleObj } from '../core/BindingWriters.js';
-import { wfError, WF_ERRORS, COMPUTED_EVAL } from '../core/wfUtils.js';
+import { wfError, WF_ERRORS, COMPUTED_EVAL, rowFields } from '../core/wfUtils.js';
 
 // WF-214 dedupe: one warning per (component name, computed name) per page life.
 // Dev-only storage; the emitting block below is __DEV__-gated, so production
@@ -384,7 +384,8 @@ export const ListExpressionMethods = {
         const usesListContext = uniqueVars.some(v => this._listContextVars.has(v));
 
         // Check if any variables are NOT in the item and NOT list context vars - these must come from component state
-        const needsComponentState = uniqueVars.some(v => !(v in item) && !this._listContextVars.has(v));
+        const fields = rowFields(item);
+        const needsComponentState = uniqueVars.some(v => !(v in fields) && !this._listContextVars.has(v));
 
         // Strategy 3: Expression with component state dependency or list context (detected dynamically)
         if (needsComponentState || usesListContext || expression.includes('state.')) {
@@ -1335,10 +1336,11 @@ export const ListExpressionMethods = {
                 evaluator = (item, componentState, listContext, component) => {
                     const itemComputeds = component?.stateManager?.computed;
                     const origs = component?.stateManager?._originalComputedFunctions;
+                    const fields = rowFields(item);
                     for (let i = 0; i < argsLength; i++) {
                         const v = uniqueVars[i];
                         if (v in listContext) args[i] = listContext[v];
-                        else if (v in item) args[i] = item[v];
+                        else if (v in fields) args[i] = fields[v];
                         else if (itemComputeds && itemComputeds[v] && origs && typeof origs.get(v) === 'function') {
                             try {
                                 args[i] = self._evaluateComputedInListContext(component, v, item, listContext._index, listContext);

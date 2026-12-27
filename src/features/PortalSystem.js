@@ -4,7 +4,7 @@
  * @module
  */
 
-import { pathResolver } from '../core/wfUtils.js';
+import { pathResolver, isFormDispatched } from '../core/wfUtils.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 import { applyModel } from '../core/BindingWriters.js';
 import {
@@ -768,16 +768,15 @@ export const PortalSystemMethods = {
         // or not (FormHandling._handleFormSubmit finds this form's component
         // through data-portaled-from). Binding it here as well ran it twice,
         // and a bare data-action="save", which parses as a click, ran on
-        // every click inside the form. So on a form the submit and the bare
-        // (click) actions are left to the dispatcher; its other actions
-        // (keydown:, ...) are bound below as before.
-        const isForm = actionEl.tagName === 'FORM';
+        // every click inside the form. So on a form the submit, the bare
+        // (click), and the submit-invalid actions are left to the dispatcher;
+        // its other actions (keydown:, ...) are bound below.
         // An outside action runs on clicks everywhere except its element: it
         // goes in the outside-click registry, not on the element.
         const outside = this._hasAttr(actionEl, 'event-outside');
 
         actionDefs.forEach(({ eventType, methodName, args: actionArgs }) => {
-            if (isForm && (eventType === 'submit' || eventType === 'click')) return;
+            if (isFormDispatched(actionEl, eventType)) return;
             // Skip if the action method doesn't exist
             if (!methodName || !getContextMethod(instance.context, methodName)) {
                 return;

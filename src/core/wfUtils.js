@@ -130,6 +130,23 @@ export function __wf_str(v) {
  */
 export const NO_ITEM = /*#__PURE__*/ Object.freeze(/*#__PURE__*/ Object.create({ toString() { return ''; } }));
 
+/**
+ * What a row's expression reads its item's fields from: the item, or the empty
+ * stand-in for a string, number or boolean, which has none (`in` throws on one).
+ */
+export function rowFields(item) {
+    return item !== null && typeof item === 'object' ? item : NO_ITEM;
+}
+
+/**
+ * What a list files a row under: its item (raw), so a write to the item finds
+ * the row. Several rows can show one plain value or be empty, and nothing
+ * writes to those, so such a row is filed under its element.
+ */
+export function rowId(raw, rowEl) {
+    return rowFields(raw) === NO_ITEM ? rowEl : raw;
+}
+
 // The framework's own in-place text writes to nodes in the page since the
 // document observer last ran. Each makes a characterData record, as another
 // library's morph does; the observer takes a batch with no more such records
@@ -172,6 +189,15 @@ export const HAS_MOVE_BEFORE = typeof Element !== 'undefined' && typeof Element.
  * rule for data-show and data-render, in a component and in a list row.
  */
 export const isNegatedPath = (s) => /^![\w$.:]+$/.test(s);
+
+/**
+ * Whether an action belongs to the submit dispatcher
+ * (FormHandling._handleFormSubmit) and is not bound or delegated anywhere
+ * else: a form's submit action, a bare name on a form (it parses as a click),
+ * and its action for a failed submit.
+ */
+export const isFormDispatched = (el, type) => el.tagName === 'FORM' &&
+    (type === 'submit' || type === 'click' || type === 'submit-invalid');
 
 /**
  * Whether a string is one or more ASCII digits: an array index as a state

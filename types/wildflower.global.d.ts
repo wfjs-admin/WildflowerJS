@@ -651,5 +651,10 @@ declare namespace WF {
     }
 }
 
+interface HTMLElementEventMap {
+    /** A form dispatches it when a submit fails validation. `errors` is by model path or rule name; `fields` are the failing inputs, in document order. */
+    'submit-invalid': CustomEvent<{ errors: Record<string, string>; fields: HTMLElement[] }>;
+}
+
 /** The framework, as loaded by the script tag. */
 declare const wildflower: WF.Api;

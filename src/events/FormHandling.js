@@ -15,6 +15,10 @@ import { parseExpression, getCSPSafeEvaluatorWithArgs, extractIdentifiers } from
 const _ruleAstCache = new Map();
 import { reactive as rgReactive, toRaw as rgToRaw } from '../state/reactive-graph/core.js';
 
+const ARIA_INVALID = 'aria-invalid';
+// Elements whose aria-invalid was set here, not by the app.
+const ariaInvalidSet = new WeakSet();
+
 /**
  * Methods to be mixed into WildflowerJS.prototype
  */
@@ -200,19 +204,23 @@ export const FormHandlingMethods = {
 
 /**
      * Resolve a model path to either a store or component state target
-     * Detects if the path starts with a registered store name
+     * Detects if the path starts with a registered store name. A name the
+     * component's own state declares is the component's, as in
+     * _updateModelValue.
      * @param {string} modelPath - The model path (e.g., "checkout.firstName" or "form.name")
+     * @param {Object} state - The component's state
      * @returns {{ isStore: boolean, target: Object, path: string, storeComponent?: Object }}
      * @private
      */
-    _resolveModelTarget(modelPath) {
+    _resolveModelTarget(modelPath, state) {
         if (!modelPath) return null;
 
         const firstDot = modelPath.indexOf('.');
         if (firstDot > 0) {
             const possibleStoreName = modelPath.slice(0, firstDot);
             // Check if this is a registered store name
-            const storeComponent = this.storeManager?.getStoreComponentByName(possibleStoreName);
+            const storeComponent = possibleStoreName in state ? null
+                : this.storeManager?.getStoreComponentByName(possibleStoreName);
             if (storeComponent) {
                 return {
                     isStore: true,
@@ -261,7 +269,8 @@ export const FormHandlingMethods = {
     /**
      * Which of a form's declared actions is its submit action: the one
      * declared for submit; else a bare name (data-action="save" parses as a
-     * click, and on a form it has always meant submit); else the first.
+     * click, and on a form it means submit); else the first, unless
+     * that is the action for a failed submit.
      * @param {Array} actions - _parseActions output
      * @returns {Object|null}
      * @private
@@ -274,7 +283,7 @@ export const FormHandlingMethods = {
             if (actions[i].eventType === 'submit') return actions[i];
             if (bare === null && actions[i].eventType === 'click') bare = actions[i];
         }
-        return bare || actions[0] || null;
+        return bare || actions.find(a => a.eventType !== 'submit-invalid') || null;
     },
     /**
      * Handle form submission events.
@@ -395,49 +404,49 @@ export const FormHandlingMethods = {
         if (slot) this._syncSlotFormToData(formElement, instance, slot);
         else this._syncFormToState(formElement, instance);
 
-        // Check if the form has validation and run it
-        if (this._hasAttr(formElement, 'validate-on'))
-        {
-            const triggers = this._getValidationTriggers(formElement);
-            if (triggers.has('submit'))
-            {
-                const isValid = this._validateForm(formElement, instance);
-                if (!isValid)
-                {
-                    // Keep the invalid submit from reaching anything else
-                    e.stopImmediatePropagation();
-                    return; // Stop here if validation fails
-                }
-            }
-        }
-
-        if (!actionAttr) return;
-
-        const action = this._submitActionOf(this._parseActions(actionAttr));
-        const methodName = action && action.methodName;
-        if (!methodName || !getContextMethod(instance.context, methodName)) return;
-
         if (slot)
         {
             detail = { item: instance.stateManager.getValue(slot.dataWithPath), path: slot.dataWithPath, slotContext: true };
         }
-        const args = action.args;
-        const hasArgs = !!(args && args.length > 0);
-        if (hasArgs)
+
+        const actions = actionAttr ? this._parseActions(actionAttr) : [];
+        const run = (event, action) =>
         {
-            if (detail === undefined) detail = {};
-            detail.args = args;
+            const methodName = action && action.methodName;
+            if (!methodName || !getContextMethod(instance.context, methodName)) return;
+
+            const args = action.args;
+            const hasArgs = !!(args && args.length > 0);
+            if (hasArgs)
+            {
+                if (detail === undefined) detail = {};
+                detail.args = args;
+            }
+
+            try
+            {
+                if (hasArgs) instance.context[methodName](event, formElement, detail, ...args);
+                else if (detail !== undefined) instance.context[methodName](event, formElement, detail);
+                else instance.context[methodName](event, formElement);
+            } catch (error)
+            {
+                this._handleError(`Error executing form action ${methodName}`, error, instance, { actionName: methodName, lifecycle: 'action' });
+            }
+        };
+
+        // Check if the form has validation and run it. A failed submit runs
+        // the form's submit-invalid actions from here too, so they reach the
+        // same component, with the same details, as its submit action.
+        if (this._hasAttr(formElement, 'validate-on') && this._getValidationTriggers(formElement).has('submit') &&
+            !this._validateForm(formElement, instance, (event) =>
+                actions.forEach(a => { if (a.eventType === 'submit-invalid') run(event, a); })))
+        {
+            // Keep the invalid submit from reaching anything else
+            e.stopImmediatePropagation();
+            return;
         }
 
-        try
-        {
-            if (hasArgs) instance.context[methodName](e, formElement, detail, ...args);
-            else if (detail !== undefined) instance.context[methodName](e, formElement, detail);
-            else instance.context[methodName](e, formElement);
-        } catch (error)
-        {
-            this._handleError(`Error executing form action ${methodName}`, error, instance, { actionName: methodName, lifecycle: 'action' });
-        }
+        run(e, this._submitActionOf(actions));
     },
     /**
      * Handle input change events for automatic state synchronization
@@ -724,7 +733,7 @@ export const FormHandlingMethods = {
             if (value === undefined) return; // Skip unchecked radios
 
             // Check if this is a store path (e.g., "checkout.firstName")
-            const modelTarget = this._resolveModelTarget(modelPath);
+            const modelTarget = this._resolveModelTarget(modelPath, instance.state);
             if (modelTarget && modelTarget.isStore) {
                 pathResolver.set(modelTarget.target, modelTarget.path, value);
             } else {
@@ -770,7 +779,7 @@ export const FormHandlingMethods = {
 
         // Update state with the new value (non-list context)
         // Check if this is a store path (e.g., "checkout.firstName")
-        const modelTarget = this._resolveModelTarget(modelPath);
+        const modelTarget = this._resolveModelTarget(modelPath, instance.state);
         if (modelTarget && modelTarget.isStore) {
             // Route to store state
             pathResolver.set(modelTarget.target, modelTarget.path, value);
@@ -953,11 +962,7 @@ export const FormHandlingMethods = {
                 {
                     if (validationErrors) validationErrors[field] = rule.message;
                     const input = formElement.querySelector(this._attrSelector('model', CSS.escape(field)));
-                    if (input && !input.classList.contains('invalid'))
-                    {
-                        input.classList.add('invalid');
-                        if (elementsToUpdate) elementsToUpdate.push(input);
-                    }
+                    if (input && this._markInput(input, true) && elementsToUpdate) elementsToUpdate.push(input);
                     const fieldErrorEl = formElement.querySelector(this._attrSelector('error-for', CSS.escape(field)));
                     if (fieldErrorEl && fieldErrorEl.textContent !== rule.message)
                     {
@@ -978,13 +983,14 @@ export const FormHandlingMethods = {
                 }
                 // A rule that just started passing must also release inputs
                 // and field messages the per-input pass did not touch on this
-                // run (blur path touches only the blurred input).
+                // run (blur path touches only the blurred input). A field
+                // another rule has just failed keeps its mark.
                 for (const field of rule.fields)
                 {
                     const input = formElement.querySelector(this._attrSelector('model', CSS.escape(field)));
-                    if (input && input.classList.contains('invalid') && input.validity && input.validity.valid && !this._validateInput(input))
+                    if (input && input.classList.contains('invalid') && !(validationErrors && field in validationErrors) && !this._validateInput(input))
                     {
-                        input.classList.remove('invalid');
+                        this._markInput(input, false);
                         const fieldErrorEl = formElement.querySelector(this._attrSelector('error-for', CSS.escape(field)));
                         if (fieldErrorEl && fieldErrorEl.textContent)
                         {
@@ -999,7 +1005,52 @@ export const FormHandlingMethods = {
         return anyFailed;
     },
 
-    _validateForm(formElement, instance)
+    /**
+     * Mark an input as failing or passing: the `invalid` class, and
+     * aria-invalid beside it.
+     *
+     * aria-invalid is the app's when the markup or a binding provides it: it
+     * is set only where there is none, and only one set here is removed.
+     * Radios carry it on their radiogroup, since ARIA does not support it on
+     * a radio. A custom element describes itself to assistive technology.
+     * @param {HTMLElement} input
+     * @param {boolean} invalid
+     * @returns {boolean} True when the class changed
+     * @private
+     */
+    _markInput(input, invalid)
+    {
+        const changed = input.classList.contains('invalid') !== invalid;
+        if (changed) input.classList.toggle('invalid', invalid);
+
+        const el = input.type === 'radio' ? input.closest('[role="radiogroup"]')
+            : input.tagName.includes('-') ? null : input;
+        if (el)
+        {
+            if (!invalid)
+            {
+                if (ariaInvalidSet.delete(el)) el.removeAttribute(ARIA_INVALID);
+            } else if (!el.hasAttribute(ARIA_INVALID) && !(this._getAttr(el, 'bind-attr') || '').includes(ARIA_INVALID))
+            {
+                el.setAttribute(ARIA_INVALID, 'true');
+                ariaInvalidSet.add(el);
+            }
+        }
+        return changed;
+    },
+
+    /**
+     * Validate a whole form for a submit: mark its inputs, write its messages
+     * and the component's state, and, when it fails, dispatch submit-invalid
+     * on the form. That event comes last, so its handler reads the result.
+     * @param {HTMLFormElement} formElement
+     * @param {Object} instance - The component instance
+     * @param {Function} onInvalid - Called with the submit-invalid event when
+     *     it reaches the form, before the form's other listeners
+     * @returns {boolean} True when the form is valid
+     * @private
+     */
+    _validateForm(formElement, instance, onInvalid)
     {
         if (!formElement || !instance) return true;
 
@@ -1025,12 +1076,7 @@ export const FormHandlingMethods = {
                 hasErrors = true;
                 validationErrors[modelPath] = error;
 
-                // Add error class to input
-                if (!input.classList.contains('invalid'))
-                {
-                    input.classList.add('invalid');
-                    elementsToUpdate.push(input);
-                }
+                if (this._markInput(input, true)) elementsToUpdate.push(input);
 
                 // Update error message element if it exists
                 const errorElement = formElement.querySelector(this._attrSelector('error-for', CSS.escape(modelPath)));
@@ -1045,12 +1091,7 @@ export const FormHandlingMethods = {
                 }
             } else
             {
-                // Remove error class
-                if (input.classList.contains('invalid'))
-                {
-                    input.classList.remove('invalid');
-                    elementsToUpdate.push(input);
-                }
+                if (this._markInput(input, false)) elementsToUpdate.push(input);
 
                 // Clear error message
                 const errorElement = formElement.querySelector(this._attrSelector('error-for', CSS.escape(modelPath)));
@@ -1074,6 +1115,23 @@ export const FormHandlingMethods = {
         if (this._storeFormValidity(instance, !hasErrors, validationErrors) && elementsToUpdate.length > 0)
         {
             this._scheduleRender();
+        }
+
+        if (hasErrors)
+        {
+            // Listening for this one dispatch only: a listener left on the
+            // form would run again at the next failed submit.
+            const listenerOptions = { capture: true, once: true };
+            formElement.addEventListener('submit-invalid', onInvalid, listenerOptions);
+            formElement.dispatchEvent(new CustomEvent('submit-invalid', {
+                bubbles: true,
+                cancelable: true,
+                detail: {
+                    errors: { ...validationErrors },
+                    fields: Array.from(inputElements).filter(input => input.classList.contains('invalid'))
+                }
+            }));
+            formElement.removeEventListener('submit-invalid', onInvalid, listenerOptions);
         }
 
         return !hasErrors;
@@ -1105,8 +1163,10 @@ export const FormHandlingMethods = {
     {
         // Use the browser's native Constraint Validation API
         // This covers required, type (email/url/number), min, max, step,
-        // minlength, maxlength, pattern, and any future HTML5 constraints
-        if (!input.validity.valid)
+        // minlength, maxlength, pattern, and any future HTML5 constraints.
+        // A custom element may have no validity; its data-validate rule
+        // below still applies.
+        if (input.validity && !input.validity.valid)
         {
             return input.validationMessage || 'This field is invalid';
         }
@@ -1209,25 +1269,27 @@ export const FormHandlingMethods = {
             if (!triggers.has('blur')) return;
         }
 
+        const modelSelector = this._attrSelector('model', CSS.escape(modelPath));
+        const error = this._validateInput(input);
+
+        // Radios share one value: choosing one settles the whole group. A
+        // group is the radios of one name, as it is to the browser: the same
+        // model path is a different question in each list row and component.
+        form.querySelectorAll(modelSelector).forEach(el =>
+        {
+            if (el === input || (input.type === 'radio' && input.name && el.name === input.name)) this._markInput(el, !!error);
+        });
+
         const errorEl = form.querySelector(this._attrSelector('error-for', CSS.escape(modelPath)));
-
         if (errorEl) {
-            const error = this._validateInput(input);
-
-            if (error) {
-                input.classList.add('invalid');
-                errorEl.textContent = error;
-                errorEl.style.display = '';
-            } else {
-                input.classList.remove('invalid');
-                errorEl.textContent = '';
-                errorEl.style.display = 'none';
-            }
+            errorEl.textContent = error || '';
+            errorEl.style.display = error ? '' : 'none';
         }
 
-        const componentElement = this._getComponentElement(form);
-        const componentId = componentElement && componentElement.dataset.componentId;
-        const instance = componentId ? this.componentInstances.get(componentId) : null;
+        // The form's component, found as a submit finds it: a portaled form,
+        // or one other code moved, is not inside it.
+        const owner = this._submitOwner(form);
+        const instance = owner && this.componentInstances.get(owner.id);
         if (!instance) return;
 
         // formValid is the validity of the whole form, read from every input
@@ -1238,7 +1300,7 @@ export const FormHandlingMethods = {
         const validationErrors = {};
         let valid = true;
         form.querySelectorAll(this._attrSelector('model')).forEach((el) => {
-            const message = el.validity && this._validateInput(el);
+            const message = this._validateInput(el);
             if (!message) return;
             valid = false;
             const path = this._getAttr(el, 'model');

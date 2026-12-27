@@ -26,7 +26,8 @@ const _reusableBindCtx = {
     itemIndex: 0,
     listLength: 0,
     listContext: null,
-    propsData: null
+    propsData: null,
+    textPainted: false
 };
 
 // Dev-only members, spread into ListItemBindingMethods under __DEV__ (absent
@@ -172,6 +173,7 @@ export const ListItemBindingMethods = {
         ctx.listLength = liveLength !== undefined ? liveLength : (listContext?.data?.length || 0);
         ctx.listContext = listContext;
         ctx.propsData = componentInstance?._propsData;
+        ctx.textPainted = itemEl._textPainted === true;
 
         // Paint text/html/model/show via the applier program (S3): one engine
         // pass over the compiled record list. This is FILTER_ALL — every
@@ -216,18 +218,20 @@ export const ListItemBindingMethods = {
                 let value;
                 // Fast path for simple property bindings; fall back to full
                 // resolution when item[path] is undefined (may be an implicit
-                // computed named on the component, not the item).
+                // computed named on the component, not the item). A field the
+                // item lacks leaves what the element came with (a server's
+                // text), and clears what an earlier paint put there.
                 if (spec.isSimplePath) {
                     value = item[spec.path];
                     if (value === undefined) {
                         value = this._resolveCompiledBinding(spec, item, ctx);
-                        if (value === undefined) continue;
+                        if (value === undefined && !ctx.textPainted && !listBoundElements.has(el)) continue;
                     }
                 } else {
                     value = this._resolveCompiledBinding(spec, item, ctx);
                     if (value === undefined && !spec.isExpression && !spec.isComputed &&
                         !spec.isListContextVar && !spec.isPropsPath && !spec.isLengthProperty &&
-                        spec.path && item && typeof item === 'object') {
+                        spec.path && item && typeof item === 'object' && !ctx.textPainted && !listBoundElements.has(el)) {
                         continue;
                     }
                 }
@@ -376,7 +380,7 @@ export const ListItemBindingMethods = {
                     value = item[spec.path];
                     if (value === undefined) {
                         value = this._resolveCompiledBinding(spec, item, ctx);
-                        if (value === undefined) continue;
+                        if (value === undefined && !listBoundElements.has(el)) continue;
                     }
                 } else {
                     value = this._resolveCompiledBinding(spec, item, ctx);
@@ -957,8 +961,9 @@ export const ListItemBindingMethods = {
     _refreshListItemExternalBindings(itemEl, item, itemIndex, listContext) {
         if (!itemEl) return;
 
-        // Helper to detect external dependencies: both external() and $store.path shorthand
-        const hasExternalRef = (expr) => expr.includes('external(') || /\$[a-zA-Z]/.test(expr);
+        // Helper to detect external dependencies: both external() and $store.path shorthand.
+        // $item and $this name the row's own value, not a store.
+        const hasExternalRef = (expr) => expr.includes('external(') || /\$(?!(?:item|this)\b)[a-zA-Z]/.test(expr);
 
         // Check for nested lists and filter them out to prevent cross-contamination
         const hasNestedLists = itemEl.querySelector(this._attrSelector('list')) !== null;

@@ -7,7 +7,7 @@
 // Import CSP-safe evaluation functions
 import { getCSPSafeMergedContextEvaluator, getCSPSafeEvaluatorWithArgs } from '../core/CSPExpressionEvaluator.js';
 import { _EXPR_FOOTGUN_RE } from '../core/ExpressionEvaluator.js';
-import { WF_ERRORS, wfError, isNegatedPath } from '../core/wfUtils.js';
+import { WF_ERRORS, wfError, isNegatedPath, isFormDispatched } from '../core/wfUtils.js';
 import { slotDataCache } from '../core/DomMetadata.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 import { applyShow, applyText, applyModel } from '../core/BindingWriters.js';
@@ -757,19 +757,50 @@ export const TemplateSystemMethods = {
     _processSlotActions(instance, rootElement, dataValue, slotContext) {
         const actionElements = this._collectSlotElements(rootElement, 'action');
 
+        const bind = (el, eventType, actionMethod, args) => {
+            const handler = (event) => {
+                // Provide details similar to list item actions
+                const details = {
+                    item: dataValue,
+                    path: slotContext.dataWithPath,
+                    slotContext: true
+                };
+                if (args && args.length) {
+                    details.args = args;
+                    actionMethod.call(instance.context, event, el, details, ...args);
+                } else actionMethod.call(instance.context, event, el, details);
+            };
+            el.addEventListener(eventType, handler);
+
+            // Track for cleanup
+            slotContext.bindings.push({
+                type: 'action',
+                element: el,
+                eventType,
+                handler
+            });
+        };
+
         for (const el of actionElements) {
             const actionName = this._getAttr(el, 'action');
             if (!actionName) continue;
 
             // A form's submit is dispatched in one place for every form
-            // (FormHandling._handleFormSubmit), with this slot's details. A
-            // listener here as well ran the handler twice.
+            // (FormHandling._handleFormSubmit), with this slot's details; a
+            // listener here as well would run the handler twice. Its other
+            // actions are bound here.
             if (el.tagName === 'FORM') {
+                const actions = this._parseActions(actionName);
                 if (__DEV__) {
-                    const submitAction = this._submitActionOf(this._parseActions(actionName));
+                    const submitAction = this._submitActionOf(actions);
                     if (submitAction && !getContextMethod(instance.context, submitAction.methodName)) {
                         wfError(WF_ERRORS.BINDING_VALIDATION, { warn: true, context: `Action '${submitAction.methodName}' not found on component '${instance.name}'` });
                     }
+                }
+                for (const { eventType, methodName, args } of actions) {
+                    if (isFormDispatched(el, eventType)) continue;
+                    const method = getContextMethod(instance.context, methodName);
+                    if (method) bind(el, eventType, method, args);
                 }
                 continue;
             }
@@ -781,31 +812,7 @@ export const TemplateSystemMethods = {
                 continue;
             }
 
-            // Determine event type
-            const eventType = this._getActionEventType(el);
-
-            // Create action handler with slot context
-            const handler = (event) => {
-                // Provide details similar to list item actions
-                const details = {
-                    item: dataValue,
-                    path: slotContext.dataWithPath,
-                    slotContext: true
-                };
-
-                actionMethod.call(instance.context, event, el, details);
-            };
-
-            // Add event listener
-            el.addEventListener(eventType, handler);
-
-            // Track for cleanup
-            slotContext.bindings.push({
-                type: 'action',
-                element: el,
-                eventType,
-                handler
-            });
+            bind(el, this._getActionEventType(el), actionMethod);
         }
     },
 

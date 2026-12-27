@@ -1,4 +1,4 @@
-import { WF_ERRORS, wfError } from '../core/wfUtils.js';
+import { WF_ERRORS, wfError, isFormDispatched } from '../core/wfUtils.js';
 import { boundActionsCache } from '../core/DomMetadata.js';
 import { getContextMethod } from './ContextProxy.js';
 import { applyClass } from '../core/BindingWriters.js';
@@ -485,12 +485,11 @@ class RenderRecord
         const actionAttr = _cmGetAttr(el, 'action');
         const actionDefs = wildflower._parseActions(actionAttr);
 
-        // A form's data-action is its SUBMIT handler, and the form-handling
-        // path binds it that way (with validation and state sync attached).
-        // Binding it here as well would attach the default click event, so
-        // every click inside a form re-inserted by data-render would fire the
-        // submit handler.
-        if (el.tagName === 'FORM') return;
+        // A form's submit and submit-invalid actions, and a bare name, which
+        // parses as a click, are the submit dispatcher's
+        // (FormHandling._handleFormSubmit). Bound here as well, a bare name
+        // would run on every click inside a form re-inserted by data-render.
+        // Its other actions are bound below.
 
         // An outside action runs on clicks everywhere EXCEPT its element, so
         // a listener on the element is the wrong thing: it goes in the
@@ -507,6 +506,7 @@ class RenderRecord
         }
 
         for (const {methodName, eventType, args} of actionDefs) {
+            if (isFormDispatched(el, eventType)) continue;
             if (methodName && getContextMethod(instance.context, methodName)) {
                 if (outside) {
                     wildflower._setupOutsideClickHandler(el, instance, methodName, outsideRow);

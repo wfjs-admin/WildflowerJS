@@ -5,7 +5,7 @@
  */
 
 import { actionBoundElements, keyModifiersCache, boundActionsCache, storedTemplateCache, storedTemplatesCache } from '../core/DomMetadata.js';
-import { pathResolver, WF_ERRORS, wfError, isNegatedPath, stubReplayedEvents } from '../core/wfUtils.js';
+import { pathResolver, WF_ERRORS, wfError, isNegatedPath, isFormDispatched, stubReplayedEvents } from '../core/wfUtils.js';
 import { applyShow } from '../core/BindingWriters.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 
@@ -150,23 +150,18 @@ const _eventCore = {
                 return;
             }
 
-            if (el.tagName === 'FORM')
-            {
-                // A form's submit is dispatched in one place for every form
-                // (FormHandling._handleFormSubmit, a capture listener on the
-                // document). Nothing is bound here: a listener per form, added
-                // again on every re-bind, ran the handler a second time, and
-                // the record it made replaced the form's other actions. The
-                // return also keeps a bare data-action="save" on a form from
-                // being bound as a click.
-                //
-                // What IS left on the form is which component bound it. Code
-                // outside the framework can move a form out of its component
-                // afterwards (a dialog library appending to <body>); the
-                // dispatcher then has nothing in the DOM to find the owner by.
-                el._wfFormOwner = instance.id;
-                return;
-            }
+            // A form's submit is dispatched in one place for every form
+            // (FormHandling._handleFormSubmit, a capture listener on the
+            // document), and its submit-invalid action with it, so neither
+            // these nor a bare data-action="save", which parses as a click,
+            // is bound here. Its other actions (reset:, keydown:) are bound
+            // below as they are on any element.
+            //
+            // The form also keeps which component bound it. Code outside the
+            // framework can move a form out of its component afterwards (a
+            // dialog library appending to <body>); the dispatcher then has
+            // nothing in the DOM to find the owner by.
+            if (el.tagName === 'FORM') el._wfFormOwner = instance.id;
 
             // An action in a list row belongs to the list: its listener
             // dispatches it, with the row, for every event type the row
@@ -203,6 +198,8 @@ const _eventCore = {
 
             actionDefs.forEach(({eventType, methodName, args: actionArgs}) =>
             {
+                if (isFormDispatched(el, eventType)) return;
+
                 // Skip if the action method doesn't exist in the context
                 if (!methodName || !getContextMethod(context, methodName))
                 {
@@ -232,7 +229,7 @@ const _eventCore = {
 
                 // If we have a context, store options. `bound` says this
                 // record has a listener of its own, which applies once /
-                // debounce / throttle; the dispatcher leaves those to it.
+                // throttle; the dispatcher leaves those to it.
                 if (actionContext)
                 {
                     actionContext.data.options = actionConfig;
@@ -259,13 +256,12 @@ const _eventCore = {
                     this._setupOutsideClickHandler(el, instance, methodName);
                     return; // Skip regular event binding for outside handlers
                 }
-                // Apply debounce or throttle. One wrapper per element and
-                // action, never shared: a wrapper cached by component, method
-                // and event type made a second element with the same action
-                // run the FIRST element's handler, with the first element and
-                // its arguments. (The duplicate-binding guard below already
-                // keeps an element from being wrapped twice.)
-                const handler = this._getHandlerWithLimits(baseHandler, actionConfig);
+                // One throttle per element and action, never shared, so two
+                // elements with the same action each run as themselves. (The
+                // duplicate-binding guard below keeps an element from being
+                // wrapped twice.) The dispatcher applies the debounce.
+                const handler = actionConfig.throttle > 0
+                    ? this._throttle(baseHandler, actionConfig.throttle) : baseHandler;
 
                 // GUARD: Prevent duplicate event binding
                 // Track bound actions per element to avoid adding duplicate listeners
@@ -456,42 +452,51 @@ const _eventCore = {
             return; // Skip if event bubbled from a child element
         }
 
-        // Check data-event-if condition
-        if (options.condition) {
+        // A debounced action outside a list row. What concerns the event
+        // happens now, since after the wait it is too late to prevent or stop
+        // it; what concerns the state waits, so the condition is asked again
+        // when the call is due. The call is made also when the element has
+        // left the page meanwhile: a save of what was typed into a panel that
+        // has closed still runs. (A row's action is about its row, and goes
+        // with it.)
+        const late = options.debounce > 0
+            && (data.bound || !__FEATURE_LISTS__ || !this._findListItemAncestor(element));
+
+        // data-event-if: undefined when it failed, which is reported
+        const conditionMet = () => {
+            if (!options.condition) return true;
             try {
-                const conditionMet = !!this.evaluateExpression(options.condition, componentInstance.state, {
+                return !!this.evaluateExpression(options.condition, componentInstance.state, {
                     stateManager: componentInstance.stateManager,
                     cacheKey: 'event-if'
                 });
-                if (!conditionMet) {
-                    return; // Skip execution if condition not met
-                }
             } catch (error) {
                 this._handleError(`Error evaluating condition: ${options.condition}`, error, componentInstance);
-                return;
             }
-        }
+        };
+        const met = conditionMet();
+        if (met === undefined || (!met && !late)) return;
 
-        if (options.stopPropagation) {
+        if (met && options.stopPropagation) {
             event.stopPropagation();
         }
 
-        if (options.preventDefault) {
+        if (met && options.preventDefault) {
             event.preventDefault();
         }
 
         // A record the component's binder made has its own listener, and that
-        // listener applies once / debounce / throttle. (The delay is applied
-        // at the call.)
-        if (data.bound) {
+        // listener applies once / throttle. (The delay is applied at the
+        // call.)
+        if (data.bound && !late) {
             this._runAction(actionContext, methodName, actionArgs, event, options);
             return;
         }
 
         // Every other record is reached through a listener it shares (a
-        // list's, or one bound without modifiers), so the same three are
-        // applied here, per element and action.
-        if (__DEV__ && options.capture && !data._captureWarned) {
+        // list's, or one bound without modifiers), so the same are applied
+        // here, per element and action. The debounce is applied here for all.
+        if (__DEV__ && options.capture && !data.bound && !data._captureWarned) {
             data._captureWarned = true;
             wfError(WF_ERRORS.ROW_ACTION_CAPTURE, { warn: true, context: `data-action="${methodName}" in component '${componentInstance.name}'` });
         }
@@ -499,7 +504,7 @@ const _eventCore = {
 
         // The event is this action's from here on, also when the call is
         // deferred: an action further out must not run for it meanwhile.
-        event._wfHandled = true;
+        if (met) event._wfHandled = true;
 
         if (options.throttle > 0) {
             const now = Date.now();
@@ -515,7 +520,8 @@ const _eventCore = {
             const id = setTimeout(() => {
                 if (timers[key] === id) timers[key] = 0;
                 // The component may be gone by now, or the element (a removed row).
-                if (!this.componentInstances.has(componentInstance.id) || !element.isConnected) return;
+                if (!this.componentInstances.has(componentInstance.id)) return;
+                if (late ? !conditionMet() : !element.isConnected) return;
                 if (options.once) {
                     // Two events inside the wait each scheduled a call; the
                     // first one to run is the one.
@@ -1514,7 +1520,9 @@ export const ListEventDelegationMethods = {
                 }
                 : (event) => {
                     this._dispatchDelegatedListEvent(event, listElement, instance, listContext, path,
-                        (actionEl, evt, meta) => this._resolveGenericDispatchType(actionEl, evt, type, meta));
+                        (actionEl, evt, meta) => isFormDispatched(actionEl, type)
+                            ? null
+                            : this._resolveGenericDispatchType(actionEl, evt, type, meta));
                 });
             // An event that does not bubble never reaches the listener above.
             // For any type not known to bubble, catch it on the way down
@@ -2500,7 +2508,10 @@ const _eventTail = {
         // Support both data-event-* and data-wf-event-* prefixes
         const config = {
             stopPropagation: this._hasAttr(element, 'event-stop'),
-            preventDefault: this._hasAttr(element, 'event-prevent'),
+            // On a form it is about the submit, which the submit dispatcher
+            // always prevents. Applied to the form's other actions it would
+            // block typing (keydown:) and the reset itself (reset:).
+            preventDefault: element.tagName !== 'FORM' && this._hasAttr(element, 'event-prevent'),
             once: this._hasAttr(element, 'event-once'),
             capture: this._hasAttr(element, 'event-capture'),
             passive: this._hasAttr(element, 'event-passive'),

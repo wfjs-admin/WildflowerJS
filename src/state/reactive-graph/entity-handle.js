@@ -1187,6 +1187,15 @@ class EntityHandle {
     return mRunInListFrame(node, frame, fn);
   }
 
+  // A computed of no name: a function that returns what `fn` last returned and
+  // links its reader to it. Whoever makes one calls its dispose.
+  trackedValue(fn) {
+    if (!__FEATURE_LISTS__) return fn;
+    const get = mComputed(fn);
+    get.dispose = () => mDisposeComputed(get);
+    return get;
+  }
+
   // Clear a directWriter stamped via stampDirectWriter (same-key replace: the
   // old item's leaf must stop writing the reused row). Mirrors clearListSink.
   clearDirectWriter(itemProxy, key) {

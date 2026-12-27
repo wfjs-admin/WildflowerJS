@@ -664,7 +664,13 @@ export const SSRListMethods = {
                                         bindingEl.value = strValue;
                                     }
                                 } else {
-                                    if (bindingEl.textContent !== strValue && !this._shouldPreventContentUpdate(bindingEl, strValue)) {
+                                    // The content hook refuses every blank in a server row. One
+                                    // the item holds ('' or null) is written, on an element that
+                                    // is this row's own: not a nested list's, nor a child
+                                    // component's.
+                                    const emptied = strValue === '' && value !== undefined
+                                        && bindingEl.parentElement.closest(this._attrSelector('list') + ',' + this._attrSelector('component')) === element;
+                                    if (bindingEl.textContent !== strValue && (emptied || !this._shouldPreventContentUpdate(bindingEl, strValue))) {
                                         bindingEl.textContent = strValue;
                                     }
                                 }

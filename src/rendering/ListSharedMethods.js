@@ -9,7 +9,7 @@
  */
 
 import { ssrAdoptedElements } from '../core/DomMetadata.js';
-import { BULK_UNSERVED_ATTR } from '../core/wfUtils.js';
+import { BULK_UNSERVED_ATTR, rowFields } from '../core/wfUtils.js';
 import { ListContextMethods } from '../core/FrameworkInit.js';
 
 /**
@@ -64,10 +64,11 @@ export const ListSharedMethods = {
             // context. Route both forms through _evaluateComputedInListContext
             // so `this.X` resolves to item state.
             const origComputeds = componentInstance?.stateManager?._originalComputedFunctions;
+            const fields = rowFields(item);
             for (let v = 0; v < vars.length; v++) {
                 const varName = vars[v];
-                if (varName in item) {
-                    args[v] = item[varName];
+                if (varName in fields) {
+                    args[v] = fields[varName];
                     continue;
                 }
                 if (origComputeds) {

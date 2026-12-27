@@ -7,6 +7,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.6.3] - 2026-12-26
+
+### Added
+- [A form dispatches `submit-invalid` when a submit fails validation](https://www.wildflowerjs.com/changelog.html#submit-invalid)
+- [Validation sets `aria-invalid` on a failing input, so a screen reader announces it as invalid](https://www.wildflowerjs.com/changelog.html#aria-invalid)
+
+### Fixed
+- [List rows also update on a change inside an object or array in component state, such as `picked.push(id)`](https://www.wildflowerjs.com/changelog.html#row-bindings-follow)
+- [In a list of strings or numbers, a row's class, style, and attribute bindings can read a store or the component's state](https://www.wildflowerjs.com/changelog.html#plain-value-rows)
+- [A row clears the text of a field that its new item does not have](https://www.wildflowerjs.com/changelog.html#row-field-cleared)
+- [In a `data-template-key` list, an item replaced under the same key uses its own template's bindings](https://www.wildflowerjs.com/changelog.html#template-key-item-replaced)
+- [Focus stays in the row being typed in when rows are added or removed above it](https://www.wildflowerjs.com/changelog.html#row-focus-stays)
+- [A list whose rows read nested objects releases the objects that are replaced](https://www.wildflowerjs.com/changelog.html#list-replaced-objects-memory)
+- [A form can run actions for other events, such as `reset:clear`, beside its submit action](https://www.wildflowerjs.com/changelog.html#form-other-actions)
+- [Validation on blur and change updates the error marking of every field it checks](https://www.wildflowerjs.com/changelog.html#validation-marks)
+- [A form validates and submits when it contains a custom element with `data-model` and no `validity` property](https://www.wildflowerjs.com/changelog.html#validation-custom-element)
+- [Submitting a form writes to the component's field when a store has the same name](https://www.wildflowerjs.com/changelog.html#form-submit-shared-name)
+- [`data-event-prevent` and `data-event-stop` take effect at once on a debounced action](https://www.wildflowerjs.com/changelog.html#debounced-action-timing)
+
+
 ## [1.6.2] - 2026-12-24
 
 ### Added

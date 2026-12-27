@@ -2,7 +2,7 @@
  * WildflowerJS TypeScript Definitions
  * A lightweight reactive framework with no build step required
  *
- * @version 1.6.2
+ * @version 1.6.3
  * @license MIT
  *
  * The script-tag bundles assign `window.wildflower`. The ESM bundles export
@@ -1825,7 +1825,19 @@ export class WildflowerJS {
 // GLOBAL AUGMENTATION
 // =============================================================================
 
+/** `event.detail` of the `submit-invalid` event a form dispatches when a submit fails validation. */
+export interface SubmitInvalidDetail {
+  /** Messages by model path or rule name, as in `validationErrors`. */
+  errors: Record<string, string>;
+  /** The failing inputs, in document order. */
+  fields: HTMLElement[];
+}
+
 declare global {
+  interface HTMLElementEventMap {
+    'submit-invalid': CustomEvent<SubmitInvalidDetail>;
+  }
+
   interface Window {
     /** Global WildflowerJS class */
     WildflowerJS: typeof WildflowerJS;

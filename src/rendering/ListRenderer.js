@@ -83,9 +83,126 @@ import { DIRECT_WRITERS } from '../state/bindingConstants.js';
 import { applyAttrObj, applyAttrValue, applyStyleProp, applyStyleObj, applyClass, reapplySelectValue } from '../core/BindingWriters.js';
 import { WF_ERRORS, wfError, isDigits } from '../core/wfUtils.js';
 import { getContextMethod } from '../state/ContextProxy.js';
-import { __wf_str, __wf_txt, HAS_MOVE_BEFORE, wfYield, listTemplateId, NO_ITEM } from '../core/wfUtils.js';
+import { __wf_str, __wf_txt, HAS_MOVE_BEFORE, wfYield, listTemplateId, NO_ITEM, rowFields, rowId } from '../core/wfUtils.js';
 import { getRowCompileMode, getTextEmitters, applyRowText, shadowCompareRow,
     createListSinkDispatcher, applyRowTextUpdate, applyRowTextByPath, getPureTextSpec } from './RowCompiler.js';
+
+/**
+ * How a row's class bindings read one value of the component's state: 0 not at
+ * all, 1 freely, 2 only compared with the row's key (id === selected). A value
+ * of the last kind decides the classes of the rows whose keys it held and
+ * holds, and of no others. Whatever the tests here do not recognize is a 1.
+ */
+const classUseOf = (evaluators, name, key) => {
+    const [n, k] = [name, key].map(s => s.replace(/\W/g, '\\$&'));
+    const read = new RegExp(`(^|[^\\w$])${n}(?![\\w$])`);
+    // The comparison stands alone: between brackets, commas, or operators that
+    // bind less tightly than it does.
+    const compared = new RegExp(`(^|[(,:?&|[{])\\s*(${k}\\s*[!=]==?\\s*${n}|${n}\\s*[!=]==?\\s*${k})\\s*(?=$|[),}\\]&|:]|\\?(?!\\.))`, 'g');
+    let use = 0;
+    for (const { expression } of evaluators) {
+        // Text in quotes and the names of an object's keys read nothing.
+        const code = expression
+            .replace(/'(\\.|[^'\\])*'|"(\\.|[^"\\])*"/g, "''")
+            .replace(/([{,]\s*)[\w$]+\s*:/g, '$1:');
+        if (read.test(code)) {
+            if (read.test(code.replace(compared, '$1'))) return 1;
+            use = 2;
+        }
+    }
+    return use;
+};
+
+/**
+ * The names and dotted paths a row template reads (`ui.sel`, `picked.includes`,
+ * `flags[`), split at the dots, from its class bindings or from all the others.
+ * `inner` is set for one that is looked into by key: the field read of what is
+ * found there (`open` for `flags[id].open`), or '' when that is not plain to
+ * see. Cached on the metadata, whose _deps are computed.
+ */
+const rowChains = (metadata, ofClasses) => {
+    const slot = ofClasses ? '_classChains' : '_otherChains';
+    if (metadata[slot]) return metadata[slot];
+    const chains = new Map();
+    const add = (d) => {
+        if (!d) return;
+        const code = d.kind === 'expr' ? d.code : d.kind === 'path' ? d.reads[0] : null;
+        if (!code) return;
+        for (const c of code.replace(/'(\\.|[^'\\])*'|"(\\.|[^"\\])*"/g, "''")
+            .matchAll(/\.?[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*(?:(?:\?\.)?(\[)(?:(?=[^\]]*\]\??\.([A-Za-z_$][\w$]*))|))?/g)) {
+            if (c[0][0] === '.') continue;
+            const inner = c[1] && (c[2] || '');
+            const key = c[0] + inner;
+            chains.set(key, { key, parts: c[0].match(/[\w$]+/g), inner });
+        }
+    };
+    for (const list of (ofClasses ? [metadata.classBindings]
+        : [metadata.bindings, metadata.styleBindings, metadata.attrBindings, metadata.shows, metadata.htmlBindings, metadata.renders])) {
+        for (const b of list || []) add(b._deps);
+    }
+    for (const d of metadata.rootBindings?._deps || []) {
+        if ((d.field === 'bindClassExpr') === ofClasses) add(d);
+    }
+    return (metadata[slot] = [...chains.values()]);
+};
+
+/**
+ * A tracked value that is a new one whenever something a chain reaches in
+ * component state changes: the value at a path, and every entry of the object
+ * or array the path ends at or calls a method of; when it is looked into by
+ * key, the field read of each entry too. What lies further in is followed once
+ * a row's own evaluation reads it. Each run subscribes afresh, so an object
+ * the state no longer holds is let go.
+ */
+const followChain = (sm, state, { parts, inner }) => sm.trackedValue(() => {
+    let value = state;
+    for (const part of parts) {
+        const next = value === null || value === undefined ? undefined : readField(value, part);
+        if (typeof next === 'function') break;
+        value = next;
+    }
+    return { entries: followEntries(sm, value, inner) };
+});
+// Lists of one component that read the same chain, such as a list in each row
+// of another, share its tracked value: component instance -> chain key -> value.
+// The last list to let go of one disposes it.
+const sharedChains = new WeakMap();
+const holdChain = (sm, instance, chain) => {
+    let shared = sharedChains.get(instance);
+    if (!shared) sharedChains.set(instance, shared = new Map());
+    let inside = shared.get(chain.key);
+    if (!inside) {
+        shared.set(chain.key, inside = followChain(sm, instance.state, chain));
+        inside.holders = 0;
+    }
+    inside.holders++;
+    return inside;
+};
+const releaseChain = (instance, key, inside) => {
+    if (--inside.holders) return;
+    inside.dispose();
+    sharedChains.get(instance).delete(key);
+};
+const readField = (object, name) => {
+    // The row's expression may guard a getter that throws; here it is bare.
+    try { return object[name]; } catch (e) { /* what it read is tracked */ }
+};
+const followEntries = (sm, value, inner) => {
+    let entries = 0;
+    // Only a reactive object has entries to subscribe to.
+    if (!value || typeof value !== 'object' || sm.toRaw(value) === value) return entries;
+    for (const key of Object.keys(value)) {
+        // Asking for a key subscribes to it without making a proxy of what it
+        // holds. The bundler drops a question whose answer is not used.
+        if (key in value) entries++;
+        if (inner === undefined) continue;
+        const entry = readField(value, key);
+        // One field, unless it is a method that reads the entry's own entries.
+        if (inner && entry && typeof entry === 'object' && typeof readField(entry, inner) !== 'function') continue;
+        entries += followEntries(sm, entry);
+    }
+    return entries;
+};
 
 // Shared text directWriter. The target element lives on the graph node
 // (node.dwEl, set at stamp time) and the field name is node.key, so this single
@@ -1447,6 +1564,17 @@ export const ListRendererMethods = {
         // (component state, stores, computed internals) onto the ONE stable
         // per-list effect. Class-only component vars stay filtered to the
         // component refresh effect (the O(2) selection partition) either way.
+        // What the list follows inside component state: one tracked value for
+        // each chain its rows read, whatever their number.
+        const followed = new Map();
+        const follow = (chain) => {
+            let inside = followed.get(chain.key);
+            if (!inside) followed.set(chain.key, inside = holdChain(sm, instance, chain));
+            return inside;
+        };
+        // The chains that start at component state and not at the item.
+        const inState = ({ parts: [root] }, item) => !!instance?.state && root in instance.state
+            && !sm?.computed?.[root] && !(item !== null && typeof item === 'object' && root in item);
         const walkRowDeps = (effectMeta, itemProxy, currentIndex) => {
             // Ensure each binding carries its _deps descriptor (idempotent,
             // cached per metadata) so the unified consumer below can read it.
@@ -1588,6 +1716,12 @@ export const ListRendererMethods = {
             }
             if (effectMeta.rootBindings?._deps) {
                 for (const d of effectMeta.rootBindings._deps) consumeDep(d);
+            }
+            // What is inside the component state the row reads.
+            // The effect that carries the shared deps keeps the link, so one
+            // read for the list is enough.
+            for (const chain of rowChains(effectMeta, false)) {
+                if (!followed.has(chain) && inState(chain, itemProxy)) follow(chain)();
             }
             // Store fields the row names directly ($store.field): read each
             // one here so the list's shared-deps effect follows it. The
@@ -1855,11 +1989,14 @@ export const ListRendererMethods = {
             let firstSharedRun = true;
             dispatcher.listEffect = sm.createEffect(() => {
                 if (firstSharedRun) { firstSharedRun = false; return; }
+                // A tracked value reports its next change only once this one
+                // has been read, and another dep may have been the wake.
+                for (const inside of followed.values()) inside();
                 for (const [raw, rowEl] of rows) {
                     // Detached-with-render-contexts rows stay live (see sink).
                     if (!rowEl.isConnected && !rowEl._renderContexts) continue;
                     const rowProxy = rowEl._itemData;
-                    if (!rowProxy) continue;
+                    if (rowProxy == null) continue;
                     sm.runInListFrame(dispatcher.listEffect, dispatcher.frame, () => applyRowFull(rowEl, rowProxy));
                 }
             }, { stable: true, name: 'wf-list-shared-deps' });
@@ -1889,7 +2026,7 @@ export const ListRendererMethods = {
             const d = ensureComputedDispatcher(itemProxy);
             if (!d) return false;
             const raw = sm.toRaw(itemProxy);
-            d.rows.set(raw, itemEl);
+            d.rows.set(rowId(raw, itemEl), itemEl);
             d.registerWalk(itemEl, itemProxy);
             return true;
         };
@@ -2276,7 +2413,7 @@ export const ListRendererMethods = {
                 element._wfListSinkDispatcher = dispatcher;
             }
             const raw = sm.toRaw(itemProxy);
-            dispatcher.rows.set(raw, itemEl);
+            dispatcher.rows.set(rowId(raw, itemEl), itemEl);
             const props = dispatcher.stampProps;
             if (props) for (let p = 0; p < props.length; p++) dispatcher.stampLeaf(itemProxy, itemEl, props[p]);
         };
@@ -2769,6 +2906,9 @@ export const ListRendererMethods = {
 
                         // Store binding data for context creation
                         row._needsContexts = true;
+                        // This path paints every text without noting its
+                        // elements one by one (see _runAppliersAll).
+                        row._textPainted = true;
 
                         // Wire data-event-outside on row-template children.
                         // Must happen eagerly: clicks land outside the row, so
@@ -2887,11 +3027,12 @@ export const ListRendererMethods = {
                     // update just wrote and leave a LIVE row deaf. Only release
                     // when the item still maps to the row being removed.
                     const _d = element._wfListSinkDispatcher;
-                    if (_d && _d.stampLeaf && el._itemData) {
+                    if (_d && _d.stampLeaf && el._itemData != null) {
                         const _proxy = el._itemData;
                         const _raw = sm.toRaw(_proxy);
-                        if (_d.rows.get(_raw) === el) {
-                            _d.rows.delete(_raw);
+                        const _id = rowId(_raw, el);
+                        if (_d.rows.get(_id) === el) {
+                            _d.rows.delete(_id);
                             if (_d.computedRows) {
                                 // Runtime-discovered stamps: clear + unpin (rawStamps
                                 // holds the raw strongly for cleanup bookkeeping).
@@ -2936,14 +3077,15 @@ export const ListRendererMethods = {
                             const _props = _d.stampProps;
                             for (let i = 0; i < elements.length; i++) {
                                 const _proxy = elements[i] && elements[i]._itemData;
-                                if (!_proxy) continue;
+                                if (_proxy == null) continue;
                                 const _raw = sm.toRaw(_proxy);
+                                const _id = rowId(_raw, elements[i]);
                                 // Ownership guard — see onRemove: an earlier
                                 // same-key update may have re-homed this item to
                                 // a surviving row; releasing by _itemData alone
                                 // would deafen it.
-                                if (_d.rows.get(_raw) !== elements[i]) continue;
-                                _d.rows.delete(_raw);
+                                if (_d.rows.get(_id) !== elements[i]) continue;
+                                _d.rows.delete(_id);
                                 if (_d.computedRows) {
                                     _d.clearRowStamps(_raw);
                                 } else if (_props) {
@@ -3089,7 +3231,7 @@ export const ListRendererMethods = {
                     let i = 0;
                     for (; i < deferredItems.length; i++) {
                         const data = deferredItems[i];
-                        if (!data || !data.element || !data.itemProxy) continue;
+                        if (!data || !data.element || data.itemProxy == null) continue;
                         if (!data.element.parentNode) continue;
                         registerRowLeafSinks(data.element, data.itemProxy);
                         data.element._wfDisposeEffect = null;
@@ -3111,9 +3253,9 @@ export const ListRendererMethods = {
                         const rows = d.rows, owner = d.owner;
                         for (; i < deferredItems.length; i++) {
                             const data = deferredItems[i];
-                            if (!data || !data.element || !data.itemProxy) continue;
+                            if (!data || !data.element || data.itemProxy == null) continue;
                             const raw = sm.toRaw(data.itemProxy);
-                            rows.set(raw, data.element);
+                            rows.set(rowId(raw, data.element), data.element);
                             sm.setListOwner(raw, owner);
                             data.element._wfDisposeEffect = null;
                         }
@@ -3121,7 +3263,7 @@ export const ListRendererMethods = {
                     }
                     for (; i < deferredItems.length; i++) {
                         const data = deferredItems[i];
-                        if (!data || !data.element || !data.itemProxy) continue;
+                        if (!data || !data.element || data.itemProxy == null) continue;
                         if (!data.element.parentNode) continue;
                         registerRowLeafSinks(data.element, data.itemProxy);
                         data.element._wfDisposeEffect = null;
@@ -3150,24 +3292,24 @@ export const ListRendererMethods = {
                         // deps). DOM application is the !willRefresh apply below.
                         const newRaw = sm.toRaw(newItemProxy);
                         const oldRaw = oldItemProxy != null ? sm.toRaw(oldItemProxy) : null;
-                        if (oldRaw && oldRaw !== newRaw) {
-                            _dispatcher.rows.delete(oldRaw);
-                            _dispatcher.clearRowStamps(oldRaw);
+                        if (oldRaw !== newRaw) {
+                            _dispatcher.rows.delete(rowId(oldRaw, itemEl));
+                            if (oldRaw) _dispatcher.clearRowStamps(oldRaw);
                         }
-                        _dispatcher.rows.set(newRaw, itemEl);
+                        _dispatcher.rows.set(rowId(newRaw, itemEl), itemEl);
                         _dispatcher.registerWalk(itemEl, newItemProxy);
                     } else if (_dispatcher && _dispatcher.stampLeaf) {
                         const spec = _dispatcher.spec;
                         const props = _dispatcher.stampProps || spec.emitters.map(e => e.reads[0]);
                         const newRaw = sm.toRaw(newItemProxy);
                         const oldRaw = oldItemProxy != null ? sm.toRaw(oldItemProxy) : null;
-                        if (oldRaw && oldRaw !== newRaw) {
-                            _dispatcher.rows.delete(oldRaw);
-                            for (let p = 0; p < props.length; p++) {
+                        if (oldRaw !== newRaw) {
+                            _dispatcher.rows.delete(rowId(oldRaw, itemEl));
+                            if (oldRaw) for (let p = 0; p < props.length; p++) {
                                 _dispatcher.clearLeaf(oldItemProxy, props[p]);
                             }
                         }
-                        _dispatcher.rows.set(newRaw, itemEl);
+                        _dispatcher.rows.set(rowId(newRaw, itemEl), itemEl);
                         for (let p = 0; p < props.length; p++) {
                             _dispatcher.stampLeaf(newItemProxy, itemEl, props[p]);
                         }
@@ -3231,7 +3373,9 @@ export const ListRendererMethods = {
                     // Rebind the element with the new proxy. This is the row's
                     // sole binding application on a same-key replace (per-row
                     // effects no longer exist).
-                    if (compiledMetadata) {
+                    // A row of a polymorphic list has the metadata of its own template.
+                    const rowMetadata = isPolymorphic ? itemEl._compiledMetadata : compiledMetadata;
+                    if (rowMetadata) {
                         const componentState = buildComponentState();
                         const listLength = element.children.length;
 
@@ -3241,7 +3385,7 @@ export const ListRendererMethods = {
                         // replace (nothing re-evaluates them against the new
                         // item) and a later targeted render write then sees
                         // "no change" against an inverted isRendered.
-                        if (compiledMetadata.renders?.length > 0 && itemEl._renderContexts) {
+                        if (rowMetadata.renders?.length > 0 && itemEl._renderContexts) {
                             const renderCtx = {
                                 componentState: instance?.state || {},
                                 componentInstance: instance,
@@ -3260,10 +3404,10 @@ export const ListRendererMethods = {
                         // sequence (same composition as mapFn initial render and
                         // the computed dispatcher's applyRowFull).
                         self._bindWithCompiledMetadata(itemEl, newItemProxy,
-                            __FEATURE_SSR__ && ssrRows && itemEl._ssrLate ? self._ssrRowMetadata(itemEl, compiledMetadata) : compiledMetadata,
+                            __FEATURE_SSR__ && ssrRows && itemEl._ssrLate ? self._ssrRowMetadata(itemEl, compiledMetadata) : rowMetadata,
                             context, index, context);
                         self._applyRowDecor(itemEl, newItemProxy,
-                            __FEATURE_SSR__ && ssrRows && itemEl._ssrLate ? itemEl._compiledMetadata : compiledMetadata, index, listLength,
+                            __FEATURE_SSR__ && ssrRows && itemEl._ssrLate ? itemEl._compiledMetadata : rowMetadata, index, listLength,
                             componentState, instance, context);
                     }
                 },
@@ -3339,17 +3483,35 @@ export const ListRendererMethods = {
         // Simple state vars are handled here: O(2) key lookup for selection patterns,
         // O(n) lightweight fallback for other patterns. Either way, avoids 1000 full
         // per-item effect re-runs that each rebuild componentState + all bindings.
-        if (compiledMetadata && compiledMetadata._componentDeps === undefined) {
-            const sampleItem = data?.length > 0 ? data[0] : null;
-            compiledMetadata._componentDeps = self._extractComponentDeps(compiledMetadata, sampleItem, instance, sm);
+        // A list with data-template-key follows what any of its templates reads,
+        // and paints each row's classes from the row's own template.
+        const compDeps = new Set();
+        const classEvals = [];
+        const classChains = new Map(); // chain -> its value when last read
+        for (const metadata of (isPolymorphic && compiledMetaByType ? compiledMetaByType.values() : [compiledMetadata])) {
+            if (!metadata) continue;
+            if (metadata._componentDeps === undefined) {
+                const sampleItem = !isPolymorphic && data?.length > 0 ? data[0] : null;
+                metadata._componentDeps = self._extractComponentDeps(metadata, sampleItem, instance, sm);
+            }
+            if (metadata._componentDeps) for (const dep of metadata._componentDeps) compDeps.add(dep);
+            if (metadata.classEvaluators) classEvals.push(...metadata.classEvaluators);
+            self._computeDeps(metadata);
+            for (const chain of rowChains(metadata, true)) {
+                if (!inState(chain, !isPolymorphic && data?.length > 0 ? data[0] : null)) continue;
+                // A selection (id === selected) is followed by its value alone.
+                if (classUseOf(metadata.classEvaluators || [], chain.parts[0], keyProp) !== 1) continue;
+                compDeps.add(chain.parts[0]);
+                classChains.set(chain, null);
+            }
         }
-        const compDeps = compiledMetadata?._componentDeps;
         // Hoisted so wrappedDispose below can clean it up when the list is
         // disposed mid-life (not just on component destroy). Otherwise each
         // re-render leaks the previous refresh effect.
         let disposeRefreshEffect = null;
-        if (compDeps && compDeps.size > 0 && sm && instance) {
+        if (compDeps.size > 0 && sm && instance) {
             let isFirstRefresh = true;
+            const classUse = new Map(); // dep -> how the row's classes read it
             disposeRefreshEffect = sm.createEffect(() => {
                 // Read component-level deps to register as dependencies of THIS effect
                 for (const dep of compDeps) {
@@ -3358,6 +3520,13 @@ export const ListRendererMethods = {
                     } else {
                         try { const _ = instance.state[dep]; } catch (e) { /* ignore */ }
                     }
+                }
+                let insideMoved = false;
+                for (const [chain, before] of classChains) {
+                    const inside = follow(chain)();
+                    if (inside === before) continue;
+                    classChains.set(chain, inside);
+                    insideMoved = true;
                 }
 
                 // Skip DOM work on first run (items are already rendered by mapArray)
@@ -3378,13 +3547,12 @@ export const ListRendererMethods = {
                 // Track previous dep values to find old + new affected items.
                 const children = element.children;
                 const dataLen = children.length;
-                const classEvals = compiledMetadata?.classEvaluators;
 
                 // Build current component state once (same cached builder the
                 // per-row effects and the dispatcher applier use).
                 const componentState = sm.untrack(() => buildComponentState());
 
-                if (classEvals) {
+                if (classEvals.length) {
                     // Refresh one row's classes through the shared row applier in
                     // diff-and-remove mode; this channel owns drop-out for
                     // component-dep-driven changes (deselect removes the class).
@@ -3410,57 +3578,47 @@ export const ListRendererMethods = {
                             }
                         }
                         self._applyClassBindingsToRow(row, itemProxy, idx, dataLen,
-                            __FEATURE_SSR__ && ssrRows && row._ssrLate ? self._ssrRowMetadata(row, compiledMetadata).classEvaluators : classEvals,
+                            __FEATURE_SSR__ && ssrRows && row._ssrLate ? self._ssrRowMetadata(row, compiledMetadata).classEvaluators
+                                : isPolymorphic ? row._compiledMetadata?.classEvaluators || [] : classEvals,
                             componentState, instance, context, merged);
                     };
 
-                    // For each changed dep, find the items that reference the old and new values.
-                    // Common pattern: id === selectedId; find rows by key lookup.
-                    // General fallback: iterate all items (still faster than per-item effects).
-                    let handled = false;
-
-                    // Try key-based O(2) path: if a dep value looks like a key, find old + new rows
-                    if (element._mapArrayItemElements) {
-                        const itemElements = element._mapArrayItemElements;
-                        for (const dep of compDeps) {
-                            if (dep.startsWith('computed:')) continue;
-                            const newVal = componentState[dep];
-                            const oldVal = element._prevCompDepValues?.[dep];
-
-                            // Update tracked prev value
-                            if (!element._prevCompDepValues) element._prevCompDepValues = {};
-                            element._prevCompDepValues[dep] = newVal;
-
-                            // O(1) key->row lookup for the old + new selection rows
-                            // (itemElements is keyed by the row's key value, which is
-                            // what selectedId-style deps hold). Replaces an O(n) scan
-                            // of every row per selection change. Falls through to the
-                            // full refresh below if a key isn't found (handled stays
-                            // false), preserving correctness for non-key dep values.
-                            if (oldVal != null) {
-                                const row = itemElements.get(oldVal);
-                                if (row && row._itemData) {
-                                    refreshRowClass(row, row._itemData, row._listIndex ?? 0);
-                                    handled = true;
-                                }
-                            }
-                            if (newVal != null) {
-                                const row = itemElements.get(newVal);
-                                if (row && row._itemData) {
-                                    refreshRowClass(row, row._itemData, row._listIndex ?? 0);
-                                    handled = true;
-                                }
+                    // A selection (id === selected) moves the classes of two
+                    // rows, the ones whose keys are the old and new values,
+                    // and those are found by key. Any other change can move
+                    // the classes of every row.
+                    const itemElements = element._mapArrayItemElements;
+                    const prev = element._prevCompDepValues || (element._prevCompDepValues = {});
+                    const selected = new Set();
+                    let all = !itemElements || insideMoved;
+                    for (const dep of compDeps) {
+                        if (dep.startsWith('computed:')) continue;
+                        const newVal = componentState[dep];
+                        const oldVal = prev[dep];
+                        prev[dep] = newVal;
+                        let use = classUse.get(dep);
+                        if (use === undefined) classUse.set(dep, use = classUseOf(classEvals, dep, keyProp));
+                        if (use === 1) {
+                            if (newVal !== oldVal) all = true;
+                        } else if (use && newVal !== oldVal) {
+                            for (const key of [oldVal, newVal]) {
+                                if (key == null) continue;
+                                const row = itemElements && itemElements.get(key);
+                                if (row && row._itemData) selected.add(row);
+                                // No such key, or (with ==) one of another type.
+                                else all = true;
                             }
                         }
                     }
 
-                    // Fallback: if key-based lookup didn't work, refresh all items
-                    if (!handled) {
+                    if (!all && selected.size) {
+                        for (const row of selected) refreshRowClass(row, row._itemData, row._listIndex ?? 0);
+                    } else {
                         for (let i = 0; i < dataLen; i++) {
                             const row = children[i];
                             if (!row || row.tagName === 'TEMPLATE') continue;
                             const itemProxy = row._itemData;
-                            if (!itemProxy) continue;
+                            if (itemProxy == null) continue; // 0, '' and false are rows
                             refreshRowClass(row, itemProxy, row._listIndex ?? i);
                         }
                     }
@@ -3510,6 +3668,8 @@ export const ListRendererMethods = {
             if (disposeRefreshEffect) {
                 try { disposeRefreshEffect(); } catch (e) { /* ignore */ }
             }
+            for (const [key, inside] of followed) releaseChain(instance, key, inside);
+            followed.clear();
             // Computed-template dispatcher: dispose its stable shared-dep effect
             // and drop the dispatcher so a re-render rebuilds against the fresh
             // closure world (static dispatchers hold no effect and can persist).
@@ -4176,7 +4336,7 @@ export const ListRendererMethods = {
         const _idx = index, _len = dataLen;
         const origComputeds = instance?.stateManager?._originalComputedFunctions;
         const self = this;
-        return new Proxy(item, {
+        return new Proxy(rowFields(item), {
             get(target, prop) {
                 if (prop === '_index') return _idx;
                 if (prop === '_length') return _len;
@@ -4230,8 +4390,9 @@ export const ListRendererMethods = {
         // the item value).
         const originals = instance?.stateManager?._originalComputedFunctions;
         if (originals) {
+            const fields = rowFields(item);
             for (const [key, fn] of originals) {
-                if (typeof fn === 'function' && !(key in item)) {
+                if (typeof fn === 'function' && !(key in fields)) {
                     try {
                         ctx[key] = this._evaluateComputedInListContext(instance, key, item, index, null);
                     } catch (e) {
@@ -4494,6 +4655,7 @@ export const ListRendererMethods = {
         const skip = { kind: 'skip', reads: [], paths: null };
         const exprDeps = (b) => ({
             kind: 'expr',
+            code: b.expression || b.path,
             reads: b.expressionVars || (b.expression ? this._extractExpressionVars(b.expression) : []),
             paths: b.expressionPaths || (b.expression ? this._extractExpressionPaths(b.expression) : null)
         });
@@ -4510,7 +4672,7 @@ export const ListRendererMethods = {
         // uniformly to html is the drift fix; the old static extractors
         // treated html as path-only and ignored html expressions.
         const exprOrPath = (b) => (b.isExpression && b.expressionVars)
-            ? { kind: 'expr', reads: b.expressionVars, paths: b.expressionPaths || null }
+            ? exprDeps(b)
             : (b.isComputed ? computedNameDeps(b)
                             : { kind: 'path', reads: [b.path], paths: null });
 
@@ -4557,6 +4719,8 @@ export const ListRendererMethods = {
         const rbm = metadata.rootBindings;
         if (rbm) {
             const rootDeps = [];
+            const rootExpr = (field, code) => rootDeps.push({ field, kind: 'expr', code,
+                reads: this._extractExpressionVars(code), paths: this._extractExpressionPaths(code) });
             // Root bind/show: strip the computed: prefix into 'computedName'
             // (mirrors bindClassExpr below); prefixed forms previously stayed
             // 'path' with the prefix intact, which every walk consumer no-ops
@@ -4575,16 +4739,11 @@ export const ListRendererMethods = {
             if (rbm.modelPath) rootDeps.push({ field: 'modelPath', kind: 'itemPath', reads: [rbm.modelPath], paths: null });
             if (rbm.bindClassExpr) {
                 const e = rbm.bindClassExpr;
-                rootDeps.push(e.startsWith('computed:')
-                    ? { field: 'bindClassExpr', kind: 'computedName', reads: [e.slice(9)], paths: null }
-                    : { field: 'bindClassExpr', kind: 'expr', reads: this._extractExpressionVars(e), paths: this._extractExpressionPaths(e) });
+                if (e.startsWith('computed:')) rootDeps.push({ field: 'bindClassExpr', kind: 'computedName', reads: [e.slice(9)], paths: null });
+                else rootExpr('bindClassExpr', e);
             }
-            if (rbm.bindStyleExpr) {
-                rootDeps.push({ field: 'bindStyleExpr', kind: 'expr', reads: this._extractExpressionVars(rbm.bindStyleExpr), paths: this._extractExpressionPaths(rbm.bindStyleExpr) });
-            }
-            if (rbm.bindAttrExpr) {
-                rootDeps.push({ field: 'bindAttrExpr', kind: 'expr', reads: this._extractExpressionVars(rbm.bindAttrExpr), paths: this._extractExpressionPaths(rbm.bindAttrExpr) });
-            }
+            if (rbm.bindStyleExpr) rootExpr('bindStyleExpr', rbm.bindStyleExpr);
+            if (rbm.bindAttrExpr) rootExpr('bindAttrExpr', rbm.bindAttrExpr);
             rbm._deps = rootDeps;
         }
 
@@ -4707,7 +4866,12 @@ export const ListRendererMethods = {
         // dep (or computed) that consumeDep would register but fast-touch can't form
         // -> bail. In a CLASS binding, a non-item read is class-only (the component
         // refresh effect owns it; the per-item effect never registers it), so it is
-        // simply skipped. Nested paths and computed-name bindings always bail.
+        // simply skipped, when the component's state does have it. A name neither
+        // has may be a field of a later item that this one lacks -> bail, unless
+        // the classes do not read it (a class named in an object). Nested paths
+        // and computed-name bindings always bail.
+        const inState = (v) => (!!instance?.state && v in instance.state)
+            || !classUseOf(metadata.classEvaluators || [], v, v);
         const collect = (deps, isClass) => {
             if (!deps) return true;
             switch (deps.kind) {
@@ -4719,7 +4883,7 @@ export const ListRendererMethods = {
                     if (!r) return true;
                     if (r.indexOf('.') !== -1 || refsComputed(r)) return false;
                     if (r in sampleItem) { itemProps.add(r); return true; }
-                    return isClass; // non-item read: ok (skip) only in a class binding
+                    return isClass && inState(r); // non-item read: ok (skip) only in a class binding
                 }
                 case 'expr': {
                     const reads = deps.reads || [];
@@ -4728,7 +4892,7 @@ export const ListRendererMethods = {
                         if (!v || (reserved && reserved.has(v)) || v.charAt(0) === '_') continue;
                         if (v.indexOf('.') !== -1 || refsComputed(v)) return false;
                         if (v in sampleItem) itemProps.add(v);
-                        else if (!isClass) return false;
+                        else if (!isClass || !inState(v)) return false;
                     }
                     if (deps.paths) for (let i = 0; i < deps.paths.length; i++) {
                         if (deps.paths[i].indexOf('.') !== -1) return false;

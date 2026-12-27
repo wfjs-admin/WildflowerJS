@@ -1514,38 +1514,6 @@ export const RenderingCoreMethods = {
             this._contextsToUpdate.clear();
         }
 
-        //FOCUS PRESERVATION - Capture active element state before rendering
-        const activeElement = document.activeElement;
-        let activeInfo = null;
-        const activeModelPath = __FEATURE_LISTS__ && activeElement &&
-            (activeElement.tagName === 'INPUT' || activeElement.tagName === 'TEXTAREA' || activeElement.tagName === 'SELECT')
-            ? this._getAttr(activeElement, 'model') : null;
-
-        // Check if the active element is an input in a list item
-        if (activeModelPath)
-        {
-
-            const listItemElement = this._findListItemAncestor(activeElement);
-            if (listItemElement)
-            {
-                const listElement = this._findRowList(listItemElement);
-                if (listElement)
-                {
-                    activeInfo = {
-                        modelPath: activeModelPath,
-                        listPath: this._getAttr(listElement, 'list'),
-                        itemIndex: listItemElement._listIndex,
-                        listElement: listElement,
-                        componentId: this._getComponentId(listElement),
-                        value: activeElement.value,
-                        selectionStart: activeElement.selectionStart !== undefined ? activeElement.selectionStart : null,
-                        selectionEnd: activeElement.selectionEnd !== undefined ? activeElement.selectionEnd : null
-                    };
-                }
-            }
-        }
-
-
         // The component queues (_componentsToUpdate, _batchChangedComponents)
         // are no longer merged into a processing set here: bindings, lists and
         // conditionals are effect-driven, so the merged set had no consumer.
@@ -1584,65 +1552,6 @@ export const RenderingCoreMethods = {
 
         // Use new Set() to reset completely
         this._componentsToUpdate = new Set();
-
-        if (activeInfo && activeInfo.componentId)
-        {
-            // Cancel any previous focus restoration timer to prevent cursor jumps on rapid re-renders
-            if (this._focusRestorationTimer) {
-                clearTimeout(this._focusRestorationTimer);
-            }
-            // Use setTimeout to ensure DOM is fully updated
-            this._focusRestorationTimer = setTimeout(() =>
-            {
-                this._focusRestorationTimer = null;
-                const componentElement = document.querySelector(`[data-component-id="${activeInfo.componentId}"]`);
-                if (componentElement)
-                {
-                    // Find the specific list element and only search its direct children
-                    const listElement = activeInfo.listElement.isConnected
-                        ? activeInfo.listElement
-                        : componentElement.querySelector(this._attrSelector('list', activeInfo.listPath));
-
-                    if (!listElement) return;
-
-                    // Only get direct children that are list items
-                    const listItems = this._getListItems(listElement);
-
-                    // Find the list item with matching index
-                    for (const item of listItems)
-                    {
-                        if (item._listIndex === activeInfo.itemIndex)
-                        {
-                            // Find the input with matching model path
-                            const input = item.querySelector(this._attrSelector('model', activeInfo.modelPath));
-                            if (input)
-                            {
-                                // Restore focus
-                                input.focus();
-
-                                // Restore cursor position if applicable
-                                if (activeInfo.selectionStart !== null &&
-                                    input.setSelectionRange)
-                                {
-                                    try
-                                    {
-                                        input.setSelectionRange(
-                                            activeInfo.selectionStart,
-                                            activeInfo.selectionEnd
-                                        );
-                                    } catch (e)
-                                    {
-                                        // Ignore selection errors (can happen on non-text inputs)
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }, 0);
-        }
-
 
         // Clean up batch tracking after render completes
         if (this._batchChangedComponents)
