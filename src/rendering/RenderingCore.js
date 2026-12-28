@@ -5,7 +5,7 @@
  */
 
 import { listBoundElements } from '../core/DomMetadata.js';
-import { WF_ERRORS, wfError, mergeData, isNegatedPath } from '../core/wfUtils.js';
+import { WF_ERRORS, wfError, mergeData, isNegatedPath, pathResolver } from '../core/wfUtils.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 import { microtask } from '../state/reactive-graph/core.js';
 import { recording as __tlOn, timelineNoteFrame as __tlFrame } from '../state/TimelineRecorder.js';
@@ -2907,7 +2907,7 @@ export const RenderingCoreMethods = {
                         }
                     } else if (store) {
                         meta._storeAlias = root;
-                        meta._storeFieldPath = meta.path.slice(dot + 1).split('.');
+                        meta._storeFieldPath = pathResolver.split(meta.path.slice(dot + 1));
                     }
             }
             if (meta.type === 'model' && value === undefined && meta._storeAlias) {

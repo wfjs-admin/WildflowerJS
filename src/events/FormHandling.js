@@ -38,11 +38,7 @@ export const FormHandlingMethods = {
         // proxy minted before the tree wrap existed would short-circuit
         // wrap-on-demand and silently skip that dispatch.
         item = rgReactive(rgToRaw(item));
-        if (propertyPath.includes('.')) {
-            pathResolver.set(item, propertyPath, value);
-        } else {
-            item[propertyPath] = value;
-        }
+        pathResolver.set(item, propertyPath, value);
     },
 
     /**
@@ -115,12 +111,7 @@ export const FormHandlingMethods = {
             }
 
             // Regular model - update component state directly
-            // Handle nested paths using pathResolver
-            if (modelPath.includes('.')) {
-                pathResolver.set(context.componentInstance.state, modelPath, newValue);
-            } else {
-                context.componentInstance.state[modelPath] = newValue;
-            }
+            pathResolver.set(context.componentInstance.state, modelPath, newValue);
             return true;
         }
 
@@ -600,14 +591,7 @@ export const FormHandlingMethods = {
                                 ...listData[itemIndex],
                             };
 
-                            // Handle nested properties (like 'address.city')
-                            if (propertyPath.includes('.'))
-                            {
-                                pathResolver.set(updatedItem, propertyPath, value);
-                            } else
-                            {
-                                updatedItem[propertyPath] = value;
-                            }
+                            pathResolver.set(updatedItem, propertyPath, value);
 
                             // Update the list item
                             listData[itemIndex] = updatedItem;

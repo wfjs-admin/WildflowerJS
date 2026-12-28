@@ -14,6 +14,8 @@
  * @module BindingResolver
  */
 
+import { isLengthPath } from './wfUtils.js';
+
 export const BindingResolverMethods = {
 
     // _resolveCompiledBinding (list rows only) lives in ListSharedMethods.
@@ -30,22 +32,22 @@ export const BindingResolverMethods = {
 
         let path = rawPath;
 
-        // 1. .length shorthand
-        if (path.endsWith('.length')) {
+        // 1. $store.path becomes external(...), an expression
+        if (path.includes('$') && this._normalizeStoreShorthands) {
+            path = this._normalizeStoreShorthands(path);
+        }
+
+        // 2. .length shorthand
+        if (isLengthPath(path)) {
             return { type: 'length', arrayPath: path.slice(0, -7) };
         }
 
-        // 2. computed: prefix (with negation variants), before expression check
+        // 3. computed: prefix (with negation variants), before expression check
         if (path.startsWith('!computed:') || path.startsWith('computed:!')) {
             return { type: 'computed', computedName: path.slice(10), negate: true };
         }
         if (path.startsWith('computed:')) {
             return { type: 'computed', computedName: path.slice(9), negate: false };
-        }
-
-        // 3. $store.path normalization (before expression detection)
-        if (path.includes('$') && this._normalizeStoreShorthands) {
-            path = this._normalizeStoreShorthands(path);
         }
 
         // 4. Expression detection (BEFORE negation strip)
@@ -73,7 +75,7 @@ export const BindingResolverMethods = {
         }
 
         // 8. Simple path vs dot-notation
-        const isSimple = !path.includes('.') && !path.includes(' ');
+        const isSimple = !/[.[ ]/.test(path);
         return {
             type: isSimple ? 'simple' : 'dotNotation',
             path,

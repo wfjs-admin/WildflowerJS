@@ -6,6 +6,7 @@
 
 // Import CSP-safe evaluation functions
 import { getCSPSafeEvaluatorWithArgs } from './CSPExpressionEvaluator.js';
+import { dotFixedKeys, WF_ERRORS, wfError } from './wfUtils.js';
 
 /**
  * Regex patterns for store shorthand syntax ($store.path)
@@ -39,6 +40,33 @@ const _EMPTY_PATHS = Object.freeze([]);
 // with no message.
 // Exported for use by TemplateSystem, ListExpressionEval, ListRenderer
 export const _EXPR_FOOTGUN_RE = /\beval\s*\(|\bFunction\s*\(|\bimport\s*\(|\[\s*['"]constructor['"]\s*\]|\[\s*['"]__proto__['"]\s*\]|__defineGetter__|__defineSetter__|\bglobalThis\b|\bwindow\b|\bself\b|\bframes\b|\bdocument\b/;
+
+/**
+ * Development builds, WF-522: $cart.ids.includes(id) and $cart.total() render
+ * nothing, since $cart.path reads a value and the call loses what it belongs
+ * to. A function the store holds as a value, one a computed returns, is called
+ * as written and is left alone. Said once for an expression.
+ */
+const _storeCallsSaid = new Set();
+const _isBuiltInMethod = (name) => [Array, String, Number, Date, Map, Set]
+    .some((type) => name !== 'constructor' && typeof Object.getOwnPropertyDescriptor(type.prototype, name)?.value === 'function');
+function warnStoreCall(framework, expression) {
+    if (_storeCallsSaid.has(expression)) return;
+    for (const [, store, path] of expression.matchAll(/\$([a-zA-Z_][\w-]*)\.([\w.]+)\s*\(/g)) {
+        const method = path.slice(path.lastIndexOf('.') + 1);
+        const entity = framework.storeManager?.getStoreComponentByName(store);
+        const ofField = method !== path;
+        if (ofField ? !_isBuiltInMethod(method)
+            : !entity || typeof entity.context?.[path] !== 'function' || path in entity.state || entity.stateManager.computed?.[path]) continue;
+        _storeCallsSaid.add(expression);
+        wfError(WF_ERRORS.BINDING_METHOD, {
+            warn: true,
+            context: `"${expression}" calls ${path}() on the store "${store}", which renders nothing`,
+            suggestion: `Declare a computed that returns the value and bind its name.${ofField && method === 'includes'
+                ? ` To ask whether a row is in a set, a map works too: $${store}.picked[id].` : ''}`
+        });
+    }
+}
 
 /**
  * Methods to be mixed into WildflowerJS.prototype
@@ -78,6 +106,8 @@ export const ExpressionEvaluatorMethods = {
             if (__FEATURE_QUERY__ && this._queryTouchByShorthand) this._queryTouchByShorthand(storeName);
             return `external('${storeName}', '${path}')`;
         }
+
+        if (__DEV__) warnStoreCall(this, expression);
 
         // Replace inline store shorthands within complex expressions
         // e.g., "$expr.count > 3" → "external('expr', 'count') > 3"
@@ -128,9 +158,9 @@ export const ExpressionEvaluatorMethods = {
         const cached = cache.get(expression);
         if (cached) return cached;
         // Strip string literals first so dots inside strings aren't read as member access.
-        const stripped = expression.replace(/'[^']*'|"[^"]*"/g, '');
+        const stripped = (__FEATURE_LISTS__ ? dotFixedKeys(expression) : expression).replace(/'[^']*'|"[^"]*"/g, '');
         // Member chains: an identifier followed by one or more `.identifier` segments.
-        const matches = stripped.match(/[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+/g) || _EMPTY_PATHS;
+        const matches = stripped.match(/[A-Za-z_$][\w$]*(?:\.[\w$]+)+/g) || _EMPTY_PATHS;
         const result = matches.length ? [...new Set(matches)] : _EMPTY_PATHS;
         cache.set(expression, result);
         return result;

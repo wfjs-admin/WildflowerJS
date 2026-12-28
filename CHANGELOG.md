@@ -7,6 +7,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.6.5] - 2026-12-28
+
+### Added
+- [Development builds warn when a binding calls a method on a store](https://www.wildflowerjs.com/changelog.html#store-method-warning)
+
+### Fixed
+- [A list row also updates when a field it looks up by key, such as `cells[col]`, changes](https://www.wildflowerjs.com/changelog.html#row-lookup-by-key)
+- [In a list row, `data-show` and `data-render` follow an entry of a store's map, such as `$cart.picked[id]`](https://www.wildflowerjs.com/changelog.html#row-show-store-map)
+- [A position such as `marks[0]` works as text and as a condition in list and pool rows](https://www.wildflowerjs.com/changelog.html#row-position)
+- [An input bound to a position, such as `data-model="marks[0]"`, writes to that position](https://www.wildflowerjs.com/changelog.html#input-position)
+
+
 ## [1.6.4] - 2026-12-27
 
 ### Fixed

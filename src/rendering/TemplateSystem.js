@@ -7,7 +7,7 @@
 // Import CSP-safe evaluation functions
 import { getCSPSafeMergedContextEvaluator, getCSPSafeEvaluatorWithArgs } from '../core/CSPExpressionEvaluator.js';
 import { _EXPR_FOOTGUN_RE } from '../core/ExpressionEvaluator.js';
-import { WF_ERRORS, wfError, isNegatedPath, isFormDispatched } from '../core/wfUtils.js';
+import { WF_ERRORS, wfError, isNegatedPath, isFormDispatched, pathResolver, isLengthPath } from '../core/wfUtils.js';
 import { slotDataCache } from '../core/DomMetadata.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 import { applyShow, applyText, applyModel } from '../core/BindingWriters.js';
@@ -901,7 +901,7 @@ export const TemplateSystemMethods = {
         }
 
         // Handle nested paths in data object
-        const parts = path.split('.');
+        const parts = pathResolver.split(path);
         let value = dataValue;
 
         for (const part of parts) {
@@ -918,7 +918,7 @@ export const TemplateSystemMethods = {
      * @private
      */
     _setSlotValue(path, newValue, dataValue, instance, slotContext) {
-        const parts = path.split('.');
+        const parts = pathResolver.split(path);
 
         if (parts.length === 1) {
             // Simple property - update directly on data object
@@ -1266,7 +1266,10 @@ export const TemplateSystemMethods = {
                 const isInput = tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT';
 
                 // PERF: Pre-compute binding type at compile time (not per-item)
-                const isExpression = this.isExpression(bindPath);
+                const isLengthProperty = isLengthPath(bindPath);
+                const isExpression = !isLengthProperty && this.isExpression(bindPath);
+                // A plain path is kept with dots: marks[0].name as marks.0.name.
+                if (!isExpression) bindPath = pathResolver.normalize(bindPath);
                 const isListContextVar = !!this._listContextVars && this._listContextVars.has(bindPath);
                 const isPropsPath = bindPath.startsWith('props:');
                 const isComputed = bindPath.startsWith('computed:');
@@ -1275,7 +1278,7 @@ export const TemplateSystemMethods = {
                     index: i,
                     path: bindPath,
                     isInput,
-                    isLengthProperty: bindPath.endsWith('.length'),
+                    isLengthProperty,
                     elementPath,
                     // Pre-computed binding type flags
                     isExpression,
@@ -1309,6 +1312,7 @@ export const TemplateSystemMethods = {
 
                 const isComputed = bindHtmlPath.startsWith('computed:');
                 const isExpression = this.isExpression(bindHtmlPath);
+                if (!isExpression) bindHtmlPath = pathResolver.normalize(bindHtmlPath);
                 // A bare _index/_length/_first/_last, as data-bind marks it
                 // (without the flag the resolver read it off the item).
                 const isListContextVar = !!this._listContextVars && this._listContextVars.has(bindHtmlPath);
@@ -1361,6 +1365,7 @@ export const TemplateSystemMethods = {
 
                 const isComputed = actualPath.includes('computed:');
                 const isExpression = this.isExpression(actualPath);
+                if (!isExpression) actualPath = pathResolver.normalize(actualPath);
 
                 const showBinding = {
                     index: i,
@@ -2093,6 +2098,7 @@ export const TemplateSystemMethods = {
         }
         const isRenderComputed = actualRenderPath.includes('computed:');
         const isRenderExpression = this.isExpression(actualRenderPath);
+        if (!isRenderExpression) actualRenderPath = pathResolver.normalize(actualRenderPath);
 
         const renderBinding = {
             index: i,
@@ -2119,6 +2125,7 @@ export const TemplateSystemMethods = {
      * @private
      */
     _createPropertyAccessor(path) {
+        path = pathResolver.normalize(path);
         // Handle simple single-level paths
         if (!path.includes('.')) {
             return (item) => item[path];

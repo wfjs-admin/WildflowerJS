@@ -81,7 +81,7 @@ import { needsComponentInitSet, storedTemplateCache, storedTemplatesCache } from
 import { SSRListMethods } from './ssr-list.js';
 import { DIRECT_WRITERS } from '../state/bindingConstants.js';
 import { applyAttrObj, applyAttrValue, applyStyleProp, applyStyleObj, applyClass, reapplySelectValue } from '../core/BindingWriters.js';
-import { WF_ERRORS, wfError, isDigits } from '../core/wfUtils.js';
+import { WF_ERRORS, wfError, isDigits, pathResolver, dotFixedKeys } from '../core/wfUtils.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 import { __wf_str, __wf_txt, HAS_MOVE_BEFORE, wfYield, listTemplateId, NO_ITEM, rowFields, rowId } from '../core/wfUtils.js';
 import { getRowCompileMode, getTextEmitters, applyRowText, shadowCompareRow,
@@ -112,6 +112,20 @@ const classUseOf = (evaluators, name, key) => {
     }
     return use;
 };
+
+/**
+ * Whether an expression reads a field no path in it names: one looked up by a
+ * changing key, cells[col], or read off a result, (user || {}).name.
+ */
+const hasLookup = (expression) => /[\w$)\]](?:\?\.)?\[|\)\.[\w$]+\b(?!\s*\()/.test(
+    dotFixedKeys(expression).replace(/'[^']*'|"[^"]*"/g, "''"));
+/**
+ * Whether the lookup may be into the row: a field of the item that the
+ * expression reads holds an object, or nothing yet. In picked[id], with picked
+ * on the component or in a store, none does.
+ */
+const looksIntoRow = (deps, item) => deps.lookup
+    && deps.reads.some((v) => v in item && (item[v] === undefined || typeof item[v] === 'object'));
 
 /**
  * The names and dotted paths a row template reads (`ui.sel`, `picked.includes`,
@@ -172,7 +186,7 @@ const holdChain = (sm, instance, chain) => {
     if (!shared) sharedChains.set(instance, shared = new Map());
     let inside = shared.get(chain.key);
     if (!inside) {
-        shared.set(chain.key, inside = followChain(sm, instance.state, chain));
+        shared.set(chain.key, inside = followChain(sm, chain.state || instance.state, chain));
         inside.holders = 0;
     }
     inside.holders++;
@@ -1679,6 +1693,21 @@ export const ListRendererMethods = {
                 }
             };
 
+            // cells[col]: which field that is shows only when the expression
+            // runs, so it is run for the row, and what it reads is followed. A
+            // map of the component's (notes[id]) is followed as a whole below.
+            const followLookup = (d) => {
+                if (!looksIntoRow(d, rowFields(itemProxy))
+                    && !(d.lookup && originalComputeds && d.reads.some((v) => originalComputeds.has(v)))) return;
+                const code = self._normalizeStoreShorthands(d.code);
+                const vars = self._extractExpressionVars(code);
+                const row = self._buildClassMergedCtxLazy(itemProxy, instance?.state, instance, currentIndex, element.children.length, context);
+                try {
+                    self._getCompiledExpression(code, vars, 'lookup')(
+                        ...vars.map((v) => v === 'external' ? self._getExternalFn(instance) : row[v]));
+                } catch (e) { /* what it read is followed */ }
+            };
+
             // Unified per-binding dependency registration driven by _deps
             // (see _computeDeps). touchPath / touchComponentLevel register the
             // reactive deps; evalItemLevelComputed* invoke item-level computeds
@@ -1697,6 +1726,7 @@ export const ListRendererMethods = {
                     case 'expr':
                         touchExpressionVars(null, d.reads, d.paths);
                         evalItemLevelComputedsForExprVars(d.reads);
+                        followLookup(d);
                         return;
                     case 'computedName':
                         evalItemLevelComputedByName(d.reads[0]);
@@ -1735,7 +1765,17 @@ export const ListRendererMethods = {
                     let t = e[2];
                     if (!t || self.componentInstances.get(t.id) !== t) t = e[2] = self._externalFindTarget(e[0]) || null;
                     if (!t) { self._resolveExternalValue(e[0], e[1], instance.id); continue; }
-                    try { self._externalResolveTargetValue(t, e[1]); } catch (err) { /* read only for tracking */ }
+                    let value = null;
+                    try { value = self._externalResolveTargetValue(t, e[1]); } catch (err) { /* read only for tracking */ }
+                    // A map or an array, or nothing yet: what is inside is
+                    // followed too, as it is in component state.
+                    if (e[5] && (value === null || value === undefined || typeof value === 'object')) {
+                        if (e[4]?.state !== t.state) {
+                            const path = e[1].replace(/^computed:/, '');
+                            e[4] = { key: `${t.id} ${path} ${e[3]}`, parts: path.split('.'), inner: e[3], state: t.state };
+                        }
+                        follow(e[4])();
+                    }
                 }
             }
         };
@@ -3819,7 +3859,7 @@ export const ListRendererMethods = {
         // needsProxy: simple flat item props are read directly (bypassing the Proxy
         // GET trap); dotted / context / state / computed paths go through a shared
         // merged-context proxy.
-        const _isComplex = p => !p || p.includes('.') || p.startsWith('_') || p === '$item' || p === '$this' || (p in state) || (p in computed);
+        const _isComplex = p => !p || /[.[]/.test(p) || p.startsWith('_') || p === '$item' || p === '$this' || (p in state) || (p in computed);
         const needsProxy = bindings.some(b => _isComplex(b.path)) || (rootBindPath != null && _isComplex(rootBindPath));
 
         let currentItem = null;
@@ -4671,7 +4711,8 @@ export const ListRendererMethods = {
             kind: 'expr',
             code: b.expression || b.path,
             reads: b.expressionVars || (b.expression ? this._extractExpressionVars(b.expression) : []),
-            paths: b.expressionPaths || (b.expression ? this._extractExpressionPaths(b.expression) : null)
+            paths: b.expressionPaths || (b.expression ? this._extractExpressionPaths(b.expression) : null),
+            lookup: hasLookup(b.expression || b.path)
         });
         // A `computed:`-prefixed binding IS a computed reference: classify it
         // as 'computedName' (bare name) so the dependency walk evaluates it
@@ -4723,7 +4764,7 @@ export const ListRendererMethods = {
         }
 
         for (const mb of (metadata.models || [])) {
-            mb._deps = { kind: 'itemPath', reads: [mb.path], paths: null };
+            mb._deps = { kind: 'itemPath', reads: [pathResolver.normalize(mb.path)], paths: null };
         }
 
         for (const sh of (metadata.shows || [])) sh._deps = exprOrPath(sh);
@@ -4734,7 +4775,8 @@ export const ListRendererMethods = {
         if (rbm) {
             const rootDeps = [];
             const rootExpr = (field, code) => rootDeps.push({ field, kind: 'expr', code,
-                reads: this._extractExpressionVars(code), paths: this._extractExpressionPaths(code) });
+                reads: this._extractExpressionVars(code), paths: this._extractExpressionPaths(code),
+                lookup: hasLookup(code) });
             // Root bind/show: strip the computed: prefix into 'computedName'
             // (mirrors bindClassExpr below); prefixed forms previously stayed
             // 'path' with the prefix intact, which every walk consumer no-ops
@@ -4761,33 +4803,41 @@ export const ListRendererMethods = {
             rbm._deps = rootDeps;
         }
 
-        // Store fields read by name, as [entity, path, cached target] entries
-        // (one per distinct pair): `$k.time` and `external('k', 'time')` in
-        // any row binding. No binding descriptor above reads them
-        // (`external` is just an identifier there).
+        // Store fields read by name, as [entity, path, cached target, inner,
+        // cached chain, condition] entries (one per distinct read):
+        // `$k.time` and `external('k', 'time')` in any row binding. No binding
+        // descriptor above reads them (`external` is just an identifier there).
+        // What is inside the field is followed for a condition: the other
+        // bindings are evaluated under the list's frame, which links it.
         let ext = null;
         const seen = new Set();
-        const addExt = (s) => {
+        const addExt = (s, condition) => {
             if (!s || typeof s !== 'string') return;
             if (s.indexOf('$') !== -1 && this._normalizeStoreShorthands) s = this._normalizeStoreShorthands(s);
             if (s.indexOf('external(') === -1) return;
-            const re = /external\(\s*(['"])([^'"]+)\1\s*,\s*(['"])([^'"]+)\3\s*\)/g;
+            // The last part is what is read of an entry looked up by key, as
+            // `inner` is in rowChains.
+            const re = /external\(\s*(['"])([^'"]+)\1\s*,\s*(['"])([^'"]+)\3\s*\)(?:(?:\?\.)?(\[)[^\]]*\](?:\??\.([\w$]+))?)?/g;
             let m;
             while ((m = re.exec(s)) !== null) {
-                const key = m[2] + ' ' + m[4];
+                const inner = m[5] && (m[6] || '');
+                const key = m[2] + ' ' + m[4] + (condition ? ' ' + inner : '');
                 if (seen.has(key)) continue;
                 seen.add(key);
-                (ext || (ext = [])).push([m[2], m[4], null]);
+                (ext || (ext = [])).push([m[2], m[4], null, inner, null, condition]);
             }
         };
-        for (const arr of [metadata.bindings, metadata.htmlBindings, metadata.shows, metadata.renders]) {
+        for (const arr of [metadata.bindings, metadata.htmlBindings]) {
             if (arr) for (const b of arr) addExt(b.path);
+        }
+        for (const arr of [metadata.shows, metadata.renders]) {
+            if (arr) for (const b of arr) addExt(b.path, true);
         }
         for (const arr of [metadata.classBindings, metadata.styleBindings, metadata.attrBindings]) {
             if (arr) for (const b of arr) addExt(b.expression);
         }
         if (rbm) {
-            addExt(rbm.bindPath); addExt(rbm.showPath);
+            addExt(rbm.bindPath); addExt(rbm.showPath, true);
             addExt(rbm.bindClassExpr); addExt(rbm.bindStyleExpr); addExt(rbm.bindAttrExpr);
         }
         metadata._extReads = ext;
@@ -4900,6 +4950,8 @@ export const ListRendererMethods = {
                     return isClass && inState(r); // non-item read: ok (skip) only in a class binding
                 }
                 case 'expr': {
+                    // A lookup in the row has to be run to be followed.
+                    if (looksIntoRow(deps, sampleItem)) return false;
                     const reads = deps.reads || [];
                     for (let i = 0; i < reads.length; i++) {
                         const v = reads[i];

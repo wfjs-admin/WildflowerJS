@@ -486,7 +486,7 @@ const WF_ERRORS_DEV_ONLY = {
     ROW_LIST_PATH: { code: 'WF-519', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A dotted data-list path inside a list row reads the component when the component declares its first segment, and the row item otherwise' }) },
     ROOT_BLOCK_CONFLICT: { code: 'WF-520', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A component\'s tag and its root: block set the same attribute, style property or directive; the tag\'s value is used' }) },
     ROOT_BINDING_CHILD_SCOPE: { code: 'WF-521', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding on a nested component\'s root element reads the component around it, and names a value only the nested component has' }) },
-    BINDING_METHOD: { code: 'WF-522', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding names a component method, calls a computed, or shows a function; bindings read state and computeds' }) },
+    BINDING_METHOD: { code: 'WF-522', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A binding names a component method, calls a method on a store, calls a computed, or shows a function; bindings read state and computeds' }) },
     PROP_PATH_ROW_FIELD: { code: 'WF-523', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A data-prop path on a component in a list row is read from the parent, and the row has a field with that name too' }) },
     NAME_SHADOWS_STORE: { code: 'WF-524', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A $name reference reads a component, and a store or data-query has the same name' }) },
     COMPONENT_NOT_REGISTERED: { code: 'WF-525', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'An element inside a data-component was used, and no component of that name is registered' }) },
@@ -1036,7 +1036,7 @@ export class PathResolver {
             return parts;
         }
 
-        parts = path.split('.');
+        parts = this.normalize(path).split('.');
 
         // FIFO eviction (oldest inserted entry removed)
         if (this._pathSplitCache.size >= this._maxCacheSize) {
@@ -1061,7 +1061,10 @@ export class PathResolver {
 
         // Fast path for simple properties
         if (!path.includes('.')) {
-            return obj[path];
+            const value = obj[path];
+            if (value !== undefined || !path.includes('[')) return value;
+            const dotted = this.normalize(path);
+            return dotted === path ? undefined : this.get(obj, dotted);
         }
 
         const parts = this.split(path);
@@ -1088,6 +1091,7 @@ export class PathResolver {
             return false;
         }
 
+        path = this.normalize(path);
         if (!path.includes('.')) {
             obj[path] = value;
             return true;
@@ -1116,7 +1120,9 @@ export class PathResolver {
     }
 
     /**
-     * Normalize a path by converting bracket notation to dot notation
+     * Normalize a path by converting bracket notation to dot notation.
+     * One with anything but positions in its brackets, items[0][name], is a
+     * name and stays as written.
      * @param {string} path - The path to normalize (e.g., "items[0].name")
      * @returns {string} Normalized path (e.g., "items.0.name")
      */
@@ -1124,7 +1130,8 @@ export class PathResolver {
         if (!path || typeof path !== 'string') {
             return '';
         }
-        return path.replace(/\[(\d+)]/g, '.$1');
+        const dotted = path.replace(/\[(\d+)]/g, '.$1');
+        return dotted.includes('[') ? path : dotted;
     }
 
     /**
@@ -1148,6 +1155,23 @@ export class PathResolver {
 
 // Singleton instance for framework-wide use
 export const pathResolver = new PathResolver();
+
+/**
+ * Whether a binding is the length of a path, 0 where there is no array:
+ * items.length, marks[0].length, line-items.length. An expression that ends
+ * in .length, (tags || []).length, is not.
+ */
+export const isLengthPath = (path) => /^!?(?:[\w$:.-]|\[\d+\])+\.length$/.test(path);
+
+/**
+ * An expression with its lookups by a fixed key written as paths:
+ * marks[0].name as marks.0.name, cells['a'] as cells.a, user?.name as
+ * user.name. For finding what an expression reads; the result is not code to
+ * run.
+ */
+export const dotFixedKeys = (expression) =>
+    expression.replace(/\?\.(?=[A-Za-z_$])/g, '.').replace(/[\w$](?:\[(?:\d+|'[\w$]+'|"[\w$]+")\])+/g,
+        (m) => m.replace(/\[['"]?([\w$]+)['"]?\]/g, '.$1'));
 
 
 // ============================================================================
