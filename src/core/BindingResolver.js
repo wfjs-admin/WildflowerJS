@@ -14,7 +14,8 @@
  * @module BindingResolver
  */
 
-import { isLengthPath } from './wfUtils.js';
+import { nameRow } from './ExpressionEvaluator.js';
+import { isLengthPath, rowValue } from './wfUtils.js';
 
 export const BindingResolverMethods = {
 
@@ -38,7 +39,7 @@ export const BindingResolverMethods = {
         }
 
         // 2. .length shorthand
-        if (isLengthPath(path)) {
+        if (isLengthPath(path) && path !== '$this.length') {
             return { type: 'length', arrayPath: path.slice(0, -7) };
         }
 
@@ -217,7 +218,11 @@ export const BindingResolverMethods = {
                         )
                         : sm.evaluateComputed(desc.path);
                 } else {
-                    value = hasItem ? item[desc.path] : sm.getValue(desc.path);
+                    value = hasItem ? this._getValueFromItem(item, desc.path) : sm.getValue(desc.path);
+                    // A name the row lacks is the component's, as in
+                    // _resolveCompiledBinding.
+                    const outer = hasItem && value === undefined && scope.componentState;
+                    if (outer && desc.path in outer) value = outer[desc.path];
                 }
                 return desc.negate ? !value : value;
             }
@@ -255,6 +260,7 @@ export const BindingResolverMethods = {
             if (item && typeof item === 'object') {
                 Object.assign(mergedState, item);
             }
+            mergedState.$this = rowValue(item, componentInstance);
 
             if (itemIndex !== undefined && listLength !== undefined) {
                 Object.assign(mergedState, this._buildListContextVars(itemIndex, listLength));
@@ -309,8 +315,9 @@ export const BindingResolverMethods = {
      */
     _resolveRawBinding(rawPath, item, scope) {
         // Callers are list, portal and SSR code, all in tiers with lists.
-        if (!__FEATURE_LISTS__ || !rawPath || !item) return undefined;
-        const desc = this._classifyBinding(rawPath);
+        // A plain value's 0, '' or false is a row like any other.
+        if (!__FEATURE_LISTS__ || !rawPath || item === null || item === undefined) return undefined;
+        const desc = this._classifyBinding(nameRow(this, rawPath));
         return this._lookupFromItem(desc, item, scope);
     },
 

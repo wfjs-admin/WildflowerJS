@@ -116,12 +116,12 @@ describe(`tier and features (${LANE_TIER})`, () => {
 describe.skipIf(isMinifiedBuild())(`members the tier carries (${LANE_TIER})`, () => {
     const LIST_ONLY = [
         '_resolveCompiledBinding', '_cleanupContextsInSubtree', '_insideHiddenRender', '_getListItems',
-        '_getComponentId', '_applyEventConfiguration', '_findActionElementViaRegistry',
+        '_findActionElementViaRegistry',
         '_findActionElementViaMetadata', '_hasElementDelegation', '_markElementDelegation', '_rowTemplateBulkServed',
         '_findListItemAncestor',
     ]
     const LISTS_AND_POOLS = ['_findTemplate', '_buildElementsArrayFromMetadata']
-    const SSR_ONLY = ['_shouldPreventContentUpdate', '_executeFallbackModel', '_executeFallbackShow']
+    const SSR_ONLY = ['_executeFallbackModel', '_executeFallbackShow']
     const PLUGIN_ONLY = ['_registerPluginDependent', '_externalPluginGet']
     const DEV_ONLY = [
         '_warnRecordFieldMisses', '_devPropPathResolvable', '_devPropPathCandidates',
@@ -130,7 +130,7 @@ describe.skipIf(isMinifiedBuild())(`members the tier carries (${LANE_TIER})`, ()
         '_inferTypesFromState', '_inferTypeFromValue', '_levenshteinDistance',
         '_findSimilarPropertyNames', '_parseActionDefsSimple', '_bindingOrphanSweep', '_modifierFalsyValueSweep',
     ]
-    const DEV_ONLY_LISTS = ['_assertStandaloneCollectorsAgree', '_escapeHTML']
+    const DEV_ONLY_LISTS = ['_escapeHTML']
     const DEV_ONLY_QUERY = ['_parseQueryExpect', '_queryExpectCheck', '_queryWarnRedirect', '_queryHeadersOriginMiss', '_queryOrphanSweep']
 
     const kinds = (names) => Object.fromEntries(names.map((n) => [n, typeof wf[n]]))
@@ -161,9 +161,8 @@ describe.skipIf(isMinifiedBuild())(`members the tier carries (${LANE_TIER})`, ()
 })
 
 // window.WF_ERRORS. A production file carries only the entries its own tier's
-// production code raises (WF_ERRORS_PROD in wfUtils.js), as
-// scripts/check-wf-errors-prod.cjs found them: seven in every tier, the
-// router's where the tier has a router, and the query's where it has
+// production code raises (WF_ERRORS_PROD in wfUtils.js): seven in every tier,
+// the router's where the tier has a router, and the query's where it has
 // queries. Development and raw files carry the whole table, including the
 // entries only dev diagnostics raise.
 describe(`window.WF_ERRORS (${LANE_TIER})`, () => {

@@ -102,6 +102,29 @@ let flushScheduled = false;
 let _onFlush = null;
 function setFlushObserver(fn) { _onFlush = fn; }
 
+// Paint observer: called with the owner id of an effect that paints a
+// component's DOM, just before it re-runs, and of a row sink or direct writer
+// just before it writes. The facade uses it to run a component's update hooks
+// once per repaint. Null while the facade has no hook to run, so a repaint
+// then costs one test; a hook it runs may set it to null.
+let _onPaint = null;
+function setPaintObserver(fn) { _onPaint = fn; }
+function paint(fn) {
+  // A hook run for an earlier list of the same write may have been the last.
+  if (_onPaint === null) return;
+  const o = fn._wfPaintOwner;
+  if (o !== undefined && o !== null) { _onPaint(o, true); return; }
+  // A combined sink (two lists over one item): each member paints its own.
+  const m = fn._wfSinks;
+  if (m !== undefined) for (let i = 0; i < m.length; i++) paint(m[i]);
+}
+// An item's owner record, or a combined one of several lists.
+function paintOwner(owner) {
+  const m = owner._wfOwners;
+  if (m === undefined) paint(owner.sink);
+  else for (let i = 0; i < m.length; i++) paint(m[i].sink);
+}
+
 const proxyCache = new WeakMap(); // one proxy per raw object (identity)
 // Per-object reactive-graph node maps, stored OFF the raw object (previously a
 // defineProperty'd non-enumerable NODES symbol). A side-table avoids the
@@ -171,6 +194,8 @@ class Node {
     // against the deps the run re-reads (link reuse; see track). Invariant when
     // not mid-run: _depIndex === sources.length.
     this._depIndex = 0;
+    // The component whose DOM this effect paints (its id), or null.
+    this.owner = null;
   }
 }
 
@@ -370,7 +395,11 @@ function notifyNode(target, key) {
     // with no node there are no observers to wake.
     if (__FEATURE_LISTS__) {
       const owner = listOwners.get(target);
-      if (owner !== undefined && owner.keys.indexOf(key) !== -1) { owner.sink(target, key); return true; }
+      if (owner !== undefined && owner.keys.indexOf(key) !== -1) {
+        if (_onPaint !== null) paintOwner(owner);
+        owner.sink(target, key);
+        return true;
+      }
     }
     return false;
   }
@@ -406,7 +435,7 @@ function notifyNode(target, key) {
   // never INVOKED, so a writer whose element has since detached cannot
   // self-clear on those writes — the stale dwEl/closure element lives until
   // the first observer-free write invokes it (false -> cleared below), a
-  // same-key replace re-stamps the leaf, or clearLeaf/clearRowStamps runs on
+  // same-key replace re-stamps the leaf, or clearRowStamps runs on
   // row removal. All three bounds hold, and detached-but-LIVE rows retain
   // their elements anyway (placeholder revival), so there is no net new
   // retention — pinned white-box in direct-writer-guard.test.js.
@@ -414,9 +443,12 @@ function notifyNode(target, key) {
   // the writer serves one list's row, and the other list's sink must run too.
   const shared = (node.flags & F_SHARED) !== 0;
   if (dw !== null && node.observers.length === 0 && !shared) {
+    // A leaf's owner is the component its direct writer paints (the text
+    // writer is one function shared by every row).
+    if (_onPaint !== null && node.owner !== null) _onPaint(node.owner, true);
     // Return DIRECT_HANDLED so the set trap also skips the onStateChange dispatch
     // (notify) for this write; the field is read by nothing else (the renderer's
-    // _reactiveGraphPureText gate + the observer check above), so there are no
+    // _reactiveGraphPureLeaves gate + the observer check above), so there are no
     // watchers/computeds/component renders to drive. The fast path returns
     // before its onStateChange, cutting the per-write dispatch that otherwise
     // dominates the steady-state update cost.
@@ -438,7 +470,7 @@ function notifyNode(target, key) {
   // bookkeeping is made throw-safe.
   try {
     if (shared) notifyShared(node, target, key);
-    else if (ls !== null && !sinkIsDead(ls)) ls(target, key);
+    else if (ls !== null && !sinkIsDead(ls)) { if (_onPaint !== null) paint(ls); ls(target, key); }
     else {
       // A sink left behind by a disposed list (a full clear drops rows without
       // per-leaf clears, and a static dispatcher's stamps outlive it) must not
@@ -448,7 +480,10 @@ function notifyNode(target, key) {
       // computed/watcher read that materialized the leaf) on an item a
       // uniform-stamp list owns: the owner sink still applies the row write.
       const owner = listOwners.get(target);
-      if (owner !== undefined && owner.keys.indexOf(key) !== -1) owner.sink(target, key);
+      if (owner !== undefined && owner.keys.indexOf(key) !== -1) {
+        if (_onPaint !== null) paintOwner(owner);
+        owner.sink(target, key);
+      }
     }
   } finally {
     const obs = node.observers;
@@ -496,6 +531,7 @@ function notifyShared(node, target, key) {
     node.directWriter = null;
     node.dwEl = null;
   }
+  if (_onPaint !== null) for (let i = 0; i < calls.length; i++) paint(calls[i]);
   if (calls.length === 1) calls[0](target, key);
   else if (calls.length > 1) callEach(calls, (s) => s(target, key));
 }
@@ -568,6 +604,15 @@ function updateIfNecessary(node) {
 }
 
 function runNode(node) {
+  // A run of an effect that paints a component: the observer runs the
+  // component's beforeUpdate here, before the effect writes and outside its
+  // tracking (a first run counts once the component has mounted: a list
+  // made later, or taken over at a write). The hook may destroy the
+  // component, which disposes the effect.
+  if (node.owner !== null && _onPaint !== null) {
+    _onPaint(node.owner, node.hasRun);
+    if (node.flags & F_DISPOSED) return;
+  }
   // Operation fast path: a structural list effect can carry a fastPath() that,
   // given the exact mutations recorded at the write site (see recordArrayWrite),
   // applies a targeted O(k) DOM update and returns true, skipping the
@@ -870,7 +915,7 @@ function linkLeaf(objOrProxy, key) {
 // observer mark/schedule. Used by the list renderer's targeted text path to
 // retire the per-item effect wake for pure-single-text fields. `objOrProxy` may
 // be a tree proxy (unwrapped via RAW) or a raw object. Pass `null` to clear.
-function setDirectWriter(objOrProxy, key, writerFn, el) {
+function setDirectWriter(objOrProxy, key, writerFn, el, owner) {
   if (!__FEATURE_LISTS__) return;
   if (objOrProxy === null || typeof objOrProxy !== 'object') return;
   const raw = objOrProxy[RAW] || objOrProxy;
@@ -879,11 +924,12 @@ function setDirectWriter(objOrProxy, key, writerFn, el) {
     // upgraded has nothing to clear).
     const map = nodeTableFor(raw).get(raw);
     const node = map && map.get(key);
-    if (node) { node.directWriter = null; node.dwEl = null; }
+    if (node) { node.directWriter = null; node.dwEl = null; node.owner = null; }
     return;
   }
   const node = getNode(raw, key);
   node.directWriter = writerFn;
+  node.owner = owner || null;
   // Shared-writer path stores the target element here; closure writers pass no
   // el (dwEl stays null). Clearing (writerFn===null) also drops the el ref so a
   // detached row isn't pinned through the node.
@@ -1351,6 +1397,8 @@ function reactive(obj) {
   if (tree) return tree.proxy;
   const existing = proxyCache.get(obj);
   if (existing) return existing;
+  // A Date, Map or Set works only as itself: its methods throw on a proxy.
+  if (!isTreeModelled(obj)) return obj;
   const p = new Proxy(obj, handlers);
   proxyCache.set(obj, p);
   return p;
@@ -1854,6 +1902,7 @@ function effect(fn, opts) {
   const node = new Node(EFFECT, null, fn);
   if (opts && opts.stable) node.flags |= F_STABLE;
   if (opts && opts.sync) node.flags |= F_SYNC;
+  if (opts && opts.owner) node.owner = opts.owner;
   node.color = DIRTY;
   updateIfNecessary(node); // run immediately to collect deps
   const dispose = function () { disposeNode(node); };
@@ -1941,6 +1990,7 @@ export {
   beginBatchScope,
   endBatchScope,
   setFlushObserver,
+  setPaintObserver,
   F_REENTERED,
   F_PULL,
   // probes

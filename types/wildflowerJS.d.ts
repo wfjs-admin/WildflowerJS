@@ -2,7 +2,7 @@
  * WildflowerJS TypeScript Definitions
  * A lightweight reactive framework with no build step required
  *
- * @version 1.6.5
+ * @version 1.7.0
  * @license MIT
  *
  * The script-tag bundles assign `window.wildflower`. The ESM bundles export
@@ -89,6 +89,13 @@ export interface WildflowerOptions {
   htmlSanitizer?: ((html: string) => string) | null;
 
   /**
+   * Move focus to the first failing field after a failed submit; where touch
+   * is the main input and the on-screen keyboard is closed, scroll to it
+   * instead (default: true)
+   */
+  focusInvalid?: boolean;
+
+  /**
    * Default request headers for data queries, keyed by origin
    * ('https://api.example.com') or 'self' for the document's own origin.
    * A query's own `headers:` declaration wins over these.
@@ -168,12 +175,12 @@ export interface ComponentDefinitionFields<TState extends ComponentState = Compo
   init?: (this: ComponentThis<TState>) => void;
 
   /**
-   * Lifecycle: called after the DOM has been updated for a change. Do not
-   * rely on the parameters. A write to the component's own state may pass
-   * them, and a store or prop change passes none. Read what the hook needs
-   * from `this`, or use `watch` to act on one value's change.
+   * Lifecycle: called once in the frame after one in which the component
+   * changed, when every change of that frame has reached the DOM. It is
+   * passed nothing: read what the hook needs from `this`, or use `watch` to
+   * act on one value's change.
    */
-  onUpdate?: (this: ComponentThis<TState>, path?: string, newValue?: any, oldValue?: any) => void;
+  onUpdate?: (this: ComponentThis<TState>) => void;
 
   /** Lifecycle: called before component is destroyed (while bindings still active) */
   beforeDestroy?: (this: ComponentThis<TState>) => void;
@@ -222,7 +229,7 @@ export interface ComponentDefinitionFields<TState extends ComponentState = Compo
    */
   root?: RootBlock;
 
-  /** Lifecycle: called before each DOM update pass */
+  /** Lifecycle: called once for a frame in which the component changes, before the frame's first change reaches its DOM */
   beforeUpdate?: (this: ComponentThis<TState>) => void;
 
   /** Lifecycle: receives errors thrown by this component's methods and lifecycle hooks */
@@ -1307,7 +1314,8 @@ export type HookName =
   | 'component:afterUpdate'
   | 'component:beforeDestroy'
   | 'component:afterDestroy'
-  | 'component:onPropsChange';
+  | 'component:onPropsChange'
+  | 'component:onStateChange';
 
 /**
  * Hook handler function
@@ -1815,8 +1823,8 @@ export class WildflowerJS {
   setWfPrefixMode(exclusive: boolean): void;
 
   /**
-   * Add a hook to run before content updates (e.g., for syntax highlighting)
-   * @param hookFn - Hook function that returns true to prevent update
+   * Does nothing: a registered function is never called.
+   * @deprecated It will be removed in 2.0.
    */
   addBeforeContentUpdateHook(hookFn: (element: HTMLElement, content: string) => boolean): void;
 }

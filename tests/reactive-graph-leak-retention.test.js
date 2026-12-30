@@ -80,7 +80,6 @@ describe.skipIf(isMinifiedBuild())('Reactive-graph retention', () => {
     const listEl = component.querySelector('[data-list="items"]')
     const dispatcher = listEl._wfListSinkDispatcher
     expect(dispatcher).toBeDefined()
-    expect(dispatcher.computedRows).toBe(true)
     expect(dispatcher.rows.size).toBeGreaterThan(0)
     // No per-row effects anywhere in the new world.
     expect(component.querySelector('.row')._wfDisposeEffect).toBeNull()

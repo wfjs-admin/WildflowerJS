@@ -301,8 +301,9 @@ declare namespace WF {
         };
         beforeInit?(): void | Promise<void>;
         init?(): void | Promise<void>;
+        /** Once for a frame in which the component changes, before the first change reaches its DOM. */
         beforeUpdate?(): void;
-        /** After any state change. Use watch for a specific path. */
+        /** Once in the frame after one in which the component changed. Use watch for a specific path. */
         onUpdate?(): void;
         beforeDestroy?(): void;
         destroy?(): void;
@@ -450,6 +451,12 @@ declare namespace WF {
         /** Process only data-wf-* attributes. */
         useWfPrefixOnly: boolean;
         strictProps: boolean;
+        /**
+         * Move focus to the first failing field after a failed submit; where
+         * touch is the main input and the on-screen keyboard is closed, scroll
+         * to it instead. Default true.
+         */
+        focusInvalid: boolean;
         /** ms to wait for subscribed stores before init(). Default 5000. */
         subscribeTimeout: number;
         forceCSPMode: boolean;
@@ -525,7 +532,7 @@ declare namespace WF {
     type HookName =
         | 'beforeInit' | 'afterInit'
         | 'component:beforeCreate' | 'component:created' | 'component:beforeDestroy' | 'component:destroyed'
-        | 'component:onPropsChange'
+        | 'component:onPropsChange' | 'component:onStateChange'
         | 'beforeRender' | 'afterRender'
         | 'beforeScan' | 'afterScan';
 

@@ -142,7 +142,6 @@
       "$_poolPrevRaw": "__pr",
       "$_poolPrevStyle": "__pj",
       "$_prevBoundClasses": "__pk",
-      "$_prevCompDepValues": "__pm",
       "$_refreshMapArray": "__rm",
       "$_renderContexts": "__ra",
       "$_rowList": "__rl",

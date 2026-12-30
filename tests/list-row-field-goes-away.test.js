@@ -112,6 +112,26 @@ describeIf('a list row whose item loses a field', () => {
         expect(notes()).toEqual(['none'])
     })
 
+    for (const [label, extra] of [['text only', '<b data-bind="name"></b>'], ['a store', '<b data-bind="$rfgStore.word"></b>']]) {
+        it(`a field that arrived by a write, then went with the item: a row with ${label}`, async () => {
+            const c = `rfg-${++seq}`
+            wildflower.store('rfgStore', { state: { word: 'w' } })
+            wildflower.component(c, { state: { items: [{ id: 1, name: 'Ann' }] } })
+            container.innerHTML = `<div data-component="${c}"><ul data-list="items" data-key="id"><template><li><i class="note" data-bind="note"></i>${extra}</li></template></ul></div>`
+            wildflower.scan(container)
+            await settle()
+            const inst = wildflower.getComponent(c)
+            inst.items[0].note = 'late'
+            await settle()
+            inst.items[0].note = 'later'
+            await settle()
+            expect(notes()).toEqual(['later'])
+            inst.items = [{ id: 1, name: 'Ann' }]
+            await settle()
+            expect(notes()).toEqual([''])
+        })
+    }
+
     it('an input bound to the field', async () => {
         const c = await mount(`<b data-bind="name + '!'"></b>`, null, { note: '<input class="note" data-bind="note">' })
         c.items = [{ id: 1, name: 'Ann' }, { id: 2, name: 'Bob', note: 'paid' }]

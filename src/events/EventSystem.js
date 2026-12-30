@@ -5,9 +5,10 @@
  */
 
 import { actionBoundElements, keyModifiersCache, boundActionsCache, storedTemplateCache, storedTemplatesCache } from '../core/DomMetadata.js';
-import { pathResolver, WF_ERRORS, wfError, isNegatedPath, isFormDispatched, stubReplayedEvents } from '../core/wfUtils.js';
+import { WF_ERRORS, wfError, isNegatedPath, isFormDispatched, stubReplayedEvents } from '../core/wfUtils.js';
 import { applyShow } from '../core/BindingWriters.js';
 import { getContextMethod } from '../state/ContextProxy.js';
+import { nameRow } from '../core/ExpressionEvaluator.js';
 
 // The options handed to the call when an action's delay has already been
 // waited out (see _handleActionWithContext / _runAction).
@@ -15,19 +16,35 @@ const NO_DELAY = { delay: 0 };
 // Components that have replayed a queued action since init (_runAction).
 const replayedOne = new WeakSet();
 
-// The options every action starts from; the element's data-event-* modifiers
-// are merged over them (_mergeEventConfigs).
-const DEFAULT_ACTION_CONFIG = Object.freeze({
-    // stopPropagation defaults to false so action handlers don't
-    // greedily consume bubbling events. This lets WF coexist with
-    // legacy delegation systems (jQuery $(document).on(...),
-    // native delegation, parent component listeners). Opt in to
-    // the old behavior per-element with `data-event-stop`.
-    stopPropagation: false,
-    preventDefault: true,
-    debounce: 0,
-    throttle: 0
-});
+// focus, blur, mouseenter and mouseleave do not bubble: a listener that
+// serves several elements hears each through the event that does.
+const BUBBLES_AS = { focus: 'focusin', blur: 'focusout', mouseenter: 'mouseover', mouseleave: 'mouseout' };
+const HEARD_FOR = { focusin: 'focus', focusout: 'blur', mouseover: 'mouseenter', mouseout: 'mouseleave' };
+
+// Types known to bubble: one listener on a list is enough for these. Any
+// other type also gets a capture listener (_addListGenericEventDelegation).
+const KNOWN_BUBBLING = new RegExp('^(key(down|up|press)|input|change|submit|click|dblclick|auxclick|contextmenu|wheel|focus(in|out)|' +
+    'mouse(over|out|down|up|move)|pointer(down|up|move|over|out|cancel)|touch(start|end|move|cancel)|' +
+    'drag(start|end|enter|over|leave)?|drop|copy|cut|paste)$');
+
+/**
+ * The declared action type an event on an element answers for: its own type
+ * when the element declares that, else the non-bubbling one it stands in
+ * for. Moving the pointer between two places inside the element is neither
+ * an enter nor a leave.
+ * @param {Event} event
+ * @param {HTMLElement} element - The action element
+ * @param {function(string): boolean} declares - Whether it declares a type
+ * @returns {string|null}
+ */
+function declaredTypeFor(event, element, declares)
+{
+    if (declares(event.type)) return event.type;
+    const type = HEARD_FOR[event.type];
+    if (!type || !declares(type)) return null;
+    const from = event.relatedTarget;
+    return type[0] === 'm' && from && element.contains(from) ? null : type;
+}
 
 // Modifier names usable in data-event-key-* attributes (bare or in combos).
 const _KEY_MODIFIER_NAMES = new Set(['ctrl', 'alt', 'shift', 'meta']);
@@ -80,68 +97,12 @@ const _eventCore = {
             ? [element, ...descendantActionElements]
             : descendantActionElements;
 
-        const actionElements = Array.from(allActionElements)
-            .filter(actionEl =>
-            {
-                // Skip elements rendered by data-use-template (they have their own action binding system)
-                if (actionEl.closest('[data-use-template-rendered]')) {
-                    return false;
-                }
-
-                // Skip elements inside a <template>: they belong to a list or
-                // pool template. Only reachable for <template> inside <svg>,
-                // which the parser leaves as an inert element with live children.
-                if (actionEl.closest('template')) {
-                    return false;
-                }
-
-                // Check if this action element is part of a nested list (support both prefixes)
-                const nestedListParent = actionEl.closest(this._attrSelector('list'));
-
-                const closestComponent = this._getComponentElement(actionEl);
-
-                if (closestComponent && closestComponent !== element) {
-                    // This action belongs to a child component, skip it
-                    return false;
-                }
-
-                // If the action's closest component IS this component, keep it.
-                // Handles components inside lists (an inner component sitting
-                // inside an outer component's list); the action belongs to
-                // this component regardless of list ancestry.
-                if (closestComponent === element) {
-                    return true;
-                }
-
-
-                // Keep only actions where:
-                // 1. They don't have a list parent (direct children)
-                // 2. OR their closest list parent is the current list element
-                if (!nestedListParent) {
-                    return true; // Direct component actions
-                }
-
-                if (nestedListParent === element) {
-                    return true; // List element is the component itself
-                }
-
-                // CRITICAL: Skip SSR list actions during initial binding phase
-                // They should only be bound during the SSR re-binding phase when list items exist
-                const ssrComponent = actionEl.closest(this._attrSelector('ssr', 'true'));
-                if (ssrComponent && nestedListParent) {
-                    const listItem = __FEATURE_LISTS__ ? this._findListItemAncestor(actionEl) : null;
-                    if (!listItem || listItem._listIndex === undefined) {
-                        // This is an SSR list action without list item marker - skip during initial binding
-                        // It will be processed during SSR re-binding phase
-                        return false;
-                    }
-                }
-
-                // Check if the list is a child of this component
-                const listParentComponent = this._getComponentElement(nestedListParent);
-                return listParentComponent === element;
-            });
-
+        // Leave out what data-use-template rendered (it binds its own actions),
+        // what sits in a <template> (a list or pool template; only reachable
+        // for one inside <svg>, which the parser leaves inert with live
+        // children), and what belongs to a child component.
+        const actionElements = Array.from(allActionElements).filter(actionEl =>
+            !actionEl.closest('template') && !this._inSlotOf(actionEl, element) && this._getComponentElement(actionEl) === element);
 
         actionElements.forEach(el =>
         {
@@ -192,7 +153,7 @@ const _eventCore = {
             }
 
             // Parse attribute-based configuration
-            const attrConfig = this._parseEventModifiers(el);
+            const actionConfig = this._parseEventModifiers(el);
             // Parse actions (can have multiple space-separated actions) - support both prefixes
             const actionDefs = this._parseActions(this._getAttr(el, 'action'));
 
@@ -206,35 +167,11 @@ const _eventCore = {
                     return;
                 }
 
-                let actionContext;
-                if (this._contextSystemInitialized)
-                {
-                    actionContext = this._contextRecords.createActionContext(
-                        methodName,
-                        instance,
-                        el,
-                        methodName,
-                        eventType
-                    );
-                }
-
-                // Store parsed action args on the context for use at invocation time
-                if (actionContext && actionArgs && actionArgs.length > 0)
-                {
-                    actionContext.data.actionArgs = actionArgs;
-                }
-
-                // The default options, merged with the element's own modifiers.
-                const actionConfig = this._mergeEventConfigs(DEFAULT_ACTION_CONFIG, attrConfig);
-
-                // If we have a context, store options. `bound` says this
-                // record has a listener of its own, which applies once /
-                // throttle; the dispatcher leaves those to it.
-                if (actionContext)
-                {
-                    actionContext.data.options = actionConfig;
-                    actionContext.data.bound = true;
-                }
+                // `bound` says this record has a listener of its own, which
+                // applies once / throttle; the dispatcher leaves those to it.
+                const actionContext = this._contextRecords.createActionContext(methodName, instance, el, eventType, actionArgs);
+                actionContext.data.options = actionConfig;
+                actionContext.data.bound = true;
 
                 // Create a unique key for this action
                 // Unique per binding: destroy removes each listener by this key.
@@ -328,9 +265,7 @@ const _eventCore = {
         const meta = data.meta;
         let options = (meta && meta._options) ? meta._options[key] : undefined;
         if (options === undefined) {
-            options = this._mergeEventConfigs(
-                DEFAULT_ACTION_CONFIG,
-                this._parseEventModifiers(actionContext.element));
+            options = this._parseEventModifiers(actionContext.element);
             if (meta) (meta._options || (meta._options = {}))[key] = options;
         }
         (data._options || (data._options = {}))[key] = options;
@@ -360,62 +295,21 @@ const _eventCore = {
             return;
         }
 
-        // Resolve which handler (methodName + args) matches the incoming
-        // event. List-row elements with multiple actions on one tag (e.g.
-        // `data-action="click:open mouseenter:hover"`) accumulate all
-        // declared (eventType → handler) pairs on data.eventHandlers.
-        // When that map exists, route by event.type through it. Otherwise
-        // fall back to the single primary event on data.event.
-        let actionArgs = actionContext.data?.actionArgs;
         // The event type the action was DECLARED for (focus for a focusin,
         // mouseenter for a mouseover that crossed in): what its options and
-        // its once / debounce / throttle state are kept under.
-        let actionType = actionContext.data?.event || event.type;
-        // Only list rows build data.eventHandlers (ListItemBinding and the
-        // list delegation), so a tier without lists never routes through it.
-        const eventHandlers = __FEATURE_LISTS__ ? actionContext.data?.eventHandlers : null;
+        // its once / debounce / throttle state are kept under. A record
+        // holds one type (data.event), or, for a list-row element with
+        // several actions on one tag, a map of them (data.eventHandlers).
+        const data = actionContext.data;
+        const eventHandlers = __FEATURE_LISTS__ ? data.eventHandlers : null;
+        const actionType = declaredTypeFor(event, element,
+            type => eventHandlers ? eventHandlers.has(type) : data.event === type);
+        if (!actionType) return;
+        let actionArgs = data.actionArgs;
         if (eventHandlers) {
-            const eventType = event.type;
-            actionType = eventType;
-            let handler = eventHandlers.get(eventType) || null;
-            if (!handler && eventType === 'focusin' && (handler = eventHandlers.get('focus') || null)) actionType = 'focus';
-            if (!handler && eventType === 'focusout' && (handler = eventHandlers.get('blur') || null)) actionType = 'blur';
-            if (!handler && eventType === 'mouseover' && eventHandlers.has('mouseenter')) {
-                const rel = event.relatedTarget;
-                if (!(rel && element.contains(rel))) { handler = eventHandlers.get('mouseenter'); actionType = 'mouseenter'; }
-            }
-            if (!handler && eventType === 'mouseout' && eventHandlers.has('mouseleave')) {
-                const rel = event.relatedTarget;
-                if (!(rel && element.contains(rel))) { handler = eventHandlers.get('mouseleave'); actionType = 'mouseleave'; }
-            }
-            if (!handler) return;
+            const handler = eventHandlers.get(actionType);
             methodName = handler.methodName;
-            actionArgs = (handler.args && handler.args.length) ? handler.args : actionArgs;
-        } else {
-            // Event type guard: the context stores the event type it was registered for
-            // (e.g., "keydown"). Multiple delegation handlers (click, keydown, etc.) all
-            // call this method, so verify the incoming event matches the registered type.
-            // This prevents click delegation from invoking keydown handlers, and vice versa.
-            // Note: focus/blur delegation uses focusin/focusout (which bubble), so map them.
-            // Same idea for mouseenter/mouseleave: delegated via the bubbling
-            // mouseover/mouseout, then gated here by a relatedTarget check so the
-            // handler only fires when the cursor actually crosses the element.
-            const contextEventType = actionContext.data?.event;
-            if (contextEventType) {
-                const eventType = event.type;
-                let matches = eventType === contextEventType
-                    || (eventType === 'focusin' && contextEventType === 'focus')
-                    || (eventType === 'focusout' && contextEventType === 'blur');
-                if (!matches && eventType === 'mouseover' && contextEventType === 'mouseenter') {
-                    const rel = event.relatedTarget;
-                    if (!(rel && element.contains(rel))) matches = true;
-                }
-                if (!matches && eventType === 'mouseout' && contextEventType === 'mouseleave') {
-                    const rel = event.relatedTarget;
-                    if (!(rel && element.contains(rel))) matches = true;
-                }
-                if (!matches) return;
-            }
+            if (handler.args && handler.args.length) actionArgs = handler.args;
         }
 
         // Check key modifiers for keyboard events BEFORE executing handler
@@ -433,7 +327,6 @@ const _eventCore = {
         // records it makes. Every other record (a list row's, one made for
         // re-inserted or portaled content) is made without them and gets them
         // here, on first use.
-        const data = actionContext.data;
         let options = data.options;
         let key = null;   // what this action's options and state are kept under
         if (!options) {
@@ -606,6 +499,9 @@ const _eventCore = {
         }
         } // end if (__FEATURE_LISTS__) — list-item detail building
 
+        const slot = this._slotContextFor(element, componentInstance);
+        if (slot) detail = this._slotDetail(slot);
+
         if (actionArgs && actionArgs.length > 0) { detail.args = actionArgs; }
         this._invokeActionHandler(componentInstance, methodName, event, element, detail, actionArgs, options);
     },
@@ -684,20 +580,6 @@ const _eventCore = {
  * list pipeline calls into these methods.
  */
 export const ListEventDelegationMethods = {
-    _applyEventConfiguration(event, config)
-    {
-        // Apply stopPropagation if configured
-        if (config.stopPropagation)
-        {
-            event.stopPropagation();
-        }
-
-        // Apply preventDefault if configured
-        if (config.preventDefault)
-        {
-            event.preventDefault();
-        }
-    },
     /**
      * Find an action element by walking up from target and checking the context registry
      * Used for attribute-stripped templates where data-action has been removed
@@ -902,69 +784,22 @@ export const ListEventDelegationMethods = {
         // Mark as having delegation set up
         this._markElementDelegation(listElement, path);
 
-        // Get or ensure list context if context system is initialized
-        let listContext = null;
-
-        if (this._contextSystemInitialized)
+        // Every action finds its row's list through the list element.
+        if (!listElement._listContext && path)
         {
-            // List contexts are plain objects stored on the element.
-            listContext = listElement._listContext;
+            const listContext = this._createListContext(
+                path,
+                instance.stateManager.getValue(this._listPathBare(path)),
+                instance
+            );
+            listElement._listContext = listContext;
+            listContext.element = listElement;
 
-            // If not found, create a new one
-            if (!listContext && path)
-            {
-                // Get data directly from component state
-                // The computed: prefix is optional (computed:a.b reads a.b).
-                let data = instance.stateManager.getValue(this._listPathBare(path));
-
-                // Create list context
-                listContext = this._createListContext(
-                    path,
-                    data,
-                    instance
-                );
-
-                // Store bidirectional references
-                listElement._listContext = listContext;
-                listContext.element = listElement;
-
-                // Register with instance's contexts
-                if (!instance._listContexts)
-                {
-                    instance._listContexts = new Map();
-                }
-                if (!instance._listContexts.has(path))
-                {
-                    instance._listContexts.set(path, listContext);
-                }
-            }
+            if (!instance._listContexts) instance._listContexts = new Map();
+            if (!instance._listContexts.has(path)) instance._listContexts.set(path, listContext);
         }
 
-
-        // Add click delegation for all action elements. Resolution, boundary
-        // checks, nested-component routing, and the handler cascade live in
-        // the shared _dispatchDelegatedListEvent; the resolver encodes the
-        // click-family rule (forms are submit-handled; any other element
-        // answers for a click when it declares a click action).
-        listElement.addEventListener('click', (event) =>
-        {
-            this._dispatchDelegatedListEvent(event, listElement, instance, listContext, path,
-                (actionEl, evt, meta) => (actionEl.tagName !== 'FORM' && this._declaresAction(actionEl, 'click', meta)) ? 'click' : null);
-        });
-
-        // No submit listener here: a form's submit is dispatched in one place
-        // for every form, in or out of a list (FormHandling._handleFormSubmit).
-
-        // Add focus/blur delegation using focusin/focusout (which bubble, unlike focus/blur)
-        // This enables data-action="focus:handler" and data-action="blur:handler" in list items
-        this._addListFocusBlurDelegation(listElement, instance, listContext, path);
-
-        // Add delegation for keyboard and input events (keydown, keyup, input, change, etc.)
-        // Click and focus/blur are already handled above (submit is not a list concern:
-        // FormHandling._handleFormSubmit dispatches it). This covers remaining event types
-        // found in data-action attributes within the list template.
-        this._addListGenericEventDelegation(listElement, instance, listContext, path);
-
+        this._addListGenericEventDelegation(listElement, instance);
     },
     /**
      * Shared dispatch core for all delegated list events (click, focus/blur,
@@ -981,24 +816,30 @@ export const ListEventDelegationMethods = {
      *    THIS list (nested lists must not steal each other's events).
      * 4. Nested-component routing: actions inside a child component dispatch
      *    against that component's instance.
-     * 5. Handler cascade: list-item context → stored/registry context →
-     *    context-based fallback.
-     *
-     * Fixes 2 and 3 originally existed only in the click pipeline; the other
-     * event families silently dropped the same cases until unification.
      *
      * @param {Event} event - The DOM event
      * @param {HTMLElement} listElement - The owning list container
      * @param {Object} instance - The list-owning component instance
-     * @param {Object} listContext - The list context
-     * @param {string} path - The list data path
-     * @param {Function} resolveDispatchType - (actionEl, event) → event-type
-     *   string to dispatch under, or null to ignore this event for this
-     *   element. Per-family matching rules live in this closure.
+     * @param {boolean} [ownOnly=false] - Only an action on the event's own
+     *   target answers (an event that does not bubble)
      * @private
      */
-    _dispatchDelegatedListEvent(event, listElement, instance, listContext, path, resolveDispatchType)
+    _dispatchDelegatedListEvent(event, listElement, instance, ownOnly = false)
     {
+        // The type an element's action is dispatched under, or null when the
+        // element takes no part in this event. A form's own submit (and the
+        // bare name that means submit) is FormHandling._handleFormSubmit's.
+        // A submit action on another row element runs when a form inside it
+        // is submitted; that form may have no action of its own, and the
+        // submit dispatcher leaves such a form alone, so the submit is
+        // prevented here: it does not also send the page away.
+        const resolveDispatchType = (el, meta) => {
+            if ((ownOnly && event.target !== el) || isFormDispatched(el, event.type)) return null;
+            const type = declaredTypeFor(event, el, t => this._declaresAction(el, t, meta));
+            if (type === 'submit') event.preventDefault();
+            return type;
+        };
+
         // Common case: the target sits inside one of this list's rows. One
         // walk resolves the row, the action element and any nested component
         // root; the cascade below then runs with everything in hand.
@@ -1055,7 +896,7 @@ export const ListEventDelegationMethods = {
                 // an event inside its own element, which goes on to whatever
                 // is further out. (Such an element never has a record here.)
                 if (meta !== null ? meta.hasEventOutside === true : (hasAttr && this._hasAttr(el, 'event-outside'))) continue;
-                const type = resolveDispatchType(el, event, meta);
+                const type = resolveDispatchType(el, meta);
                 if (type) { actionEl = el; metaAction = meta; dispatchEventType = type; break; }
             }
             if (actionEl === null) return;
@@ -1087,16 +928,7 @@ export const ListEventDelegationMethods = {
                 }
             }
 
-            const currentListContext = listElement._listContext;
-            if (currentListContext) {
-                const handled = this._handleDelegatedActionWithListItem(
-                    actionEl, row, currentListContext, listElement,
-                    event, targetInstance, dispatchEventType
-                );
-                if (handled) return;
-            }
-            if (this._handleDelegatedActionFromContext(actionEl, event, dispatchEventType)) return;
-            this._handleDelegatedActionFallback(actionEl, event, targetInstance, listContext, path, dispatchEventType);
+            this._handleDelegatedActionWithListItem(actionEl, row, listElement._listContext, event, targetInstance, dispatchEventType);
             return;
         }
 
@@ -1139,7 +971,7 @@ export const ListEventDelegationMethods = {
             if (!actionEl) return;
             const record = actionEl._actionContext;
             if (!(record != null && record.data.bound === true) && !this._hasAttr(actionEl, 'event-outside')) {
-                dispatchEventType = resolveDispatchType(actionEl, event);
+                dispatchEventType = resolveDispatchType(actionEl);
                 if (dispatchEventType) break;
             }
             if (actionEl === listElement) return;
@@ -1152,7 +984,7 @@ export const ListEventDelegationMethods = {
         // root is itself a nested list (closest() would return the row). And
         // an action on a nested list's CONTAINER belongs to the list whose
         // row the container sits in, not to the list it renders.
-        let closestList = (actionEl._listIndex !== undefined || this._hasAttr(actionEl, 'list'))
+        const closestList = (actionEl._listIndex !== undefined || this._hasAttr(actionEl, 'list'))
             ? this._findRowList(actionEl)
             : actionEl.closest(this._attrSelector('list'));
         if (closestList !== listElement) {
@@ -1161,7 +993,6 @@ export const ListEventDelegationMethods = {
             const row = this._findListItemAncestor(stripped);
             if (!row || row.parentElement !== listElement) return;
             actionEl = stripped;
-            closestList = listElement;
         }
 
         // Route to a nested component's instance when the action element
@@ -1176,25 +1007,8 @@ export const ListEventDelegationMethods = {
             }
         }
 
-        // Handler cascade: list-item context first.
-        if (closestList && closestList._listContext) {
-            const currentListContext = closestList._listContext;
-            const listItem = this._findListItemForAction(actionEl, closestList);
-
-            if (listItem) {
-                const handled = this._handleDelegatedActionWithListItem(
-                    actionEl, listItem, currentListContext, closestList,
-                    event, targetInstance, dispatchEventType
-                );
-                if (handled) return;
-            }
-        }
-
-        // Then stored/registry context.
-        if (this._handleDelegatedActionFromContext(actionEl, event, dispatchEventType)) return;
-
-        // Finally the context-based fallback.
-        this._handleDelegatedActionFallback(actionEl, event, targetInstance, listContext, path, dispatchEventType);
+        const listItem = this._findListItemForAction(actionEl, listElement);
+        if (listItem) this._handleDelegatedActionWithListItem(actionEl, listItem, listElement._listContext, event, targetInstance, dispatchEventType);
     },
     /**
      * One upward walk from an event target to this list's container. Finds
@@ -1354,141 +1168,28 @@ export const ListEventDelegationMethods = {
                 continue;
             }
             const record = this._contextRecords.createActionContext(
-                methodName, componentInstance, actionEl, methodName, eventType, listContext, itemIndex
+                methodName, componentInstance, actionEl, eventType, actionArgs, listContext, itemIndex
             );
-            if (record) {
-                if (actionArgs && actionArgs.length > 0) record.data.actionArgs = actionArgs;
-                // Which compiled action this record is for: its options are
-                // the same for every row of the template, and are worked out
-                // once there (see _actionOptions).
-                record.data.meta = metaAction;
-            }
+            // Which compiled action this record is for: its options are the
+            // same for every row of the template, and are worked out once
+            // there (see _actionOptions).
+            record.data.meta = metaAction;
         }
         return actionEl._actionContext != null;
     },
     /**
-     * Per-family matcher for focus/blur delegation: does this action element
-     * declare the given focus-family action (focus/blur, or the raw
-     * focusin/focusout)? (It used to read only the FIRST event of an
-     * element's record, so on a stripped row `click:open focus:hilite`
-     * stopped answering for focus once the record existed.)
-     * @private
-     */
-    _focusActionMatches(actionEl, bubblingEvent, actionEvent, meta)
-    {
-        return this._declaresAction(actionEl, actionEvent, meta) || this._declaresAction(actionEl, bubblingEvent, meta);
-    },
-    /**
-     * Per-family resolver for generic event delegation (keyboard, input,
-     * change, mouseover/mouseout): verify the action element declares this
-     * event type, and synthesize mouseenter/mouseleave from mouseover/mouseout
-     * via the standard relatedTarget containment check. Returns the event-type
-     * name to dispatch under, or null when this element declares no action
-     * for it (the dispatcher then asks the next element out).
-     * @private
-     */
-    _resolveGenericDispatchType(actionEl, event, eventType, meta)
-    {
-        if (this._declaresAction(actionEl, eventType, meta)) {
-            // Direct match: dispatch as-is.
-            return eventType;
-        }
-        if (eventType === 'mouseover' && this._declaresAction(actionEl, 'mouseenter', meta)) {
-            // Synthesize mouseenter: only fire when the cursor crosses INTO
-            // this action element from outside.
-            const rel = event.relatedTarget;
-            if (rel && actionEl.contains(rel)) return null;
-            return 'mouseenter';
-        }
-        if (eventType === 'mouseout' && this._declaresAction(actionEl, 'mouseleave', meta)) {
-            // Synthesize mouseleave: only fire when the cursor crosses OUT of
-            // this action element.
-            const rel = event.relatedTarget;
-            if (rel && actionEl.contains(rel)) return null;
-            return 'mouseleave';
-        }
-        return null;
-    },
-    /**
-     * Add focus/blur event delegation for list items
-     * Focus and blur events don't bubble, so we use focusin/focusout (which do bubble)
-     * and map them to focus/blur action handlers
-     * @param {HTMLElement} listElement - The list container element
-     * @param {Object} instance - The component instance
-     * @param {Object} listContext - The list context
-     * @param {string} path - The list data path
-     * @private
-     */
-    _addListFocusBlurDelegation(listElement, instance, listContext, path)
-    {
-        // Map of bubbling events to their non-bubbling counterparts for action lookup
-        const eventMap = {
-            'focusin': 'focus',
-            'focusout': 'blur'
-        };
-
-        // Handler factory for focus-related events. The shared dispatcher does
-        // resolution/boundary/routing/cascade; the resolver answers "does this
-        // element declare this focus-family action" via _focusActionMatches.
-        const createFocusHandler = (bubblingEvent, actionEvent) => {
-            return (event) => {
-                this._dispatchDelegatedListEvent(event, listElement, instance, listContext, path,
-                    (actionEl, evt, meta) => this._focusActionMatches(actionEl, bubblingEvent, actionEvent, meta) ? actionEvent : null);
-            };
-        };
-
-        // Add listeners for focusin and focusout
-        listElement.addEventListener('focusin', createFocusHandler('focusin', 'focus'));
-        listElement.addEventListener('focusout', createFocusHandler('focusout', 'blur'));
-    },
-
-    /**
-     * Add delegated event listeners for the non-click, non-focus events
-     * declared by data-action attributes within a list template: keydown,
-     * input, change, dblclick, a custom event, whatever the template names.
-     *
-     * Scans the list's template for data-action attributes, extracts unique event types,
-     * and registers a delegated listener on the list container for each one.
-     * A type not known to bubble also gets a capture listener, which handles
-     * the event only on the element it happens on.
+     * Listen on a list's container for every event type its rows' actions
+     * declare: click and focus always, the rest as the template names them.
      *
      * @param {HTMLElement} listElement - The list container element
      * @param {Object} instance - The component instance
-     * @param {Object} listContext - The list context
-     * @param {string} path - The list data path
      * @private
      */
-    _addListGenericEventDelegation(listElement, instance, listContext, path)
+    _addListGenericEventDelegation(listElement, instance)
     {
-        // Scan template for data-action attributes to determine which event types
-        // are actually needed. Avoids binding 5 listeners to every list container
-        // when most templates only use click (handled separately).
-        //
-        // mouseover/mouseout bubble and delegate cleanly. mouseenter/mouseleave
-        // do not bubble; they're synthesized here from mouseover/mouseout by
-        // checking event.relatedTarget against the action element's containment.
-        // Standard browser semantics: a mouseover whose relatedTarget is
-        // outside the element counts as "entering" it; same idea for mouseout.
         const ALL_GENERIC_EVENTS = ['keydown', 'keyup', 'keypress', 'input', 'change', 'mouseover', 'mouseout'];
-        const SYNTHESIZED_FROM = { mouseenter: 'mouseover', mouseleave: 'mouseout' };
-        // Types the list already has a listener for (click, focus and blur
-        // through focusin/focusout).
-        const OWN_LISTENER = { click: 1, focus: 1, blur: 1, focusin: 1, focusout: 1 };
-        // Types known to bubble: one listener is enough for these. Any other
-        // type also gets a capture listener (see register below).
-        const KNOWN_BUBBLING = {
-            keydown: 1, keyup: 1, keypress: 1, input: 1, change: 1, submit: 1,
-            mouseover: 1, mouseout: 1, mousedown: 1, mouseup: 1, mousemove: 1,
-            dblclick: 1, contextmenu: 1, auxclick: 1, wheel: 1,
-            pointerdown: 1, pointerup: 1, pointermove: 1, pointerover: 1, pointerout: 1, pointercancel: 1,
-            touchstart: 1, touchend: 1, touchmove: 1, touchcancel: 1,
-            dragstart: 1, drag: 1, dragend: 1, dragenter: 1, dragover: 1, dragleave: 1, drop: 1,
-            copy: 1, cut: 1, paste: 1
-        };
 
-        // Register a delegated listener for one event type, once. The shared
-        // dispatcher does resolution/boundary/routing/cascade; the resolver
-        // verifies the declared event type and synthesizes mouseenter/leave.
+        // Register a delegated listener for one event type, once.
         //
         // Kept on the list element, because the template is not the only
         // source of row actions: the app can put markup into a rendered row
@@ -1496,49 +1197,24 @@ export const ListEventDelegationMethods = {
         // to listen for whatever that markup declares (_bindComponentActions).
         const registered = new Set();
         const register = (type) => {
-            // Synthesized enter/leave: register the underlying bubbling event
-            // so per-row mouseenter/mouseleave handlers reach this path.
-            if (SYNTHESIZED_FROM[type]) type = SYNTHESIZED_FROM[type];
-            if (OWN_LISTENER[type] || registered.has(type)) return;
+            type = BUBBLES_AS[type] || type;
+            if (registered.has(type)) return;
             registered.add(type);
-            listElement.addEventListener(type, type === 'submit'
-                // A form's own submit action is the submit dispatcher's
-                // (FormHandling._handleFormSubmit); a submit action on
-                // another row element still runs when a form inside it is
-                // submitted. That form may have no action of its own, and
-                // the submit dispatcher leaves an action-less form in a row
-                // alone, so the submit is prevented here: an element that
-                // handles the submit does not also send the page away.
-                ? (event) => {
-                    this._dispatchDelegatedListEvent(event, listElement, instance, listContext, path,
-                        (actionEl, evt, meta) => {
-                            if (actionEl.tagName === 'FORM') return null;
-                            const resolved = this._resolveGenericDispatchType(actionEl, evt, type, meta);
-                            if (resolved) evt.preventDefault();
-                            return resolved;
-                        });
-                }
-                : (event) => {
-                    this._dispatchDelegatedListEvent(event, listElement, instance, listContext, path,
-                        (actionEl, evt, meta) => isFormDispatched(actionEl, type)
-                            ? null
-                            : this._resolveGenericDispatchType(actionEl, evt, type, meta));
-                });
+            listElement.addEventListener(type, (event) => {
+                this._dispatchDelegatedListEvent(event, listElement, instance);
+            });
             // An event that does not bubble never reaches the listener above.
             // For any type not known to bubble, catch it on the way down
             // instead, and only for the element it happens on (media events,
             // scroll, a CustomEvent dispatched without `bubbles`).
-            if (!KNOWN_BUBBLING[type]) {
+            if (!KNOWN_BUBBLING.test(type)) {
                 listElement.addEventListener(type, (event) => {
-                    if (event.bubbles) return;
-                    this._dispatchDelegatedListEvent(event, listElement, instance, listContext, path,
-                        (actionEl, evt, meta) => (evt.target !== actionEl)
-                            ? null
-                            : this._resolveGenericDispatchType(actionEl, evt, type, meta));
+                    if (!event.bubbles) this._dispatchDelegatedListEvent(event, listElement, instance, true);
                 }, true);
             }
         };
         listElement._wfDelegateType = register;
+        for (const type of ['click', 'focus', 'blur']) register(type);
 
         // The types declared by an action attribute: "event:method" parts.
         // (Every declared type gets a listener, whatever it is: dblclick,
@@ -1649,16 +1325,14 @@ export const ListEventDelegationMethods = {
      * @param {HTMLElement} actionEl - The action element
      * @param {HTMLElement} listItem - The list item element
      * @param {Object} listContext - The list context
-     * @param {HTMLElement} closestList - The closest list element
      * @param {Event} event - The click event
      * @param {Object} instance - The component instance
-     * @returns {boolean} True if action was handled, false otherwise
+     * @param {string} type - The declared event type the action answers for
      * @private
      */
-    _handleDelegatedActionWithListItem(actionEl, listItem, listContext, closestList, event, instance, actionEventType = null)
+    _handleDelegatedActionWithListItem(actionEl, listItem, listContext, event, instance, type)
     {
         const index = listItem._listIndex;
-        if (isNaN(index)) return false;
 
         // An element that already carries its record needs no row-wide
         // context creation (records are built per element on first touch);
@@ -1688,7 +1362,6 @@ export const ListEventDelegationMethods = {
             // A record made for one of the element's actions (some routes
             // make it for the action first used) has to answer for the
             // others too, or the second action on the element never runs.
-            const type = actionEventType || event.type;
             const handlers = existingContext.data.eventHandlers;
             if (!(handlers ? handlers.has(type) : existingContext.data.event === type)) {
                 const defs = this._actionDefsOf(actionEl, null);
@@ -1696,179 +1369,23 @@ export const ListEventDelegationMethods = {
             }
 
             this._handleActionWithContext(existingContext, event);
-            return true;
+            return;
         }
 
-        // Create context with closest list as parent (support both prefixes)
-        let actionAttr = this._getAttr(actionEl, 'action');
-
-        // FALLBACK: TemplateSystem strips data-action from compiled list-row
-        // templates (DOM-bloat / krausest perf reasons). When the attribute
-        // is missing, recover the action string from compiled metadata:
-        // metadata.actions[i].actionName carries the original "click:method"
-        // / "method" / "event:method" string. Without this fallback, every
-        // row whose canUseInnerHTML fast path fired (any list-row template
-        // with no data-bind-style / data-bind-attr / etc.) would silently
-        // fail to dispatch. See list-row-action-attribute-preserved.test.js.
-        if (!actionAttr) {
-            const elements = this._rowElements(listItem);
-            const meta = listItem._compiledMetadata;
-            if (elements && meta?.actions) {
-                const elIndex = elements.indexOf(actionEl);
-                if (elIndex !== -1) {
-                    const metaAction = meta.actions.find(a => a.index === elIndex);
-                    if (metaAction) actionAttr = metaAction.actionName || metaAction.actionValue;
-                }
-            }
+        // No record: an action inside a child component in the row, or one
+        // whose method the component does not have.
+        const defs = this._actionDefsOf(actionEl, null) || [];
+        const action = defs.find(a => a.eventType === type);
+        if (!action || !action.methodName) return;
+        if (!getContextMethod(instance.context, action.methodName)) {
+            if (__DEV__) console.warn(`[WildflowerJS] Method "${action.methodName}" not found on component "${instance.name}"`);
+            return;
         }
 
-        // Parse the action attribute to get method name and event type
-        const actions = this._parseActions(actionAttr);
-        // Use provided actionEventType (for focus/blur mapping) or fall back to actual event type
-        const eventType = actionEventType || event.type;
-        const matchingAction = actions.find(a => a.eventType === eventType);
-
-        // No action matches this event type; don't fall back to actions[0]
-        // (e.g., click delegation should not invoke a keydown-only action)
-        if (!matchingAction || !matchingAction.methodName) {
-            return false;
-        }
-
-        const { methodName, args: actionArgs } = matchingAction;
-
-        // Verify the method exists on the component
-        if (!getContextMethod(instance.context, methodName)) {
-            if (__DEV__) console.warn(`[WildflowerJS] Method "${methodName}" not found on component "${instance.name}"`);
-            return false;
-        }
-
-        const context = this._contextRecords.createActionContext(
-            methodName,
-            instance,
-            actionEl,
-            methodName,
-            eventType,
-            listContext
-        );
-
-        if (context)
-        {
-            context._parentIndex = index;
-            // Store parsed action args on the context
-            if (actionArgs && actionArgs.length > 0) {
-                context.data.actionArgs = actionArgs;
-            }
-            // The element's other actions, so the record answers for them too
-            this._completeActionRecord(context, actions, instance);
-            this._handleActionWithContext(context, event);
-            return true;
-        }
-
-        return false;
-    },
-    /**
-     * Handle delegated action using stored or registry context
-     * @param {HTMLElement} actionEl - The action element
-     * @param {Event} event - The event
-     * @param {string} actionEventType - Optional event type override (for focus/blur mapping)
-     * @returns {boolean} True if action was handled, false otherwise
-     * @private
-     */
-    _handleDelegatedActionFromContext(actionEl, event, actionEventType = null)
-    {
-        // Action records live on the element (set by createActionContext). The
-        // dispatcher reads list-item detail from the row element, not from any
-        // _parentIndex on the record, so no index refresh is needed here.
-        if (actionEl._actionContext)
-        {
-            this._handleActionWithContext(actionEl._actionContext, event);
-            return true;
-        }
-
-        return false;
-    },
-    /**
-     * Handle delegated action using fallback approach
-     * @param {HTMLElement} actionEl - The action element
-     * @param {Event} event - The event
-     * @param {Object} instance - The component instance
-     * @param {Object} listContext - The list context (may be null)
-     * @param {string} path - The list path
-     * @param {string} actionEventType - Optional event type override (for focus/blur mapping)
-     * @returns {boolean} True if action was handled, false otherwise
-     * @private
-     */
-    _handleDelegatedActionFallback(actionEl, event, instance, listContext, path, actionEventType = null)
-    {
-        const rowEl = this._findListItemAncestor(actionEl);
-        if (!rowEl) return false;
-
-        const index = rowEl._listIndex;
-        if (isNaN(index)) return false;
-
-        const actionAttr = this._getAttr(actionEl, 'action');
-        if (!actionAttr) return false;
-
-        const actions = this._parseActions(actionAttr);
-        // Use provided actionEventType or fall back to event.type or 'click'
-        const eventType = actionEventType || event.type || 'click';
-        const matchingAction = actions.find(a => a.eventType === eventType) || actions[0];
-        if (!matchingAction) return false;
-
-        const { methodName, args: actionArgs } = matchingAction;
-        if (!methodName || !getContextMethod(instance.context, methodName)) return false;
-
-        // Try to create context with direct parent list
-        const directParentList = this._findDirectParentList(actionEl);
-
-        if (directParentList && directParentList._listContext)
-        {
-            const newContext = this._contextRecords.createActionContext(
-                methodName,
-                instance,
-                actionEl,
-                methodName,
-                eventType,
-                directParentList._listContext
-            );
-
-            if (newContext)
-            {
-                newContext._parentIndex = index;
-                // Store parsed action args on the context
-                if (actionArgs && actionArgs.length > 0) {
-                    newContext.data.actionArgs = actionArgs;
-                }
-                this._handleActionWithContext(newContext, event);
-                return true;
-            }
-        }
-
-        // Final fallback - direct method invocation
-        this._applyEventConfiguration(event, DEFAULT_ACTION_CONFIG);
-
-        // The row's reactive item-proxy IS the item; read it straight off the
-        // row element instead of resolving the list context by index.
-        const item = rowEl._itemData || null;
-
-        if (!item) return false;
-
-        try
-        {
-            instance.context[methodName](event, actionEl, {
-                item,
-                index,
-                element: rowEl,
-                context: listContext,
-                path: listContext ? listContext.path : path
-            });
-            return true;
-        }
-        catch (error)
-        {
-            this._handleError(`Error in delegated action: ${methodName}`, error, instance);
-            return false;
-        }
+        const context = this._contextRecords.createActionContext(action.methodName, instance, actionEl, type, action.args, listContext, index);
+        // The element's other actions, so the record answers for them too
+        this._completeActionRecord(context, defs, instance);
+        this._handleActionWithContext(context, event);
     },
     _findDirectParentList(el) {
         if (!el) return null;
@@ -1899,46 +1416,17 @@ export const ListEventDelegationMethods = {
         return row && row.parentElement ? this._findDirectParentList(row.parentElement) : null;
     },
     /**
-     * Filter out elements that are inside nested lists to prevent cross-contamination.
-     * Elements inside nested lists have their own data context and should not be updated
-     * with the parent item's data.
-     *
-     * @param {NodeList|Array} elements - Elements to filter
-     * @param {Element} row - The parent row element (list item boundary)
-     * @param {boolean} hasNestedLists - Whether this list has nested lists (optimization)
-     * @returns {Array} Filtered elements array
-     */
-    _filterOutNestedListElements(elements, row, hasNestedLists) {
-        // A row whose root is itself a nested list owns none of its
-        // descendants: every one is inside that list. (The callers' own
-        // hasNestedLists check looks only below the row, so it misses this.)
-        if (this._hasAttr(row, 'list')) {
-            return [];
-        }
-        if (!hasNestedLists) {
-            return elements;
-        }
-        return Array.from(elements).filter(el => {
-            let parent = el.parentElement;
-            while (parent && parent !== row) {
-                if (this._hasAttr(parent, 'list')) {
-                    return false;
-                }
-                parent = parent.parentElement;
-            }
-            return true;
-        });
-    },
-    /**
      * Process conditional elements (data-show and data-render) within a list item
      * @param {HTMLElement} itemElement - The list item element
      * @param {Object} instance - Component instance
      * @param {string} listPath - Path of the list
      * @param {number} index - Index of the item in the list
      * @param {Object} item - The item data
+     * @param {HTMLElement} [section] - Only what is inside this section of
+     *   the row, which data-render just put back
      * @private
      */
-    _bindListItemConditionals(itemElement, instance, listPath, index, item, listContainer = null, parentListContext = null) {
+    _bindListItemConditionals(itemElement, instance, listPath, index, item, listContainer = null, parentListContext = null, section = null) {
         if (!this._contextSystemInitialized || !this._contextRecords) return;
 
         // OPTIMIZATION: Check compiled metadata first - if no conditionals exist, exit early
@@ -1971,7 +1459,15 @@ export const ListEventDelegationMethods = {
         }
 
         let conditionalElements;
-        if (compiledMetadata && (hasShows || hasRenders)) {
+        if (section) {
+            // By query: a sibling section that is away shifts the paths. A
+            // child component's own conditions are that component's.
+            conditionalElements = Array.from(section.querySelectorAll(`${this._attrSelector('show')}, ${this._attrSelector('render')}`))
+                .filter((el) => {
+                    const owner = this._getComponentElement(el);
+                    return !owner || owner === el || !section.contains(owner);
+                });
+        } else if (compiledMetadata && (hasShows || hasRenders)) {
             // FAST PATH: Use pre-computed element paths from compiled metadata
             const showElements = hasShows
                 ? compiledMetadata.shows.map(show => this._getElementByPath(itemElement, show.elementPath))
@@ -1983,6 +1479,7 @@ export const ListEventDelegationMethods = {
         } else {
             // FALLBACK: Use querySelectorAll (only when no compiled metadata)
             conditionalElements = Array.from(itemElement.querySelectorAll(`${this._attrSelector('show')}, ${this._attrSelector('render')}`));
+            if (this._hasAttr(itemElement, 'render')) conditionalElements.unshift(itemElement);
         }
 
         conditionalElements.forEach(conditionalElement => {
@@ -1990,7 +1487,9 @@ export const ListEventDelegationMethods = {
             // Check for nested data-list between conditionalElement and itemElement
             // (Can't use _findDirectParentList because element may not be in document DOM yet)
             let isInsideNestedList = false;
-            let parent = conditionalElement.parentElement;
+            // The row's own element is in no list but this one, which a
+            // server row is already inside.
+            let parent = conditionalElement === itemElement ? null : conditionalElement.parentElement;
             while (parent && parent !== itemElement) {
                 if (this._hasAttr(parent, 'list')) {
                     isInsideNestedList = true;
@@ -2007,6 +1506,10 @@ export const ListEventDelegationMethods = {
                 : this._getAttr(conditionalElement, 'show');
 
             if (!condPath) return;
+            // The row's own, when its content was made again, and those in
+            // the content of a row that starts hidden.
+            if (isRenderMode && (conditionalElement === itemElement ? itemElement._renderContexts
+                : !itemElement.contains(conditionalElement))) return;
 
             // Evaluate condition against item data. Pass the real list index so
             // expressions referencing _index/_first/_last/_length resolve correctly
@@ -2031,26 +1534,20 @@ export const ListEventDelegationMethods = {
                     // cached element arrays; otherwise the per-item effect's
                     // subsequent re-bind lands on the pre-toggle (detached/stale) nodes.
                     renderCtx._ownerItemEl = itemElement;
+                    renderCtx._rowRoot = conditionalElement === itemElement;
+                    // A row that starts hidden has no content until it is shown.
+                    if (renderCtx._rowRoot && !conditionValue) itemElement.replaceChildren();
                     if (!itemElement._renderContexts) itemElement._renderContexts = [];
                     // Find matching compiled binding for this render path
                     // Compiled paths carry $store.path as external() calls, and
                     // the "!" as negate: x and !x in one row are two bindings.
                     const negated = isNegatedPath(condPath);
-                    const bare = negated ? condPath.slice(1) : condPath;
+                    const bare = nameRow(this, negated ? condPath.slice(1) : condPath);
                     const compiledPath = bare.includes('$') && this._normalizeStoreShorthands ? this._normalizeStoreShorthands(bare) : bare;
                     const renderBinding = compiledMetadata?.renders?.find(r => r.negate === negated && r.path === compiledPath);
-                    // Fallback binding shape needs `elementPath` so root-level render
-                    // detection in _mapFn (placeholder substitution) works even when
-                    // compiled metadata didn't have a matching entry. The conditional
-                    // element being itemElement is the structural definition of root.
-                    const isRootConditional = conditionalElement === itemElement;
                     itemElement._renderContexts.push({
                         context: renderCtx,
-                        binding: renderBinding || {
-                            path: bare,
-                            negate: negated,
-                            elementPath: isRootConditional ? [] : undefined
-                        }
+                        binding: renderBinding || { path: bare, negate: negated, isListContextVar: this._listContextVars.has(bare), listContextVarType: bare }
                     });
                 }
             } else {
@@ -2082,6 +1579,7 @@ export const ListEventDelegationMethods = {
      * @private
      */
     _evaluateListItemCondition(path, item, instance, itemIndex = 0, listLength = 0) {
+        path = nameRow(this, path);
         let negate = false;
         let actualPath = path;
 
@@ -2162,7 +1660,7 @@ export const ListEventDelegationMethods = {
         // Get value from item data (cached path resolution, zero allocation)
         let value;
         try {
-            value = pathResolver.get(item, actualPath);
+            value = this._getValueFromItem(item, actualPath);
         } catch (error) {
             value = false;
         }
@@ -2195,6 +1693,13 @@ export const ListEventDelegationMethods = {
         // Strip data-cloak from template so re-insertions don't inherit it
         templateClone.removeAttribute('data-cloak');
         templateClone.removeAttribute('data-wf-cloak');
+        // The row is painted already: take the classes its bindings put on
+        // out of the copy, where nothing would know them as bound.
+        const painted = this._attrSelector('bind-class');
+        const copies = [templateClone, ...templateClone.querySelectorAll(painted)];
+        [element, ...element.querySelectorAll(painted)].forEach((el, i) => {
+            if (el._prevBoundClasses) copies[i].classList.remove(...el._prevBoundClasses);
+        });
 
         // Create the render record (plain object, not registered). The list-item
         // index is the parentIndex used for placeholder labelling / data resolution.
@@ -2215,12 +1720,8 @@ export const ListEventDelegationMethods = {
             if (!conditionValue) {
                 const placeholder = document.createComment(` data-render: ${path} [${index}] `);
                 context.placeholder = placeholder;
-                // The element may not yet be in its final list parent (e.g. during
-                // bulk-create _processListItemDataRender runs while the item is still
-                // sitting in a DocumentFragment). DOM-fragment removal here would not
-                // stop mapFn from re-appending the element to the list. The result
-                // element substitution happens in _mapFn (see _renderList) which
-                // checks render contexts and uses placeholder when isRendered=false.
+                // A row's own element is not in the list yet: the list puts
+                // the placeholder there in its place (placeOf).
                 const parent = element.parentNode;
                 if (parent && parent.nodeType === 1 /* ELEMENT_NODE */) {
                     parent.insertBefore(placeholder, element);
@@ -2506,7 +2007,15 @@ const _eventTail = {
     _parseEventModifiers(element)
     {
         // Support both data-event-* and data-wf-event-* prefixes
-        const config = {
+        const millis = (name, bare) => {
+            if (!this._hasAttr(element, name)) return 0;
+            const value = parseInt(this._getAttr(element, name), 10);
+            return isNaN(value) ? bare : value;
+        };
+        const debounce = millis('event-debounce', 300);
+        return {
+            // Off unless asked for, so an action leaves the event to whatever
+            // else listens for it (a parent, a delegating library).
             stopPropagation: this._hasAttr(element, 'event-stop'),
             // On a form it is about the submit, which the submit dispatcher
             // always prevents. Applied to the form's other actions it would
@@ -2516,35 +2025,12 @@ const _eventTail = {
             capture: this._hasAttr(element, 'event-capture'),
             passive: this._hasAttr(element, 'event-passive'),
             self: this._hasAttr(element, 'event-self'),
-            outside: this._hasAttr(element, 'event-outside')
+            outside: this._hasAttr(element, 'event-outside'),
+            debounce,
+            throttle: debounce ? 0 : millis('event-throttle', 300), // debounce wins
+            delay: millis('event-delay', 0),
+            condition: this._getAttr(element, 'event-if')
         };
-
-        // Check for debounce attribute (support both prefixes)
-        if (this._hasAttr(element, 'event-debounce'))
-        {
-            const value = parseInt(this._getAttr(element, 'event-debounce'), 10);
-            config.debounce = isNaN(value) ? 300 : value; // Default to 300ms if not a number
-        }
-
-        // Check for throttle attribute (support both prefixes)
-        if (this._hasAttr(element, 'event-throttle'))
-        {
-            const value = parseInt(this._getAttr(element, 'event-throttle'), 10);
-            config.throttle = isNaN(value) ? 300 : value; // Default to 300ms if not a number
-        }
-
-        if (this._hasAttr(element, 'event-delay'))
-        {
-            const value = parseInt(this._getAttr(element, 'event-delay'), 10);
-            config.delay = isNaN(value) ? 0 : value;
-        }
-
-        if (this._hasAttr(element, 'event-if'))
-        {
-            config.condition = this._getAttr(element, 'event-if');
-        }
-
-        return config;
     },
     /**
      * Parse data-event-key-* attributes into a key-filter spec.
@@ -2641,41 +2127,6 @@ const _eventTail = {
         return false;
     },
     /**
-     * Merge event configuration objects
-     * @param {Object} baseConfig - Base configuration (usually from component)
-     * @param {Object} overrideConfig - Configuration from attributes
-     * @returns {Object} - Merged configuration
-     * @private
-     */
-    _mergeEventConfigs(baseConfig, overrideConfig)
-    {
-        const result = {...baseConfig};
-
-        // Copy override properties if they exist
-        if (overrideConfig.stopPropagation !== undefined) result.stopPropagation = overrideConfig.stopPropagation;
-        if (overrideConfig.preventDefault !== undefined) result.preventDefault = overrideConfig.preventDefault;
-        if (overrideConfig.once !== undefined) result.once = overrideConfig.once;
-        if (overrideConfig.capture !== undefined) result.capture = overrideConfig.capture;
-        if (overrideConfig.passive !== undefined) result.passive = overrideConfig.passive;
-        if (overrideConfig.self !== undefined) result.self = overrideConfig.self;
-        if (overrideConfig.outside !== undefined) result.outside = overrideConfig.outside;
-        if (overrideConfig.delay !== undefined) result.delay = overrideConfig.delay;
-        if (overrideConfig.condition !== undefined) result.condition = overrideConfig.condition;
-
-        // For debounce and throttle, prefer attribute config but don't allow both
-        if (overrideConfig.debounce)
-        {
-            result.debounce = overrideConfig.debounce;
-            result.throttle = 0; // Debounce takes precedence
-        } else if (overrideConfig.throttle)
-        {
-            result.throttle = overrideConfig.throttle;
-            result.debounce = 0; // Only allow one
-        }
-
-        return result;
-    },
-    /**
      * Add a helper method for direct event binding with configuration options
      * @param {string} eventType - Type of event to listen for
      * @param {string|Element} selector - Element or selector to attach event to
@@ -2709,7 +2160,8 @@ const _eventTail = {
         };
 
         // Apply function limiting if needed
-        const wrappedHandler = this._getHandlerWithLimits(handler, config);
+        const wrappedHandler = config.debounce > 0 ? this._debounce(handler, config.debounce) // debounce wins
+            : config.throttle > 0 ? this._throttle(handler, config.throttle) : handler;
 
         // Add listeners to all matching elements
         elements.forEach(element =>
@@ -2753,66 +2205,20 @@ const _eventTail = {
         return this;
     },
     /**
-     * Get a handler with appropriate function wrapping based on configuration
-     * @param {Function} handler - The original handler function
-     * @param {Object} config - Configuration with debounce/throttle settings
-     * @returns {Function} - The handler, possibly wrapped with debounce/throttle
-     * @private
-     */
-
-    _getHandlerWithLimits(handler, config)
-    {
-        // No need to wrap if no limits are set
-        if (!config || ((!config.debounce || config.debounce <= 0) &&
-            (!config.throttle || config.throttle <= 0)))
-        {
-            return handler;
-        }
-
-        let wrappedHandler = handler;
-
-        // Apply debounce if configured (debounce takes precedence over throttle)
-        if (config.debounce && config.debounce > 0)
-        {
-            if (__DEV__) this._log('debug', `Applying debounce of ${config.debounce}ms to handler`);
-            wrappedHandler = this._debounce(handler, config.debounce);
-        }
-        // Apply throttle if configured
-        else if (config.throttle && config.throttle > 0)
-        {
-            if (__DEV__) this._log('debug', `Applying throttle of ${config.throttle}ms to handler`);
-            wrappedHandler = this._throttle(handler, config.throttle);
-        }
-
-        return wrappedHandler;
-    },
-    /**
      * Creates a debounced version of a function
      * @param {Function} fn - The function to debounce
      * @param {number} wait - Milliseconds to wait
-     * @param {boolean} immediate - Whether to call on leading edge
      * @returns {Function} - Debounced function
      * @private
      */
-
-    _debounce(fn, wait = 300, immediate = false)
+    _debounce(fn, wait)
     {
         let timeout;
 
         return function (...args)
         {
-            const context = this;
-            const callNow = immediate && !timeout;
-
             clearTimeout(timeout);
-
-            timeout = setTimeout(() =>
-            {
-                timeout = null;
-                if (!immediate) fn.apply(context, args);
-            }, wait);
-
-            if (callNow) fn.apply(context, args);
+            timeout = setTimeout(() => fn.apply(this, args), wait);
         };
     },
     /**

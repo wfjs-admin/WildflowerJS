@@ -28,7 +28,6 @@ export const TransitionSystemMethods = {
 
         // Use element properties for ALL state tracking (simpler, more reliable)
         // _transitionTarget: the visibility state we're at or transitioning to
-        // _transitionInProgress: whether a transition animation is running
         // _transitionLock: prevent re-entrant calls during hook execution
         // _transitionRun: which transition is the element's current one; a
         // step of any other does nothing
@@ -72,7 +71,6 @@ export const TransitionSystemMethods = {
 
         // Set new target BEFORE starting transition
         element._transitionTarget = isVisible;
-        element._transitionInProgress = true;
         element._transitionRun = {};
         // The elements this component has a transition under way on, for its
         // teardown (_cancelTransitions); each leaves the set once the last
@@ -107,7 +105,7 @@ export const TransitionSystemMethods = {
             const transitionName = this._getAttr(element, 'transition');
             if (transitionName) this._cleanupTransitionClasses(element, transitionName);
             element._transitionTarget = element._transitionRun = undefined;
-            element._transitionInProgress = element._transitionLock = false;
+            element._transitionLock = false;
         }
     },
     /**
@@ -143,7 +141,6 @@ export const TransitionSystemMethods = {
             // Save transition state from templateClone before inserting
             const template = element;
             const savedTransitionTarget = element._transitionTarget;
-            const savedTransitionInProgress = element._transitionInProgress;
 
             // Insert element into DOM (this updates context.element)
             context._updateConditionalElement(true);
@@ -154,7 +151,6 @@ export const TransitionSystemMethods = {
             // Copy transition state to the newly inserted element
             // (cloneNode doesn't copy custom JS properties)
             element._transitionTarget = savedTransitionTarget;
-            element._transitionInProgress = savedTransitionInProgress;
             element._transitionRun = run;
             // The frame and the timer belong to the inserted element, so it
             // is the one the component keeps for its teardown.
@@ -204,7 +200,6 @@ export const TransitionSystemMethods = {
                 element.classList.remove(enterClass);
                 element.classList.remove(enterActiveClass);
                 element._transitionTimeout = null;
-                element._transitionInProgress = false;
 
                 // Call JS hook: onAfterEnter
                 try {
@@ -277,7 +272,6 @@ export const TransitionSystemMethods = {
             const duration = this._getTransitionDuration(element);
             element._transitionTimeout = setTimeout(() => {
                 element._transitionTimeout = null;
-                element._transitionInProgress = false;
 
                 // Hide FIRST (before removing classes) to prevent the
                 // element's base CSS from triggering a reverse transition

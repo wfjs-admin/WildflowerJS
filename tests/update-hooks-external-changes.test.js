@@ -245,7 +245,7 @@ describe('update hooks and changes from outside the component', () => {
         expect(log).toEqual([['before', 'one'], ['after', 'two']])
     })
 
-    it('two writes to a store in one turn run the hooks for each', async () => {
+    it('two writes to a store in one turn run one pair', async () => {
         const n = ++seq
         const store = `uhStoreO${n}`
         const id = `uh-o-${n}`
@@ -262,7 +262,7 @@ describe('update hooks and changes from outside the component', () => {
         s.b = 2
         await settle()
         expect(document.getElementById(id).textContent).toBe('4')
-        expect(log).toEqual([['before', '2'], ['before', '2'], ['after', '4'], ['after', '4']])
+        expect(log).toEqual([['before', '2'], ['after', '4']])
     })
 
     it('a component removed before the next frame does not get onUpdate', async () => {

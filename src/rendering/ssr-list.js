@@ -14,13 +14,14 @@
  * processors). Those serve the non-SSR hot path and must stay in
  * ListItemBinding/ListRenderer; do not move shared symbols across this
  * import fence. The exceptions are the members only SSR code calls, which
- * live here: _executeFallbackModel, _executeFallbackShow and
- * _shouldPreventContentUpdate.
+ * live here: _executeFallbackModel and _executeFallbackShow.
  */
 
 import { ssrItemWriteMarks, ssrTakeoverAtActivation } from '../core/DomMetadata.js';
 import { applyShow, applyModel } from '../core/BindingWriters.js';
 import { wfError, WF_ERRORS, ownTextWrites } from '../core/wfUtils.js';
+import { nameRow, rowPath } from '../core/ExpressionEvaluator.js';
+import { microtask } from '../state/reactive-graph/core.js';
 
 // The binding attributes a row's own scope reads (a data-list in the row is
 // a list of its own).
@@ -31,11 +32,73 @@ const _ROW_BINDINGS = ['bind', 'bind-html', 'bind-attr', 'bind-class', 'bind-sty
 // (_ssrFollowShared).
 const ssrSharedOwners = new WeakSet();
 
+// The rows an adopted list shows (_ssrNoteData).
+const ssrShownRows = new WeakMap();
+
+// Whether two rows show the same. A query's answer that brings the rows the
+// page has is a list of copies, and renders nothing.
+const sameRow = (a, b) => {
+    if (a === b) return true;
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch (e) { return false; }
+};
+
 // Marks a server row's position in the takeover's row map, where a row with
 // no key is filed. A position never equals an item's key, number or text.
 const SSR_INDEX = String.fromCharCode(0) + 'i';
 
+// The bindings that say which template element a server element is, and the
+// ones whose content is not the row's own.
+const _ROW_MARKS = ['bind', 'bind-html', 'model', 'action'];
+const _ROW_OTHER_MARKS = ['bind-attr', 'bind-class', 'bind-style', 'show', 'render', 'list'];
+const _ROW_CLOSED = ['bind', 'bind-html', 'list', 'query', 'component', 'use-template'];
+
+// What a compiled path counts: elements, and the comment that stands for a
+// data-render element out of the row (rowPathElement).
+const rowSlots = (el) => [...el.childNodes].filter((node) =>
+    node.nodeType === 1 || (node.nodeType === 8 && node.data.startsWith(' data-render:')));
+
 export const SSRListMethods = {
+    /**
+     * Whether each bound element of a row's template has its element at the
+     * same place in a server row. The compiled bindings find elements by
+     * place, so in a row the server left one out of, every later binding
+     * would write to its neighbor.
+     *
+     * With `fill`, the elements left out are copied in from the template, and
+     * the answer is whether the row then has exactly the template's elements.
+     * @private
+     */
+    _ssrRowFits(rowEl, templateEl, fill = false) {
+        const has = (el, type) => this._hasAttr(el, type);
+        const slots = rowSlots(rowEl);
+        let at = 0;
+        for (const part of templateEl.children) {
+            const slot = slots[at];
+            let same = !!slot;
+            if (same && slot.nodeType === 8) same = has(part, 'render');
+            else if (same) {
+                const differs = (type, strict) => {
+                    const a = this._getAttr(slot, type), b = this._getAttr(part, type);
+                    return a && b ? a.trim() !== b.trim() : strict && !!a !== !!b;
+                };
+                same = slot.tagName === part.tagName && !_ROW_MARKS.some((type) => differs(type, fill))
+                    && !_ROW_OTHER_MARKS.some((type) => differs(type, false));
+            }
+            if (same) {
+                at++;
+                if (slot.nodeType === 1 && !_ROW_CLOSED.some((type) => has(part, type))
+                    && !this._ssrRowFits(slot, part, fill)) return false;
+            } else if (fill) {
+                rowEl.insertBefore(part.cloneNode(true), slot || null);
+            } else {
+                const bound = [..._ROW_MARKS, ..._ROW_OTHER_MARKS].map((type) => this._attrSelector(type)).join();
+                if (part.matches(bound) || part.querySelector(bound)) return false;
+                at++;
+            }
+        }
+        return !fill || at === slots.length;
+    },
+
     /**
      * The takeover map's key for the server row at position `i`, for an
      * item with no key.
@@ -63,8 +126,9 @@ export const SSRListMethods = {
             const bare = path
                 .replace(/`[^`]*`/g, (literal) => (literal.match(/\$\{[^}]*\}/g) || []).join(' '))
                 .replace(/'[^']*'|"[^"]*"/g, '');
-            // Entity names may hold hyphens (a query named my-feed).
-            const short = /\$([A-Za-z_][\w-]*)/g;
+            // Entity names may hold hyphens (a query named my-feed). $this is
+            // a row's own value (nameRow).
+            const short = /\$(?!this(?![\w-]))([A-Za-z_][\w-]*)/g;
             while ((m = short.exec(bare))) (names || (names = [])).push(m[1].replace(/-+$/, ''));
         }
         return names;
@@ -107,7 +171,7 @@ export const SSRListMethods = {
                 if (owner && root.contains(owner)) continue;
                 for (const type of _ROW_BINDINGS) {
                     const value = this._getAttr(el, type);
-                    if (value && (this._ssrEntityNames(value) || readsComponent(value))) return true;
+                    if (value && (this._ssrEntityNames(nameRow(this, value)) || readsComponent(value))) return true;
                 }
             }
         }
@@ -169,7 +233,7 @@ export const SSRListMethods = {
      * @private
      */
     _ssrRowWaits(rowEl, expression) {
-        const names = this._ssrEntityNames(expression);
+        const names = this._ssrEntityNames(nameRow(this, expression));
         if (!names) return false;
         for (const name of names) {
             if (this._ssrEntityPresent(name)) continue;
@@ -246,17 +310,15 @@ export const SSRListMethods = {
      * An item-level write (`rows.0.x`, `groups.1.cells.length`) reached an
      * adopted list that mapArray does not own yet. Its fingerprint records
      * nested arrays and objects only by length or type, so the write may not
-     * move it; the mark makes _ssrListDiff render the list.
+     * move it; the mark has the list rendered (_ssrListUnchanged).
      * @private
      */
     _ssrNoteItemWrite(context, instanceId) {
         const el = context && context.element;
         if (!el || el._mapArrayInitialized || !el._ssrAdoptedByKey) return;
         ssrItemWriteMarks.add(el);
-        // Batch mode: the handler queues nothing, and applyBatch only processes
-        // the components its proxy snapshot recorded, which leaves out
-        // item-level writes. Enrol the component so _applyBatchToLists
-        // processes its lists.
+        // Batch mode: the handler queues nothing. Enrol the component so
+        // _applyBatchToServerLists processes its lists.
         if (this._batchMode) (this._batchChangedComponents || (this._batchChangedComponents = new Set())).add(instanceId);
     },
 
@@ -289,7 +351,7 @@ export const SSRListMethods = {
             // Batch mode: applyBatch processes the enrolled component's lists
             // (as for _ssrNoteItemWrite).
             if (this._batchMode) (this._batchChangedComponents || (this._batchChangedComponents = new Set())).add(instance.id);
-            else this._scheduleRender();
+            else this._scheduleServerListSweep();
         }
         return hit;
     },
@@ -326,7 +388,7 @@ export const SSRListMethods = {
             const listPath = this._getAttr(listEl, 'list');
             if (listPath && (listPath.includes('external(') || listPath.includes('$'))) {
                 waiting = true;
-                this._processList({ element: listEl, path: listPath, componentId: instance.id }, instance, true);
+                this._processList({ element: listEl, path: listPath, componentId: instance.id }, instance);
             }
         });
         if (!waiting) ssrSharedOwners.delete(instance);
@@ -348,39 +410,48 @@ export const SSRListMethods = {
             const inst = owner && this.componentInstances.get(owner.dataset.componentId);
             if (!inst) return;
             ssrItemWriteMarks.add(el);
-            this._processList({ element: el, path: el._listContext ? el._listContext.path : this._getAttr(el, 'list'), componentId: inst.id }, inst, false);
+            this._processList({ element: el, path: el._listContext ? el._listContext.path : this._getAttr(el, 'list'), componentId: inst.id }, inst);
         });
     },
 
     /**
-     * Collect list contexts that need DOM updates at the top of _render
-     * (binding contexts are handled by effects). Consumed by
-     * _ssrSweepListContexts after deferred dependencies are processed.
+     * Render the lists of the components a batch enrolled: adopted server
+     * lists mapArray does not own yet, which have no effect to run.
      * @private
      */
-    _ssrCollectListContexts() {
-        const listContexts = new Set();
-
-        if (this._contextsToUpdate && this._contextsToUpdate.size > 0) {
-            this._contextsToUpdate.forEach(context => {
-                if (context.type === 'list') {
-                    listContexts.add(context);
-                }
-            });
-        }
-
-        return listContexts;
+    _applyBatchToServerLists() {
+        const changed = this._batchChangedComponents;
+        if (!changed) return;
+        this._batchChangedComponents = null;
+        this.domElements.lists.forEach(list => {
+            const instance = list && changed.has(list.componentId) && this.componentInstances.get(list.componentId);
+            if (instance) this._processList(list, instance);
+        });
     },
 
     /**
-     * Process list contexts collected by _ssrCollectListContexts. For
-     * mapArray-backed lists each context early-exits (_mapArrayInitialized),
-     * and every non-SSR list is mapArray-backed after first render, so this
-     * context-driven sweep only does real work for SSR-hydrated lists.
+     * Queue a sweep of the list contexts in _contextsToUpdate, once per turn.
      * @private
      */
-    _ssrSweepListContexts(listContexts) {
-        if (!this._contextSystemInitialized || listContexts.size === 0) return;
+    _scheduleServerListSweep() {
+        if (this._sweepScheduled || this._batchMode) return;
+        this._sweepScheduled = true;
+        microtask(() => {
+            if (!this._sweepScheduled) return;
+            this._sweepServerLists();
+        });
+    },
+
+    /**
+     * Render the changed lists that mapArray does not own yet: adopted server
+     * lists have no effect to follow their data.
+     * @private
+     */
+    _sweepServerLists() {
+        this._sweepScheduled = false;
+        const listContexts = this._contextsToUpdate;
+        if (listContexts.size === 0) return;
+        this._contextsToUpdate = new Set();
 
         listContexts.forEach(context =>
         {
@@ -407,384 +478,39 @@ export const SSRListMethods = {
                     path: context.path,
                     componentId: instance.id
                 },
-                instance,
-                false // Don't force update - let detection work
+                instance
             );
         });
     },
 
     /**
-     * The SSR diff/arbitration tail of _processList: replace-all detection,
-     * sparse property-update reconcile, and fingerprint change detection for
-     * adopted/hydrated lists (which are not mapArray-backed, so the
-     * fingerprint is how a data change is detected for re-render).
-     * @returns {boolean} true when the update was handled here (or no render
-     *   is needed); the caller must skip _renderList; false to render.
+     * Whether an adopted list still shows its data, so _processList has
+     * nothing to render. mapArray does not own such a list yet, and nothing
+     * else reports its changes: a write to an item marks it
+     * (_ssrNoteItemWrite), and any other change puts other objects in the
+     * list or moves the fingerprint. The
+     * render is then the takeover, which keeps the adopted rows as the same
+     * nodes; while the list is still protected it hydrates again. Any other
+     * list that reaches _processList is mounting, and renders.
+     * @returns {boolean} true to skip the render
      * @private
      */
-    _ssrListDiff(element, path, instance, context, data, forceUpdate) {
-        // An item-level write reached this adopted list: render it. Once the
-        // list is COMPLETE that is the takeover, which reuses the adopted rows
-        // and remounts the nested lists. While it is protected it re-hydrates.
-        if (ssrItemWriteMarks.has(element)) {
-            ssrItemWriteMarks.delete(element);
-            forceUpdate = true;                  // skips replace-all and sparse
-            element._lastDataFingerprint = null; // the first-render branch sets needsRender
-        }
-
-        // Store the data for future comparisons
-        const previousData = element._previousData;
-        const hasPreviousData = previousData && Array.isArray(previousData) && Array.isArray(data);
-
-        // _previousData is updated by _renderList at the end, NOT here.
-        // Updating early prevents fast-path removal optimization from detecting changes.
-        // Check for pending array operation optimizations
-        const arrayPath = context?.path;
-        const pendingOperation = instance?.stateManager?._arrayOperations?.get(arrayPath);
-        const hasPendingOptimization = pendingOperation &&
-            (pendingOperation.type === 'sparse-update' ||
-                pendingOperation.type === 'swap' ||
-                pendingOperation.type === 'append');
-
-        // ===== REPLACE-ALL FAST PATH =====
-        // Detect when all/most items have been replaced with completely different objects
-        // This skips the expensive property update optimization path and goes straight to bulk replacement
-        let skipPropertyOptimization = false;
-        if (!hasPendingOptimization && !forceUpdate && hasPreviousData && previousData.length === data.length && data.length > 0) {
-            // PERFORMANCE FIX: Fast path for direct mutations
-            // If first few items have same references, likely direct mutation - skip expensive sampling
-            const checkSize = Math.min(3, data.length);
-            let sameReferenceCount = 0;
-            for (let i = 0; i < checkSize; i++) {
-                if (previousData[i] === data[i]) {
-                    sameReferenceCount++;
-                }
-            }
-
-            // If all sampled items have same reference, definitely direct mutation
-            // Skip replace-all detection entirely
-            const isLikelyDirectMutation = sameReferenceCount === checkSize;
-
-            if (!isLikelyDirectMutation) {
-                // Only run full sampling for likely immutable patterns
-                const sampleSize = Math.min(20, data.length);
-                const step = Math.max(1, Math.floor(data.length / sampleSize));
-                let differentCount = 0;
-
-                for (let i = 0; i < sampleSize; i++) {
-                    const idx = Math.min(i * step, data.length - 1);
-                    if (previousData[idx] !== data[idx]) {
-                        differentCount++;
-                    }
-                }
-
-                // If >80% of sampled items are different references, treat as replace-all
-                const percentDifferent = differentCount / sampleSize;
-                if (percentDifferent > 0.8) {
-                    skipPropertyOptimization = true;
-                }
-            }
-        }
-
-        // ===== PROPERTY UPDATE OPTIMIZATION =====
-        // Sparse update optimization: detect which items have property changes and only update those
-        if (!skipPropertyOptimization && !hasPendingOptimization && !forceUpdate && hasPreviousData && previousData.length === data.length && data.length > 0) {
-            // Find which items have property changes
-            const changedIndices = [];
-            let totalChangedProps = 0;
-
-            // Analyze changes for each item
-            for (let i = 0; i < data.length; i++) {
-                const prevItem = previousData[i];
-                const newItem = data[i];
-
-                // Skip if items have different IDs
-                if (prevItem?.id !== undefined && newItem?.id !== undefined &&
-                    prevItem.id !== newItem.id) {
-                    continue;
-                }
-
-                // FAST PATH 1: Reference equality check (for immutable updates)
-                // Same reference = no changes (immutable assumption)
-                if (prevItem === newItem) {
-                    continue;
-                }
-
-                // FAST PATH 2: If both have IDs and IDs match, use reference equality on top-level properties
-                // instead of JSON.stringify (much faster for nested objects)
-                let itemHasChanges = false;
-
-                if (prevItem?.id !== undefined && newItem?.id !== undefined && prevItem.id === newItem.id) {
-                    // Check if any top-level property reference changed
-                    // Use for...in instead of Object.keys() to avoid array allocation
-                    let prevKeyCount = 0;
-                    let newKeyCount = 0;
-                    for (const key in prevItem) {
-                        prevKeyCount++;
-                        if (prevItem[key] !== newItem[key]) {
-                            itemHasChanges = true;
-                            break;
-                        }
-                    }
-                    if (!itemHasChanges) {
-                        for (const _k in newItem) newKeyCount++;
-                        if (prevKeyCount !== newKeyCount) itemHasChanges = true;
-                    }
-                } else {
-                    // Fallback: Use JSON.stringify (for items without IDs or different IDs)
-                    try {
-                        itemHasChanges = JSON.stringify(prevItem) !== JSON.stringify(newItem);
-                    } catch (e) {
-                        // Circular reference; assume changed (safe: just less optimal)
-                        itemHasChanges = prevItem !== newItem;
-                    }
-                }
-
-                if (itemHasChanges) {
-                    changedIndices.push(i);
-
-                    // Count changed properties for threshold check.
-                    // Defer building propChanges Sets to the fallback render path;
-                    // the compiled metadata fast path doesn't need them.
-                    if (prevItem) {
-                        for (const key in prevItem) {
-                            if (prevItem[key] !== newItem?.[key]) {
-                                totalChangedProps++;
-                            }
-                        }
-                    }
-                    if (newItem) {
-                        for (const key in newItem) {
-                            if (!(key in prevItem) && newItem[key] !== prevItem?.[key]) {
-                                totalChangedProps++;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Only use optimization for sparse property updates
-            if (changedIndices.length > 0 &&
-                changedIndices.length < data.length * 0.3 &&
-                totalChangedProps < data.length) {
-
-
-                // PERF: Check once if this list has nested lists
-                const hasNestedLists = this._listRelationships && this._listRelationships.has(context?.path);
-
-                // Get list items once (filtering out template elements)
-                const listItems = this._getListItems(element);
-
-                // Update only the specific properties that changed
-                changedIndices.forEach(index => {
-                        // Access list items by index from filtered array
-                        const itemEl = listItems[index];
-                        if (!itemEl || itemEl._listIndex === undefined) return;
-
-                        const item = data[index];
-
-                        // PERF: Use compiled metadata path if available (avoids querySelectorAll)
-                        const compiledMetadata = itemEl._compiledMetadata;
-                        if (compiledMetadata && itemEl._cachedElementsArray) {
-                            // FAST PATH: Use cached element references and execute functions
-                            const listContext = itemEl._rowList || context;
-                            this._bindWithCompiledMetadata(itemEl, item, compiledMetadata, listContext, index, context);
-                            // Decorative bindings (class/style/attr) go through the shared
-                            // evaluator pass, the sole list-path owner since the executors
-                            // were retired; its evaluators cover child + root targets.
-                            const decorInst = listContext?.componentInstance;
-                            this._applyRowDecor(itemEl, item, compiledMetadata, index, data.length, decorInst?.state || {}, decorInst, listContext);
-                            return; // Skip fallback path
-                        }
-
-                        // FALLBACK PATH: Use querySelectorAll (for items without compiled metadata)
-                        if (__DEV__ && !itemEl._warnedSlowPath) {
-                            itemEl._warnedSlowPath = true;
-                            console.warn('[WildflowerJS] List item missing compiled metadata; using querySelectorAll fallback (slower). This may happen with configurable templates or SSR-adopted lists.');
-                        }
-                        // Build propChanges on-demand (deferred from detection loop to avoid allocations on the fast path)
-                        const prevItem = previousData[index];
-                        const propsToUpdate = new Set();
-                        if (prevItem) {
-                            for (const key in prevItem) {
-                                if (prevItem[key] !== item?.[key]) propsToUpdate.add(key);
-                            }
-                        }
-                        if (item) {
-                            for (const key in item) {
-                                if (!propsToUpdate.has(key) && item[key] !== prevItem?.[key]) propsToUpdate.add(key);
-                            }
-                        }
-                        if (propsToUpdate.size === 0) return;
-
-                        propsToUpdate.forEach(prop => {
-                            // Find bindings for this property AND nested properties.
-                            // querySelectorAll leaves out the row's root, so a
-                            // binding there (<li data-bind="title">) is index -1.
-                            const allBindings = itemEl.querySelectorAll(this._attrSelector('bind'));
-                            const rootBound = this._hasAttr(itemEl, 'bind');
-
-                            // Iterate NodeList directly instead of Array.from().filter() to avoid allocations
-                            for (let bi = rootBound ? -1 : 0; bi < allBindings.length; bi++) {
-                                const bindingEl = bi < 0 ? itemEl : allBindings[bi];
-                                const bindPath = this._getAttr(bindingEl, 'bind');
-
-                                // Filter: skip bindings that don't match this prop (unless wildcard)
-                                if (prop !== '*' && bindPath !== prop && !bindPath.startsWith(prop + '.')) continue;
-
-                                // Skip computed bindings - handled separately
-                                if (bindPath.startsWith('computed:')) continue;
-
-                                let value;
-
-                                // EXPRESSION FIX: Handle expressions like "price * qty"
-                                if (this.isExpression(bindPath)) {
-                                    // Build merged state for expression evaluation
-                                    const componentInstance = context?.componentInstance;
-                                    const componentState = componentInstance?.state || {};
-                                    const listLength = data.length;
-                                    const mergedState = {
-                                        ...componentState,
-                                        ...item,
-                                        _index: index,
-                                        _length: listLength,
-                                        _first: index === 0,
-                                        _last: index === listLength - 1
-                                    };
-                                    value = this.evaluateExpression(bindPath, mergedState, { cacheKey: 'directMutationExpr' });
-                                } else {
-                                    // Simple property path (cached resolver, zero allocation)
-                                    value = this._getValueFromItem(item, bindPath);
-                                }
-
-                                const strValue = value !== undefined && value !== null ? String(value) : '';
-
-                                if (bindingEl.tagName === 'INPUT' || bindingEl.tagName === 'TEXTAREA' || bindingEl.tagName === 'SELECT') {
-                                    if (bindingEl.value !== strValue) {
-                                        bindingEl.value = strValue;
-                                    }
-                                } else {
-                                    // The content hook refuses every blank in a server row. One
-                                    // the item holds ('' or null) is written, on an element that
-                                    // is this row's own: not a nested list's, nor a child
-                                    // component's.
-                                    const emptied = strValue === '' && value !== undefined
-                                        && bindingEl.parentElement.closest(this._attrSelector('list') + ',' + this._attrSelector('component')) === element;
-                                    if (bindingEl.textContent !== strValue && (emptied || !this._shouldPreventContentUpdate(bindingEl, strValue))) {
-                                        bindingEl.textContent = strValue;
-                                    }
-                                }
-                            }
-                        });
-
-                        // CRITICAL: Also process class bindings for this item
-                        // Class bindings (e.g., data-bind-class="done ? 'done' : ''") need to be re-evaluated
-                        // when the relevant property (done) changes
-                        const classBindings = itemEl.querySelectorAll(this._attrSelector('bind-class'));
-                        classBindings.forEach(classBindingEl => {
-                            const classExpr = this._getAttr(classBindingEl, 'bind-class');
-                            if (classExpr) {
-                                this._processOptimizedClassBinding(classBindingEl, item, classExpr, index, context);
-                            }
-                        });
-                        // Also check root element for class binding
-                        if (this._hasAttr(itemEl, 'bind-class')) {
-                            const rootClassExpr = this._getAttr(itemEl, 'bind-class');
-                            if (rootClassExpr) {
-                                this._processOptimizedClassBinding(itemEl, item, rootClassExpr, index, context);
-                            }
-                        }
-
-                        // CRITICAL: Also process style bindings for this item
-                        const styleBindings = itemEl.querySelectorAll(this._attrSelector('bind-style'));
-                        styleBindings.forEach(styleBindingEl => {
-                            const styleExpr = this._getAttr(styleBindingEl, 'bind-style');
-                            if (styleExpr) {
-                                this._processObjectBinding('style', styleBindingEl, item, styleExpr, index, context);
-                            }
-                        });
-                        // Also check root element for style binding
-                        if (this._hasAttr(itemEl, 'bind-style')) {
-                            const rootStyleExpr = this._getAttr(itemEl, 'bind-style');
-                            if (rootStyleExpr) {
-                                this._processObjectBinding('style', itemEl, item, rootStyleExpr, index, context);
-                            }
-                        }
-
-                        // CRITICAL: Also process attr bindings for this item
-                        const attrBindings = itemEl.querySelectorAll(this._attrSelector('bind-attr'));
-                        attrBindings.forEach(attrBindingEl => {
-                            const attrExpr = this._getAttr(attrBindingEl, 'bind-attr');
-                            if (attrExpr) {
-                                this._processObjectBinding('attr', attrBindingEl, item, attrExpr, index, context);
-                            }
-                        });
-                        // Also check root element for attr binding
-                        if (this._hasAttr(itemEl, 'bind-attr')) {
-                            const rootAttrExpr = this._getAttr(itemEl, 'bind-attr');
-                            if (rootAttrExpr) {
-                                this._processObjectBinding('attr', itemEl, item, rootAttrExpr, index, context);
-                            }
-                        }
-
-                        // CRITICAL: Process nested lists for this item (e.g., tasks array changed)
-                        // PERF: Only if this list has nested lists
-                        if (hasNestedLists && this._contextSystemInitialized) {
-                            this._processNestedListsForItem(itemEl, item, index, context, instance);
-                        }
-                });
-
-                // Update fingerprint (SSR change-detection only) and store current data.
-                element._lastDataFingerprint = this._getDataFingerprint(data);
-                element._previousData = data;
-
-                // Clear the metadata so it doesn't affect future updates
-                if (pendingOperation) {
-                    instance.stateManager._arrayOperations.delete(arrayPath);
-                }
-
-                return true;
-            }
-        }
-
-        // Determine if rendering is needed
-        let needsRender = hasPendingOptimization;
-
-        // Operation hints (swap/append/etc.) drive a render even when data identity is unchanged.
-        // Checked before the change-detection branch below.
-        const hasOperationHint = instance?.stateManager?._arrayOperations?.has(arrayPath);
-
-        // Data-fingerprint change detection. Adopted/hydrated lists are not
-        // mapArray-backed, so the fingerprint is how a data change is detected for re-render.
-        const fingerprint = this._getDataFingerprint(data);
-        if (!element._lastDataFingerprint) {
-            element._lastDataFingerprint = fingerprint;
-            needsRender = true;
-        } else if (element._lastDataFingerprint !== fingerprint) {
-            element._lastDataFingerprint = fingerprint;
-            needsRender = true;
-        } else if (hasOperationHint) {
-            needsRender = true;
-        } else if (element._forceTemplateRerender) {
-            needsRender = true;
-        } else if (forceUpdate) {
-            // Data unchanged; skip re-render even under forceUpdate.
-            return true;
-        }
-
-        // Also render if this is the first time (initial render)
-        if (!needsRender && !element._initialRenderDone) {
-            // Check if this list might have child lists based on relationships
-            const childPaths = this._listRelationships && this._listRelationships.get(path);
-            const hasChildLists = childPaths && childPaths.size > 0;
-
-            if (hasChildLists) {
-                needsRender = true;
-                element._initialRenderDone = true;
-            }
-        }
-
-        return !needsRender;
+    _ssrListUnchanged(element, data) {
+        if (!element._ssrAdoptedByKey) return false;
+        const written = ssrItemWriteMarks.delete(element);
+        const previous = element._lastDataFingerprint, rows = ssrShownRows.get(element);
+        this._ssrNoteData(element, data);
+        return !written && !element._forceTemplateRerender && previous === element._lastDataFingerprint
+            && (!rows || data.every((row, i) => sameRow(row, rows[i])));
+    },
+    /**
+     * Keep what an adopted list shows, to tell a later change by.
+     * @param {Array} data - A copy of the list's array
+     * @private
+     */
+    _ssrNoteData(element, data) {
+        ssrShownRows.set(element, data);
+        element._lastDataFingerprint = this._getDataFingerprint(data);
     },
 
     _getDataFingerprint(data) {
@@ -1045,8 +771,9 @@ export const SSRListMethods = {
         // Adopted rows are bound once and have no effect of their own, so
         // nothing in them follows it. With every server row matched, the list
         // is taken over at activation: mapArray keeps the rows as the same
-        // nodes, and each row's effect follows the source.
-        if (pairs.length > 0 && !mismatch && this._ssrRowsReadShared(element, pairs[0][0], instance)) {
+        // nodes, and each row's effect follows the source. The same for a
+        // data-render condition on the row itself, which the list applies.
+        if (pairs.length > 0 && !mismatch && (this._hasAttr(pairs[0][0], 'render') || this._ssrRowsReadShared(element, pairs[0][0], instance))) {
             let top = context;
             while (top && top.parent && top.parent.type === 'list') top = top.parent;
             ssrTakeoverAtActivation.add(top && top.element ? top.element : element);
@@ -1054,11 +781,7 @@ export const SSRListMethods = {
 
         // Mark list as having completed initial render
         element._initialRenderDone = true;
-        element._previousData = [...data];
-        element._previousDataLength = data.length;
 
-        // Store item element mapping for future updates
-        element._mapArrayItemElements = itemElements;
         // NOTE: Do NOT set _mapArrayInitialized; SSR hydration doesn't create mapArray effects
 
         // Keep the key -> adopted-element map for the mapArray takeover: when
@@ -1131,7 +854,7 @@ export const SSRListMethods = {
      */
     _bindItemData(itemEl, item, itemIndex, context, skipNestedCheck = false, precomputedMetadata = null) {
         // Early validation
-        if (!item || typeof item !== 'object') return;
+        if (item === null || item === undefined) return;
 
         // _itemData/_listIndex (the canonical row metadata) are set by the SSR
         // hydration caller before this runs; the _bindItemData/_bindItemIndex
@@ -1161,6 +884,13 @@ export const SSRListMethods = {
         // OPTIMIZATION: Use pre-computed metadata if provided (avoids per-item string concat + Map lookup)
         const listContext = itemEl._rowList;
         let compiledMetadata = precomputedMetadata !== null ? precomputedMetadata : this._getCompiledMetadata(listContext);
+        // A row without all of the template's elements is bound by its own
+        // attributes until the takeover fills it in.
+        if (compiledMetadata && !this._hasAttr(itemEl, 'component')) {
+            const templates = listContext.element ? listContext.element.querySelectorAll(':scope > template') : [];
+            const root = templates.length === 1 && templates[0].content.firstElementChild;
+            if (root && !this._ssrRowFits(itemEl, root)) compiledMetadata = null;
+        }
         if (compiledMetadata) compiledMetadata = this._ssrRowMetadata(itemEl, compiledMetadata);
 
         let allElements;
@@ -1409,7 +1139,7 @@ export const SSRListMethods = {
      * @private
      */
     _executeFallbackModel(el, item, modelPath) {
-        const value = this._getValueFromItem(item, modelPath);
+        const value = this._getValueFromItem(item, rowPath(nameRow(this, modelPath)));
 
         if (this._applyCustomElementAdapter(el, value)) {
             return;
@@ -1427,23 +1157,5 @@ export const SSRListMethods = {
         // _resolveRawBinding handles negation and all path types (computed:, $store.path, expressions, etc.)
         const value = this._resolveRawBinding(showPath, item, scope);
         applyShow(el, value);
-    },
-    /**
-     * Check if content update should be prevented by external hooks
-     * @param {HTMLElement} element - The element being updated
-     * @param {string} newValue - The new content value
-     * @returns {boolean} - True if update should be prevented
-     * @private
-     */
-    _shouldPreventContentUpdate(element, newValue)
-    {
-        return this._beforeContentUpdateHooks.some(hook => {
-            try {
-                return hook(element, newValue);
-            } catch (error) {
-                this._log('warn', 'Error in beforeContentUpdate hook:', error);
-                return false;
-            }
-        });
     },
 };

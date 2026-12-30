@@ -578,8 +578,7 @@ class EntityHandle {
             return self._settleAsyncRun(asyncCtl, selfNode, name, v);
           }
           // No per-eval side-map write: the last successful value already lives
-          // on the graph node (node.value); cold-path consumers read it via
-          // _cachedComputedValue.
+          // on the graph node (node.value).
           return v;
         } catch (_) {
           // Newest evaluation wins: a throwing re-run supersedes
@@ -921,20 +920,6 @@ class EntityHandle {
     return v;
   }
 
-  // state-manager surface: last successfully cached value of a computed, read
-  // straight off its graph node — no per-eval side map. A never-evaluated or
-  // errored/cycle-flagged computed surfaces as undefined. This replaces the
-  // per-eval _lastEvalResult Map.set (hot-path cost serving only cold readers);
-  // the sole live consumer is the deferred-dependency resolution's old-value
-  // comparison in ComponentLifecycle.
-  _cachedComputedValue(name) {
-    const g = this._getters[name];
-    const node = g && g.__node;
-    if (!node) return undefined;
-    const v = node.value;
-    return v === COMPUTED_ERROR ? undefined : v;
-  }
-
   // state-manager surface: has this computed been detected as part of a dependency cycle?
   // Recorded by the addComputed getter's re-entrancy guard.
   isCircularDependency(name) {
@@ -1017,9 +1002,12 @@ class EntityHandle {
   }
 
   createEffect(fn, options = {}) {
-    const opts = { sync: !!options.sync, stable: !!options.stable };
-    const name = options.name || null;
     const scope = options.scope || this.component;
+    // An effect that writes a component's DOM names its component, so a
+    // re-run can run the component's update hooks first.
+    const opts = { sync: !!options.sync, stable: !!options.stable,
+      owner: options.paints && scope && !scope.isVirtual ? scope.id : null };
+    const name = options.name || null;
     // An effect that throws is logged (with its debug name + scope) and the
     // throw is swallowed, so the scheduler/flush isn't aborted and the effect
     // keeps its place for the next run. Matches ReactiveStateManager._runEffect's
@@ -1117,7 +1105,7 @@ class EntityHandle {
   // its element is detached (a removed/reused row) so notifyNode clears the
   // stale writer and falls back to the normal effect wake, which re-stamps
   // against the live DOM. Gated to fields ListRenderer classified as
-  // _reactiveGraphPureText (read by no computed or other binding), so bypassing the
+  // _reactiveGraphPureLeaves (read by no computed or other binding), so bypassing the
   // graph's version/observer machinery for them is correctness-neutral.
   // Stamp a caller-supplied direct-writer closure on a row field's graph node.
   // Generic form of stampDirectText/StyleWriter for binding kinds whose write
@@ -1131,7 +1119,14 @@ class EntityHandle {
   // ListRenderer / RowCompiler, which those builds do not ship.
   stampDirectWriter(itemProxy, key, fn, el) {
     if (!__FEATURE_LISTS__) return;
-    mSetDirectWriter(itemProxy, key, fn, el);
+    mSetDirectWriter(itemProxy, key, fn, el, this._paintOwner());
+  }
+
+  // The id of the component this handle's rows and effects paint, or null
+  // for a store or plugin.
+  _paintOwner() {
+    const c = this.component;
+    return c && !c.isVirtual ? c.id : null;
   }
 
   // Compiled-row path: stamp/clear a per-list dispatch sink on an item
@@ -1143,12 +1138,8 @@ class EntityHandle {
   // stamp when two lists share the item (see core setListSink).
   setListSink(itemProxy, key, sinkFn, own) {
     if (!__FEATURE_LISTS__) return;
+    if (sinkFn) sinkFn._wfPaintOwner = this._paintOwner();
     mSetListSink(itemProxy, key, sinkFn, own);
-  }
-
-  clearListSink(itemProxy, key, own) {
-    if (!__FEATURE_LISTS__) return;
-    mSetListSink(itemProxy, key, null, own);
   }
 
   // Uniform-stamp registration: one owner record `{ keys, sink }` per row
@@ -1157,6 +1148,7 @@ class EntityHandle {
   // this list's owner is released.
   setListOwner(itemProxy, owner, own) {
     if (!__FEATURE_LISTS__) return;
+    if (owner) owner.sink._wfPaintOwner = this._paintOwner();
     mSetListOwner(itemProxy, owner, own);
   }
 
@@ -1197,7 +1189,7 @@ class EntityHandle {
   }
 
   // Clear a directWriter stamped via stampDirectWriter (same-key replace: the
-  // old item's leaf must stop writing the reused row). Mirrors clearListSink.
+  // old item's leaf must stop writing the reused row).
   clearDirectWriter(itemProxy, key) {
     if (!__FEATURE_LISTS__) return;
     mSetDirectWriter(itemProxy, key, null);
@@ -1217,15 +1209,6 @@ class EntityHandle {
     return mReactive(objOrRaw);
   }
 
-  // state-manager surface: register the active effect as a dependent of a component path
-  // (ListRenderer calls this for per-item effects that read a component computed,
-  // and seeds the framework's _itemReadComputeds item-wake backstop). ReactiveGraph forms that
-  // edge directly when the effect reads the computed via evaluateComputed (the
-  // graph edge IS the registration), so this is a no-op. (Previously absent, so
-  // the ListRenderer call threw and was swallowed by the effect wrapper,
-  // aborting the surrounding dep-read loop.)
-  _registerComponentDep() { /* no-op: component-level deps are tracked via effect reads */ }
-
   // Keyed list reconciler matching the framework mapArray contract that ListRenderer
   // drives. The implementation is a free function (closes only over core
   // primitives, no facade state); this method is a one-line shim so sm.mapArray
@@ -1235,6 +1218,7 @@ class EntityHandle {
     // reference so the whole list-reconciler.js module tree-shakes away — its
     // only caller is ListRenderer, which is itself gated out of nano.
     if (!__FEATURE_LISTS__) return;
+    options.owner = this._paintOwner();
     return reconcile(arrayFn, mapFn, options);
   }
 

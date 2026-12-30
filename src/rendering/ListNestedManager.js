@@ -239,10 +239,11 @@ export const ListNestedMethods = {
         return all;
     },
     /**
-     * Process nested lists within a parent list item
+     * Process nested lists within a parent list item, or only those in
+     * `section` of it.
      * @private
      */
-    _processNestedListsForItem(itemEl, item, index, context, instance) {
+    _processNestedListsForItem(itemEl, item, index, context, instance, section = null) {
         const childListPaths = this._listRelationships.get(context.path) || new Set();
         if (childListPaths.size === 0) return;
 
@@ -258,6 +259,21 @@ export const ListNestedMethods = {
             // Decided by the declaration, once for every row of this list.
             const readsComponent = this._rowListReadsComponent(instance, childPath);
             nestedListElements.forEach(nestedListEl => {
+                if (section && !section.contains(nestedListEl)) return;
+                // In a section that opens, a bare name only the component has
+                // is a list of the component's (a select's options in a row
+                // that is edited in place): _processListElement mounts it.
+                const mounted = nestedListEl._listContext;
+                if (mounted ? !mounted._childPath : section) {
+                    const raw = instance.stateManager.toRaw(item);
+                    const state = instance.definition.state;
+                    if (state && childPath in state && !(raw && typeof raw === 'object' && childPath in raw)) {
+                        // Its template was kept as a nested list's (_listTemplateKey).
+                        const outer = context.element?._wfTplKey, id = nestedListEl.getAttribute('data-wftpl');
+                        if (!mounted && outer && id) nestedListEl._wfTplKey = `${outer}>${childPath}|${id}`;
+                        return;
+                    }
+                }
                 if (__DEV__) _warnRowListRoute(this, instance, childPath, item, readsComponent);
                 let nestedData;
                 if (childPath.charCodeAt(0) === 36 /* $ */) {

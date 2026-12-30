@@ -106,7 +106,7 @@ describe('update hooks for a value one store derives from another', () => {
         expect(log).toEqual([['before', '20'], ['after', '30']])
     })
 
-    it('two writes underneath in one turn run the hooks for each', async () => {
+    it('two writes underneath in one turn run one pair', async () => {
         const { prices, cart } = stores()
         const name = 'uhts-' + seq
         const { log, def } = logging({ computed: { shown() { return wildflower.getStore(cart).total } } })
@@ -120,7 +120,7 @@ describe('update hooks for a value one store derives from another', () => {
         wildflower.getStore(prices).n = 4
         await settle()
         expect(text()).toBe('5')
-        expect(log.filter((entry) => entry[0] === 'before')).toEqual([['before', '2'], ['before', '2']])
+        expect(log).toEqual([['before', '2'], ['after', '5']])
     })
 
     it('two stores derived from one, both subscribed to and their sum shown: the first beforeUpdate sees the old page and an onUpdate sees the new', async () => {

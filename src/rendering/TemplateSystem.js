@@ -5,12 +5,12 @@
  */
 
 // Import CSP-safe evaluation functions
-import { getCSPSafeMergedContextEvaluator, getCSPSafeEvaluatorWithArgs } from '../core/CSPExpressionEvaluator.js';
-import { _EXPR_FOOTGUN_RE } from '../core/ExpressionEvaluator.js';
-import { WF_ERRORS, wfError, isNegatedPath, isFormDispatched, pathResolver, isLengthPath } from '../core/wfUtils.js';
-import { slotDataCache } from '../core/DomMetadata.js';
+import { getCSPSafeMergedContextEvaluator } from '../core/CSPExpressionEvaluator.js';
+import { _EXPR_FOOTGUN_RE, nameRow, rowPath } from '../core/ExpressionEvaluator.js';
+import { WF_ERRORS, wfError, isNegatedPath, pathResolver, isLengthPath } from '../core/wfUtils.js';
+import { slotOfControl, sectionMarkup } from '../core/DomMetadata.js';
 import { getContextMethod } from '../state/ContextProxy.js';
-import { applyShow, applyText, applyModel } from '../core/BindingWriters.js';
+import { applyModel } from '../core/BindingWriters.js';
 
 /**
  * Template lookup used only by the list and pool renderers. Spread into
@@ -518,8 +518,26 @@ export const TemplateSystemMethods = {
                 continue;
             }
 
+            // A data-render section around it is copied as written: the copy
+            // that comes back has the slot to draw, not what it showed.
+            if (!instance._wfBound) {
+                for (let el = templateEl.parentElement; el; el = el === element ? null : el.parentElement) {
+                    if (this._hasAttr(el, 'render') && !sectionMarkup.has(el)) sectionMarkup.set(el, el.cloneNode(true));
+                }
+            }
+
             this._initializeSlotTemplate(instance, templateEl);
         }
+    },
+
+    /**
+     * Whether an element is in what a slot of this component drew, which the
+     * slot binds. A component inside a slot binds its own.
+     * @private
+     */
+    _inSlotOf(el, componentElement) {
+        const root = el.closest('[data-use-template-rendered]');
+        return !!root && root !== componentElement && componentElement.contains(root);
     },
 
     /**
@@ -561,12 +579,12 @@ export const TemplateSystemMethods = {
 
         // Create slot context object to track this slot
         const slotContext = {
+            instance,
             templateName: actualTemplateName,
             targetComponentName,
             dataWithPath,
             placeholder,
             inlineFallback,
-            renderedElement: null,
             bindings: []
         };
 
@@ -574,19 +592,30 @@ export const TemplateSystemMethods = {
         const slotKey = `${templateName}:${dataWithPath}:${instance._slotCounter++}`;
         instance._slotContexts.set(slotKey, slotContext);
 
-        // Initial render
-        this._updateSlotTemplate(instance, slotContext);
-
-        // Set up reactivity by subscribing to the data-with path
-        const unsubscribe = instance.context.subscribe(dataWithPath, () => {
+        // Renders now, and again when anything the slot read changes: the
+        // object may be written by another name than data-with's (an entry of
+        // a list), so what it follows is the object and not the path.
+        const sm = instance.stateManager;
+        const draw = slotContext.draw = sm.createEffect(() => {
             this._updateSlotTemplate(instance, slotContext);
-        });
+        }, { scope: instance, name: __DEV__ ? `data-with="${dataWithPath}"` : undefined, paints: true });
 
-        // Store unsubscribe for cleanup
-        if (!instance._slotCleanups) {
-            instance._slotCleanups = [];
-        }
-        instance._slotCleanups.push(unsubscribe);
+        // Another object is drawn during the write that names it, so the
+        // handler that picks it can go on to focus one of its fields. Not for
+        // a computed or a store: one that searches a list would search it
+        // again for every element a push moves.
+        let shown = draw;
+        const computed = instance.definition.computed;
+        const follow = !/^(\$|computed:)/.test(dataWithPath) && !(computed && pathResolver.split(dataWithPath)[0] in computed) && sm.createEffect(() => {
+            const value = sm.getValue(dataWithPath);
+            if (shown !== draw && value !== shown) sm._runEffect(draw._effect);
+            shown = value;
+        }, { sync: true, scope: instance });
+
+        slotContext.stop = () => {
+            draw();
+            if (follow) follow();
+        };
     },
 
     /**
@@ -603,23 +632,7 @@ export const TemplateSystemMethods = {
 
         // If falsy (null, undefined, false, 0, ''), remove any rendered content
         if (!dataValue) {
-            if (slotContext.renderedElement || slotContext.renderedElements) {
-                // Clean up bindings before removing
-                this._cleanupSlotBindings(slotContext);
-                // Handle multiple rendered elements
-                if (slotContext.renderedElements) {
-                    for (const el of slotContext.renderedElements) {
-                        if (el && el.parentNode) el.remove();
-                    }
-                    slotContext.renderedElements = null;
-                }
-                if (slotContext.renderedElement) {
-                    if (slotContext.renderedElement.parentNode) {
-                        slotContext.renderedElement.remove();
-                    }
-                    slotContext.renderedElement = null;
-                }
-            }
+            if (slotContext.renderedElements) instance.stateManager.untrack(() => this._removeSlotContent(slotContext));
             return;
         }
 
@@ -641,7 +654,7 @@ export const TemplateSystemMethods = {
         }
 
         // If already rendered, update bindings instead of re-rendering
-        if (slotContext.renderedElement || slotContext.renderedElements) {
+        if (slotContext.renderedElements) {
             this._updateSlotBindings(instance, slotContext, dataValue);
             return;
         }
@@ -651,9 +664,6 @@ export const TemplateSystemMethods = {
 
         // Handle templates with multiple root elements
         const rootElements = Array.from(fragment.children);
-        if (rootElements.length === 0 && fragment.firstElementChild) {
-            rootElements.push(fragment.firstElementChild);
-        }
 
         // Mark all root elements as rendered by data-use-template
         // This prevents the normal binding system from processing them
@@ -671,8 +681,6 @@ export const TemplateSystemMethods = {
         // Insert after placeholder
         placeholder.parentNode.insertBefore(fragment, placeholder.nextSibling);
 
-        // Store reference to rendered elements (first one for simple cases, all for updates)
-        slotContext.renderedElement = rootElements[0];
         slotContext.renderedElements = rootElements;
 
         // Set up bindings for all rendered content
@@ -686,17 +694,10 @@ export const TemplateSystemMethods = {
      * @param {Object} instance - Component instance owning the slot
      * @param {Object} slotContext - Slot context object
      * @param {Object} dataValue - The data object to bind to
-     * @param {Element} rootElement - Optional root element to process (for multi-root templates)
+     * @param {Element} element - One root element of the rendered template
      * @private
      */
-    _setupSlotBindings(instance, slotContext, dataValue, rootElement = null) {
-        const element = rootElement || slotContext.renderedElement;
-        if (!element) return;
-
-        // Store data on element for action context
-        slotDataCache.set(element, { data: dataValue, path: slotContext.dataWithPath });
-        element._slotContext = slotContext;
-
+    _setupSlotBindings(instance, slotContext, dataValue, element) {
         // READ bindings (data-bind / -html / -show / -class / -style / -attr) reuse
         // the main list applicator: compile the live slot root once and apply against
         // it. A scoped slot is a single "row" whose item is the data-with object.
@@ -711,13 +712,14 @@ export const TemplateSystemMethods = {
         if (__FEATURE_LISTS__) {
             const meta = this._compileTemplate(element, slotContext.dataWithPath, { isConfigurableTemplate: true });
             if (meta) {
-                const slotCtx = { componentInstance: instance, data: [dataValue], path: slotContext.dataWithPath };
+                const slotCtx = { componentInstance: instance, data: [dataValue], path: slotContext.dataWithPath, slot: true };
                 this._bindWithCompiledMetadata(element, dataValue, meta, slotCtx, 0, slotCtx);
                 // Decorative bindings (class/style/attr) go through the shared
                 // evaluator pass, the sole list-path owner since the executors were
                 // retired. A scoped slot is a single row (index 0, length 1).
                 this._applyRowDecor(element, dataValue, meta, 0, 1, instance?.state || {}, instance, slotCtx);
                 (slotContext._compiledMeta || (slotContext._compiledMeta = [])).push({ element, meta, slotCtx });
+                this._bindSlotSections(slotContext, element, dataValue, slotCtx);
             }
         } else if (__DEV__) {
             // Read-binding attrs on the slot root itself OR any descendant. The root
@@ -740,95 +742,118 @@ export const TemplateSystemMethods = {
             }
         }
 
-        // Models (two-way write-back to the using component's data object) and
-        // actions (bound to the USING component, with slot details) keep their
-        // slot-specific semantics; the main applicator's _executeModels only sets
-        // values, and _handleInputChange would write to component state, not the
-        // data-with object. These attach their own listeners.
-        this._processSlotActions(instance, element, dataValue, slotContext);
-        this._processSlotModels(instance, element, dataValue, slotContext);
+        this._bindSlotPart(slotContext, element, dataValue);
     },
 
     /**
-     * Process data-action elements within a slot
-     * Actions bind to the component where the template is USED (instance), not where defined
+     * Bind what the slot's own content holds, or a section of it that
+     * data-render put back, to the component that uses the template:
+     * controls, actions, lists, portals and components.
      * @private
      */
-    _processSlotActions(instance, rootElement, dataValue, slotContext) {
-        const actionElements = this._collectSlotElements(rootElement, 'action');
+    _bindSlotPart(slotContext, part, dataValue) {
+        const { instance } = slotContext;
+        this._processSlotModels(instance, part, dataValue, slotContext);
+        instance.stateManager.untrack(() => {
+            this._processSlotActions(slotContext, part);
+            const record = this._contextRecords.createRenderRecord('', instance, part);
+            if (__FEATURE_LISTS__) {
+                for (const el of this._collectSlotElements(part, 'list')) {
+                    this._nameSlotList(slotContext, el, dataValue);
+                    if (instance._wfBound) record._processListElement(el, this);
+                }
+            }
+            // The first draw comes before the component's own setup, which
+            // takes the lists, portals and components it finds.
+            if (!instance._wfBound) return;
+            if (__FEATURE_PORTALS__ && this._processPortalsInSubtree) this._processPortalsInSubtree(part, instance);
+            if (__FEATURE_LISTS__) this._initializeNestedComponentsInItem(part);
+        });
+    },
 
-        const bind = (el, eventType, actionMethod, args) => {
-            const handler = (event) => {
-                // Provide details similar to list item actions
-                const details = {
-                    item: dataValue,
-                    path: slotContext.dataWithPath,
-                    slotContext: true
-                };
-                if (args && args.length) {
-                    details.args = args;
-                    actionMethod.call(instance.context, event, el, details, ...args);
-                } else actionMethod.call(instance.context, event, el, details);
-            };
-            el.addEventListener(eventType, handler);
+    /**
+     * A list in a slot reads the slot's object, as text there does, unless
+     * only the component has the name. Its path is written out in full, so
+     * it is a list of the component's that follows whichever object is shown.
+     * @private
+     */
+    _nameSlotList(slotContext, el, dataValue) {
+        const { instance, dataWithPath } = slotContext;
+        const path = rowPath(nameRow(this, this._getAttr(el, 'list') || ''));
+        const [head] = pathResolver.split(path);
+        if (!head || /^(\$|props[.:]|computed:)/.test(path)) return;
+        const { state, computed } = instance.definition;
+        if (!(head in dataValue) && ((state && head in state) || (computed && head in computed))) return;
+        el.setAttribute(el.hasAttribute('data-wf-list') ? 'data-wf-list' : 'data-list', `${dataWithPath}.${path}`);
+    },
 
-            // Track for cleanup
-            slotContext.bindings.push({
-                type: 'action',
-                element: el,
-                eventType,
-                handler
-            });
-        };
+    /**
+     * The data-render conditions of a slot's root, or of a section of it that
+     * is back, read the slot's object: the machinery of a list row's.
+     * @private
+     */
+    _bindSlotSections(slotContext, root, dataValue, slotCtx, section = null) {
+        this._bindListItemConditionals(root, slotContext.instance, slotContext.dataWithPath, 0, dataValue, null, slotCtx, section);
+        if (root._renderContexts) for (const { context } of root._renderContexts) if (context) context._slot = slotContext;
+    },
 
-        for (const el of actionElements) {
-            const actionName = this._getAttr(el, 'action');
-            if (!actionName) continue;
+    /**
+     * Bind a section of a slot, or its root, that data-render put back.
+     * @private
+     */
+    _bindSlotSection(slotContext, root, section) {
+        const { slotCtx } = slotContext._compiledMeta.find((entry) => entry.element === root);
+        this._bindSlotSections(slotContext, root, slotCtx.data[0], slotCtx, section);
+        this._bindSlotPart(slotContext, section || root, slotCtx.data[0]);
+    },
 
-            // A form's submit is dispatched in one place for every form
-            // (FormHandling._handleFormSubmit), with this slot's details; a
-            // listener here as well would run the handler twice. Its other
-            // actions are bound here.
-            if (el.tagName === 'FORM') {
-                const actions = this._parseActions(actionName);
-                if (__DEV__) {
-                    const submitAction = this._submitActionOf(actions);
-                    if (submitAction && !getContextMethod(instance.context, submitAction.methodName)) {
-                        wfError(WF_ERRORS.BINDING_VALIDATION, { warn: true, context: `Action '${submitAction.methodName}' not found on component '${instance.name}'` });
+    /**
+     * Process data-action elements within a slot. They run on the component
+     * that uses the template, as any action of its does; what the handler is
+     * told is worked out when it runs (_slotDetail).
+     * @private
+     */
+    _processSlotActions(slotContext, part) {
+        const { instance } = slotContext;
+        const record = this._contextRecords.createRenderRecord('', instance, part);
+        for (const el of this._collectSlotElements(part, 'action')) {
+            const attr = this._getAttr(el, 'action');
+            if (!attr) continue;
+            if (__DEV__) {
+                for (const { methodName } of this._parseActions(attr)) {
+                    if (!getContextMethod(instance.context, methodName)) {
+                        wfError(WF_ERRORS.BINDING_VALIDATION, { warn: true, context: `Action '${methodName}' not found on component '${instance.name}'` });
                     }
                 }
-                for (const { eventType, methodName, args } of actions) {
-                    if (isFormDispatched(el, eventType)) continue;
-                    const method = getContextMethod(instance.context, methodName);
-                    if (method) bind(el, eventType, method, args);
-                }
-                continue;
             }
-
-            // Check if action exists on the using component
-            const actionMethod = getContextMethod(instance.context, actionName);
-            if (!actionMethod) {
-                if (__DEV__) wfError(WF_ERRORS.BINDING_VALIDATION, { warn: true, context: `Action '${actionName}' not found on component '${instance.name}'` });
-                continue;
-            }
-
-            bind(el, this._getActionEventType(el), actionMethod);
+            slotOfControl.set(el, slotContext);
+            // A bare name runs on the event the element is for
+            record._processActionElement(el, this, this._getActionEventType(el));
         }
+    },
+
+    /**
+     * What an action or a submit in a slot is told: the object data-with
+     * names now, and where it is.
+     * @private
+     */
+    _slotDetail({ instance, dataWithPath }) {
+        return { item: instance.stateManager.getValue(dataWithPath), path: dataWithPath, slotContext: true };
     },
 
     /**
      * Process data-model elements within a slot
      * @private
      */
-    _processSlotModels(instance, rootElement, dataValue, slotContext) {
+    _processSlotModels(instance, rootElement, dataValue, slotContext, first = true) {
         const modelElements = this._collectSlotElements(rootElement, 'model');
 
         for (const el of modelElements) {
-            const modelPath = this._getAttr(el, 'model');
+            const modelPath = rowPath(nameRow(this, this._getAttr(el, 'model') || ''));
             if (!modelPath) continue;
 
             // Get initial value
-            const value = this._resolveSlotValue(modelPath, dataValue, instance);
+            const value = this._resolveSlotValue(modelPath, this._slotModelTarget(el, modelPath, dataValue, instance), instance);
 
             // Set input value
             if (el.type === 'checkbox') {
@@ -836,42 +861,23 @@ export const TemplateSystemMethods = {
             } else if (el.type === 'radio') {
                 el.checked = el.value === String(value);
             } else {
-                applyModel(el, value);
+                applyModel(el, value, el.type);
             }
+            slotOfControl.set(el, slotContext);
 
-            // Create two-way binding handler
-            const handler = (event) => {
-                let newValue;
-                if (el.type === 'checkbox') {
-                    newValue = el.checked;
-                } else if (el.type === 'number' || el.type === 'range') {
-                    newValue = el.valueAsNumber;
-                } else {
-                    newValue = el.value;
-                }
-
-                // Update the nested property in the data object
-                this._setSlotValue(modelPath, newValue, dataValue, instance, slotContext);
-            };
-
-            // Determine event type for model binding
-            const eventType = el.type === 'checkbox' || el.type === 'radio' ? 'change' : 'input';
-            el.addEventListener(eventType, handler);
-
-            // Track for cleanup and updates
-            slotContext.bindings.push({
-                type: 'model',
-                element: el,
-                path: modelPath,
-                eventType,
-                handler
-            });
+            // The document's listener writes what is typed (_handleInputChange).
+            // It leaves custom elements to one of their own.
+            if (!first || !el.localName.includes('-')) continue;
+            const handler = () => this._writeModel(el, modelPath, this._getInputValue(el), instance);
+            el.addEventListener('input', handler);
+            slotContext.bindings.push({ element: el, eventType: 'input', handler });
         }
     },
 
     /**
      * Collect elements with a specific data attribute within a slot
-     * Includes the root element if it has the attribute
+     * Includes the root element if it has the attribute, and leaves out what
+     * is inside a component of the slot's: those are that component's.
      * @private
      */
     _collectSlotElements(rootElement, attrType) {
@@ -886,7 +892,10 @@ export const TemplateSystemMethods = {
         const selector = this._attrSelector(attrType);
         elements.push(...rootElement.querySelectorAll(selector));
 
-        return elements;
+        return elements.filter((el) => {
+            const component = this._getComponentElement(el);
+            return !component || component === el || !rootElement.contains(component);
+        });
     },
 
     /**
@@ -913,52 +922,46 @@ export const TemplateSystemMethods = {
     },
 
     /**
+     * What a control in a slot shows and writes: the slot's object, unless
+     * only the component's state has the name. $item.name is the object's.
+     * @private
+     */
+    _slotModelTarget(el, path, dataValue, instance) {
+        const [head] = pathResolver.split(path);
+        const { state } = instance;
+        return dataValue && typeof dataValue === 'object' && !(head in dataValue) && state && head in state
+            && !nameRow(this, this._getAttr(el, 'model')).startsWith('$this.') ? state : dataValue;
+    },
+
+    /**
      * Set a value in the slot data object
      * Uses the component's reactive proxy to trigger updates
      * @private
      */
-    _setSlotValue(path, newValue, dataValue, instance, slotContext) {
+    _setSlotValue(path, newValue, dataValue) {
         const parts = pathResolver.split(path);
-
-        if (parts.length === 1) {
-            // Simple property - update directly on data object
-            // This triggers reactivity through the proxy
-            dataValue[path] = newValue;
-        } else {
-            // Nested path - traverse to parent and set
-            let target = dataValue;
-            for (let i = 0; i < parts.length - 1; i++) {
-                if (target == null) return;
-                target = target[parts[i]];
-            }
-            if (target != null) {
-                target[parts[parts.length - 1]] = newValue;
-            }
-        }
-
-        // Reactivity is triggered automatically through the proxy
-        // The dataValue object is part of the reactive state
+        const last = parts.length - 1;
+        let target = dataValue;
+        for (let i = 0; i < last; i++) target = target?.[parts[i]];
+        if (target != null) target[parts[last]] = newValue;
     },
 
     /**
      * The slot (data-use-template + data-with) whose rendered content holds
-     * an element, or null. The submit dispatcher uses it: a form in a slot
-     * binds to the slot's data and is told about it.
+     * an element, or null: what is typed there goes to the slot's data, and a
+     * form's submit is told about it.
      * @param {HTMLElement} el
      * @param {Object} instance - The component the slot is used in
      * @returns {Object|null} The slot context
      * @private
      */
     _slotContextFor(el, instance) {
+        const own = slotOfControl.get(el);
+        if (own) return own;
         const slots = instance && instance._slotContexts;
         if (!slots || slots.size === 0) return null;
         for (const slotContext of slots.values()) {
-            const rendered = slotContext.renderedElements
-                || (slotContext.renderedElement ? [slotContext.renderedElement] : null);
-            if (!rendered) continue;
-            for (let i = 0; i < rendered.length; i++) {
-                if (rendered[i] && rendered[i].contains && rendered[i].contains(el)) return slotContext;
-            }
+            if (slotContext.renderedElements?.some(root => root.contains(el))) return slotContext;
         }
         return null;
     },
@@ -968,29 +971,30 @@ export const TemplateSystemMethods = {
      * @private
      */
     _updateSlotBindings(instance, slotContext, dataValue) {
-        // Update data reference on all rendered elements
-        if (slotContext.renderedElements) {
-            for (const el of slotContext.renderedElements) {
-                const existing = slotDataCache.get(el);
-                if (existing) { existing.data = dataValue; } else { slotDataCache.set(el, { data: dataValue, path: null }); }
-            }
-        } else if (slotContext.renderedElement) {
-            const existing = slotDataCache.get(slotContext.renderedElement);
-            if (existing) { existing.data = dataValue; } else { slotDataCache.set(slotContext.renderedElement, { data: dataValue, path: null }); }
-        }
-
         // Re-apply READ bindings via the cached compiled metadata. This also
-        // refreshes model-displayed values (_executeModels). Model write-back
-        // listeners and action listeners persist on the elements across updates;
-        // they reference the data object directly and need no re-binding.
+        // refreshes model-displayed values (_executeModels). The listeners stay
+        // on the elements: each looks the object up when its event comes.
         if (__FEATURE_LISTS__ && slotContext._compiledMeta) {
             for (let i = 0; i < slotContext._compiledMeta.length; i++) {
                 const entry = slotContext._compiledMeta[i];
                 entry.slotCtx.data = [dataValue];
+                const root = entry.element;
+                // As the first draw reads them (_bindListItemConditionals). A
+                // section that comes back adds the conditions inside it.
+                for (const { context, binding } of [...(root._renderContexts || [])]) {
+                    const show = this._evaluateListItemCondition((binding.negate ? '!' : '') + binding.path, dataValue, instance, 0, 1);
+                    if (!context || show === context.isRendered) continue;
+                    context._updateConditionalElement(show);
+                    root._cachedElementsArray = root._bindingElements = null;
+                }
                 this._bindWithCompiledMetadata(entry.element, dataValue, entry.meta, entry.slotCtx, 0, entry.slotCtx);
                 // Decorative bindings re-applied via the shared evaluator pass.
                 this._applyRowDecor(entry.element, dataValue, entry.meta, 0, 1, instance?.state || {}, instance, entry.slotCtx);
             }
+        }
+        // Without the row applier, the controls are all a slot shows.
+        if (!__FEATURE_LISTS__) {
+            for (const root of slotContext.renderedElements) this._processSlotModels(instance, root, dataValue, slotContext, false);
         }
     },
 
@@ -1000,13 +1004,41 @@ export const TemplateSystemMethods = {
      */
     _cleanupSlotBindings(slotContext) {
         for (const binding of slotContext.bindings) {
-            if (binding.type === 'action' || binding.type === 'model') {
-                binding.element.removeEventListener(binding.eventType, binding.handler);
-            }
+            binding.element.removeEventListener(binding.eventType, binding.handler);
         }
         slotContext.bindings = [];
         // Drop cached compiled-read metadata (its elements are about to be removed).
         slotContext._compiledMeta = null;
+    },
+
+    /**
+     * Take a slot's rendered content off the page, bindings first.
+     * @private
+     */
+    _removeSlotContent(slotContext) {
+        this._cleanupSlotBindings(slotContext);
+        slotContext.renderedElements?.forEach(el => {
+            this._contextRecords.createRenderRecord('', slotContext.instance, el)._cleanupNestedContent(this);
+            // A root that its own data-render has taken off the page
+            if (__FEATURE_LISTS__ && el._renderContexts) for (const { context } of el._renderContexts) context?.placeholder?.remove();
+            el.remove();
+        });
+        slotContext.renderedElements = null;
+    },
+
+    /**
+     * Let go of the slots in a section that data-render is removing. The
+     * section that comes back has them to set up again.
+     * @private
+     */
+    _dropSlotsIn(instance, section) {
+        if (!instance._slotContexts) return;
+        for (const [key, slotContext] of instance._slotContexts) {
+            if (!section.contains(slotContext.placeholder)) continue;
+            slotContext.stop();
+            this._cleanupSlotBindings(slotContext);
+            instance._slotContexts.delete(key);
+        }
     },
 
     /**
@@ -1030,28 +1062,10 @@ export const TemplateSystemMethods = {
      * @private
      */
     _cleanupSlotTemplates(instance) {
-        // Clean up subscriptions
-        if (instance._slotCleanups) {
-            for (const unsubscribe of instance._slotCleanups) {
-                if (typeof unsubscribe === 'function') {
-                    unsubscribe();
-                }
-            }
-            instance._slotCleanups = [];
-        }
-
-        // Clean up slot contexts
         if (instance._slotContexts) {
             for (const slotContext of instance._slotContexts.values()) {
-                this._cleanupSlotBindings(slotContext);
-                // Handle multiple rendered elements
-                if (slotContext.renderedElements) {
-                    for (const el of slotContext.renderedElements) {
-                        if (el && el.parentNode) el.remove();
-                    }
-                } else if (slotContext.renderedElement) {
-                    slotContext.renderedElement.remove();
-                }
+                slotContext.stop();
+                this._removeSlotContent(slotContext);
                 if (slotContext.placeholder && slotContext.placeholder.parentNode) {
                     slotContext.placeholder.remove();
                 }
@@ -1204,6 +1218,19 @@ export const TemplateSystemMethods = {
         // Custom elements need property assignment (el.value = x), not innerHTML text content
         const hasCustomElements = allElements.some(el => el.tagName.includes('-'));
 
+        // A binding's text, the row's own value under one name.
+        const read = (el, name) => nameRow(this, this._getAttr(el, name));
+        // A control writes a field of the row, so $item.name is name.
+        const readModel = (el) => {
+            const named = read(el, 'model');
+            if (__DEV__ && named === '$this') wfError(WF_ERRORS.MODEL_ROW_VALUE, {
+                context: `data-model="${this._getAttr(el, 'model')}"`,
+                suggestion: 'Make each entry an object and bind a field: [{ name: "red" }] with data-model="name".',
+                warn: true
+            });
+            return named && rowPath(named);
+        };
+
         // Build metadata structure
         const metadata = {
             listPath,
@@ -1217,7 +1244,6 @@ export const TemplateSystemMethods = {
             styleBindings: [], // { index, expression } - data-bind-style elements
             attrBindings: [],  // { index, expression } - data-bind-attr elements
             elementPaths: [],  // PERF: Pre-computed paths for all elements (index → path)
-            elementCount: allElements.length,
             hasNestedLists,
             hasNestedComponents,
             hasPortals,
@@ -1232,14 +1258,14 @@ export const TemplateSystemMethods = {
                 hasBindClass: rootHasBindClass,
                 hasBindStyle: rootHasBindStyle,
                 hasBindAttr: rootHasBindAttr,
-                bindPath: rootHasBind ? this._getAttr(queryRoot, 'bind') : null,
-                bindHtmlPath: rootHasBindHtml ? this._getAttr(queryRoot, 'bind-html') : null,
-                modelPath: rootHasModel ? this._getAttr(queryRoot, 'model') : null,
-                showPath: rootHasShow ? this._getAttr(queryRoot, 'show') : null,
-                renderPath: rootHasRender ? this._getAttr(queryRoot, 'render') : null,
-                bindClassExpr: rootHasBindClass ? this._quoteHyphenKeys(this._getAttr(queryRoot, 'bind-class')) : null,
-                bindStyleExpr: rootHasBindStyle ? this._quoteHyphenKeys(this._getAttr(queryRoot, 'bind-style')) : null,
-                bindAttrExpr: rootHasBindAttr ? this._quoteHyphenKeys(this._getAttr(queryRoot, 'bind-attr')) : null
+                bindPath: rootHasBind ? read(queryRoot, 'bind') : null,
+                bindHtmlPath: rootHasBindHtml ? read(queryRoot, 'bind-html') : null,
+                modelPath: rootHasModel ? readModel(queryRoot) : null,
+                showPath: rootHasShow ? read(queryRoot, 'show') : null,
+                renderPath: rootHasRender ? read(queryRoot, 'render') : null,
+                bindClassExpr: rootHasBindClass ? this._quoteHyphenKeys(read(queryRoot, 'bind-class')) : null,
+                bindStyleExpr: rootHasBindStyle ? this._quoteHyphenKeys(read(queryRoot, 'bind-style')) : null,
+                bindAttrExpr: rootHasBindAttr ? this._quoteHyphenKeys(read(queryRoot, 'bind-attr')) : null
             }
         };
 
@@ -1255,7 +1281,7 @@ export const TemplateSystemMethods = {
             metadata.elementPaths[i] = elementPath;
 
             // Extract data-bind metadata (support both prefixes)
-            let bindPath = this._getAttr(el, 'bind');
+            let bindPath = read(el, 'bind');
             if (bindPath) {
                 // Normalize $store.path shorthand to external() calls at compile time
                 if (bindPath.includes('$') && this._normalizeStoreShorthands) {
@@ -1266,7 +1292,8 @@ export const TemplateSystemMethods = {
                 const isInput = tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT';
 
                 // PERF: Pre-compute binding type at compile time (not per-item)
-                const isLengthProperty = isLengthPath(bindPath);
+                // $item.length may be a string's, so it is read as a field.
+                const isLengthProperty = isLengthPath(bindPath) && bindPath !== '$this.length';
                 const isExpression = !isLengthProperty && this.isExpression(bindPath);
                 // A plain path is kept with dots: marks[0].name as marks.0.name.
                 if (!isExpression) bindPath = pathResolver.normalize(bindPath);
@@ -1303,7 +1330,7 @@ export const TemplateSystemMethods = {
             }
 
             // Extract data-bind-html metadata (support both prefixes)
-            let bindHtmlPath = this._getAttr(el, 'bind-html');
+            let bindHtmlPath = read(el, 'bind-html');
             if (bindHtmlPath) {
                 // Normalize $store.path shorthand to external() calls at compile time
                 if (bindHtmlPath.includes('$') && this._normalizeStoreShorthands) {
@@ -1339,7 +1366,7 @@ export const TemplateSystemMethods = {
             }
 
             // Extract data-model metadata (support both prefixes)
-            const modelPath = this._getAttr(el, 'model');
+            const modelPath = readModel(el);
             if (modelPath) {
                 metadata.models.push({
                     index: i,
@@ -1351,7 +1378,7 @@ export const TemplateSystemMethods = {
             }
 
             // Extract data-show metadata (support both prefixes)
-            let showPath = this._getAttr(el, 'show');
+            let showPath = read(el, 'show');
             if (showPath) {
                 // Negate-flag only for a single simple term ("!done"); a
                 // compound expression keeps its leading !.
@@ -1370,6 +1397,8 @@ export const TemplateSystemMethods = {
                 const showBinding = {
                     index: i,
                     path: actualPath,
+                    isListContextVar: !!this._listContextVars && this._listContextVars.has(actualPath),
+                    listContextVarType: actualPath,
                     negate,
                     isComputed,
                     computedName: isComputed ? actualPath.slice(9) : null,
@@ -1389,9 +1418,9 @@ export const TemplateSystemMethods = {
 
             // Extract data-render metadata (support both prefixes)
             // Enhanced to match show binding structure for _resolveCompiledBinding compatibility
-            const renderPath = this._getAttr(el, 'render');
+            const renderPath = read(el, 'render');
             if (renderPath) {
-                metadata.renders.push(this._compileRenderBinding(renderPath, i, elementPath, true));
+                metadata.renders.push(this._compileRenderBinding(renderPath, i, elementPath));
             }
 
             // Extract data-action metadata (support both prefixes)
@@ -1436,113 +1465,29 @@ export const TemplateSystemMethods = {
                 });
             }
 
-            // Extract data-bind-class metadata (support both prefixes)
-            let bindClassExpr = this._getAttr(el, 'bind-class');
-            if (bindClassExpr) {
-                bindClassExpr = this._quoteHyphenKeys(bindClassExpr);
-                // Normalize $store.path shorthand to external() calls at compile time
-                if (bindClassExpr.includes('$') && this._normalizeStoreShorthands) {
-                    bindClassExpr = this._normalizeStoreShorthands(bindClassExpr);
-                }
-
-                // PERF: Pre-compute class binding type at compile time
-                const isComputed = bindClassExpr.startsWith('computed:');
-                const isSimpleProperty = !isComputed && !bindClassExpr.includes(' ') && !bindClassExpr.includes('?');
-
-                const classBinding = {
+            for (const [attr, out] of [
+                ['bind-class', metadata.classBindings],
+                ['bind-style', metadata.styleBindings],
+                ['bind-attr', metadata.attrBindings]
+            ]) {
+                const source = read(el, attr);
+                if (!source) continue;
+                const expression = this._normalizeStoreShorthands(this._quoteHyphenKeys(source));
+                const isComputed = expression.startsWith('computed:');
+                const binding = {
                     index: i,
-                    expression: bindClassExpr,
+                    expression,
                     elementPath,
-                    // Pre-computed flags
-                    isSimpleProperty,
+                    // A class binding may name one property: data-bind-class="type"
+                    isSimpleProperty: attr === 'bind-class' && !isComputed && !/[ ?]|^\$this\b/.test(expression),
                     isComputed,
-                    computedName: isComputed ? bindClassExpr.slice(9) : null
+                    computedName: isComputed ? expression.slice(9) : null
                 };
-
-                // PERF: For non-simple, non-computed expressions, pre-extract variables and compile
-                if (!isSimpleProperty && !isComputed) {
-                    const uniqueVars = this._extractExpressionVars(bindClassExpr);
-                    classBinding.expressionVars = uniqueVars;
-                    classBinding.expressionPaths = this._extractExpressionPaths(bindClassExpr);
-                    classBinding.usesListContext = uniqueVars.some(v => !!this._listContextVars && this._listContextVars.has(v));
-                    classBinding.needsComponentState = uniqueVars.some(v => !this._listContextVars || !this._listContextVars.has(v));
-                    // Pre-compile if it's a pure item expression (no component state needed, no list context)
-                    if (!classBinding.usesListContext && classBinding.needsComponentState === false) {
-                        classBinding.compiledFn = this._getCompiledExpression(bindClassExpr, uniqueVars, 'classBinding');
-                    }
+                if (!isComputed && !binding.isSimpleProperty) {
+                    binding.expressionVars = this._extractExpressionVars(expression);
+                    binding.expressionPaths = this._extractExpressionPaths(expression);
                 }
-
-                metadata.classBindings.push(classBinding);
-            }
-
-            // Extract data-bind-style metadata (support both prefixes)
-            let bindStyleExpr = this._getAttr(el, 'bind-style');
-            if (bindStyleExpr) {
-                bindStyleExpr = this._quoteHyphenKeys(bindStyleExpr);
-                // Normalize $store.path shorthand to external() calls at compile time
-                if (bindStyleExpr.includes('$') && this._normalizeStoreShorthands) {
-                    bindStyleExpr = this._normalizeStoreShorthands(bindStyleExpr);
-                }
-
-                // PERF: Pre-compute style binding type at compile time
-                const isComputed = bindStyleExpr.startsWith('computed:');
-
-                const styleBinding = {
-                    index: i,
-                    expression: bindStyleExpr,
-                    elementPath,
-                    isComputed,
-                    computedName: isComputed ? bindStyleExpr.slice(9) : null
-                };
-
-                // Pre-extract variables for non-computed expressions and pre-compile
-                if (!isComputed) {
-                    const uniqueVars = this._extractExpressionVars(bindStyleExpr);
-                    styleBinding.expressionVars = uniqueVars;
-                    styleBinding.expressionPaths = this._extractExpressionPaths(bindStyleExpr);
-                    styleBinding.usesListContext = uniqueVars.some(v => !!this._listContextVars && this._listContextVars.has(v));
-                    // Pre-compile if no list context variables (those need special handling at runtime)
-                    if (uniqueVars.length > 0 && !styleBinding.usesListContext) {
-                        styleBinding.compiledFn = this._getCompiledExpression(bindStyleExpr, uniqueVars, 'styleBinding');
-                    }
-                }
-
-                metadata.styleBindings.push(styleBinding);
-            }
-
-            // Extract data-bind-attr metadata (support both prefixes)
-            let bindAttrExpr = this._getAttr(el, 'bind-attr');
-            if (bindAttrExpr) {
-                bindAttrExpr = this._quoteHyphenKeys(bindAttrExpr);
-                // Normalize $store.path shorthand to external() calls at compile time
-                if (bindAttrExpr.includes('$') && this._normalizeStoreShorthands) {
-                    bindAttrExpr = this._normalizeStoreShorthands(bindAttrExpr);
-                }
-
-                // PERF: Pre-compute attr binding type at compile time
-                const isComputed = bindAttrExpr.startsWith('computed:');
-
-                const attrBinding = {
-                    index: i,
-                    expression: bindAttrExpr,
-                    elementPath,
-                    isComputed,
-                    computedName: isComputed ? bindAttrExpr.slice(9) : null
-                };
-
-                // Pre-extract variables for non-computed expressions and pre-compile
-                if (!isComputed) {
-                    const uniqueVars = this._extractExpressionVars(bindAttrExpr);
-                    attrBinding.expressionVars = uniqueVars;
-                    attrBinding.expressionPaths = this._extractExpressionPaths(bindAttrExpr);
-                    attrBinding.usesListContext = uniqueVars.some(v => !!this._listContextVars && this._listContextVars.has(v));
-                    // Pre-compile if no list context variables (those need special handling at runtime)
-                    if (uniqueVars.length > 0 && !attrBinding.usesListContext) {
-                        attrBinding.compiledFn = this._getCompiledExpression(bindAttrExpr, uniqueVars, 'attrBinding');
-                    }
-                }
-
-                metadata.attrBindings.push(attrBinding);
+                out.push(binding);
             }
         }
 
@@ -1575,6 +1520,7 @@ export const TemplateSystemMethods = {
                 const vars = preVars || this._extractExpressionVars(str);
                 for (let k = 0; k < vars.length; k++) _bumpId(vars[k]);
             } else {
+                str = rowPath(str);
                 const d = str.indexOf('.');
                 _bumpId(d === -1 ? str : str.slice(0, d));
             }
@@ -1639,7 +1585,7 @@ export const TemplateSystemMethods = {
 
         // Check for external() class bindings (require cross-component lookup)
         // Also detect $store.path shorthand which normalizes to external() at runtime
-        const hasExternalRef = (expr) => expr?.includes('external(') || /\$[a-zA-Z]/.test(expr);
+        const hasExternalRef = (expr) => expr?.includes('external(') || /\$(?!this\b)[a-zA-Z]/.test(expr);
         const hasExternalClassBindings = metadata.classBindings.some(cb => hasExternalRef(cb.expression));
         const hasRootExternalClassBinding = hasExternalRef(metadata.rootBindings?.bindClassExpr);
 
@@ -1719,7 +1665,6 @@ export const TemplateSystemMethods = {
                 const path = metadata.rootBindings.bindPath;
                 // Create accessor function for this path
                 textAccessors.push({
-                    tokenId: tokenIndex,
                     path: path,
                     accessor: this._createPropertyAccessor(path),
                     isRoot: true
@@ -1748,7 +1693,6 @@ export const TemplateSystemMethods = {
 
                 // Create accessor for this binding
                 textAccessors.push({
-                    tokenId: tokenIndex,
                     path: bindPath,
                     accessor: this._createPropertyAccessor(bindPath)
                 });
@@ -1848,57 +1792,13 @@ export const TemplateSystemMethods = {
             metadata.textAccessors = textAccessors;
         }
 
-        // Pre-compile class evaluators unconditionally; they're needed by both
-        // the innerHTML fast path AND the mapFn DOM-cloning path.
-        // Previously inside canUseInnerHTML block, which meant class bindings
-        // silently failed when style/attr/model/show bindings disabled innerHTML.
-        const classEvaluators = [];
-        for (const classBinding of metadata.classBindings) {
-            // The root element is both walked (indexed entry here) AND handled by
-            // the isRoot unshift below, so its class binding would be evaluated
-            // twice per entity per frame in the pool flush. Skip the indexed
-            // duplicate; the isRoot entry covers the root in every consumer.
-            if (metadata.rootBindings.hasBindClass && classBinding.elementPath && classBinding.elementPath.length === 0) continue;
-            const expr = classBinding.expression;
-            let evalFn;
-
-            // Handle simple property bindings (e.g., data-bind-class="type")
-            if (classBinding.isSimpleProperty) {
-                // For simple properties, create an accessor that reads the property directly
-                evalFn = this._createPropertyAccessor(expr);
-                evalFn._isPropertyAccessor = true; // Mark so _fastInitialRender uses it correctly
-            } else {
-                // Merged-context evaluator: handles item properties, component
-                // state, and list context variables without needing to know
-                // which is which at compile time.
-                const allVars = [...new Set(classBinding.expressionVars || [])];
-                evalFn = this._compileMergedCtxEvaluator(expr, allVars, 'class-eval', true);
-            }
-
-            classEvaluators.push({
-                index: classBinding.index,
-                elementPath: classBinding.elementPath,
-                evaluator: evalFn,
-                expression: expr, // Fallback for null evaluator
-                isSimpleProperty: classBinding.isSimpleProperty
-            });
-        }
-
-        // Also handle root class binding
-        if (metadata.rootBindings.hasBindClass && metadata.rootBindings.bindClassExpr) {
-            const expr = metadata.rootBindings.bindClassExpr;
-            const evalFn = this._compileMergedCtxEvaluator(
-                expr, this._extractExpressionVars(expr), 'root-class-eval', true);
-
-            classEvaluators.unshift({
-                elementPath: [], // Root element
-                evaluator: evalFn,
-                expression: expr,
-                isRoot: true
-            });
-        }
-
-        metadata.classEvaluators = classEvaluators;
+        // Both the innerHTML path and the cloning path read the evaluators.
+        const classEvaluators = metadata.classEvaluators =
+            this._buildObjectEvaluators(metadata.classBindings, metadata.rootBindings.bindClassExpr, true);
+        metadata.styleEvaluators =
+            this._buildObjectEvaluators(metadata.styleBindings, metadata.rootBindings.bindStyleExpr, false);
+        metadata.attrEvaluators =
+            this._buildObjectEvaluators(metadata.attrBindings, metadata.rootBindings.bindAttrExpr, false);
 
         // Precompute the union of class-expression variables for the create-path
         // targeted copy. onBulkCreate's per-row class apply otherwise Object.assigns
@@ -1923,63 +1823,6 @@ export const TemplateSystemMethods = {
             classCopyVars = Array.from(varSet);
         }
         metadata._classCopyVars = classCopyVars;
-
-        // Pre-compile style evaluators for fast-path rendering
-        const styleEvaluators = [];
-        for (const styleBinding of metadata.styleBindings) {
-            // Skip the root's indexed duplicate; the isRoot unshift below covers it.
-            // Without this, the root data-bind-style object literal is allocated and
-            // string-coerced twice per entity per frame in the pool flush.
-            if (metadata.rootBindings.hasBindStyle && styleBinding.elementPath && styleBinding.elementPath.length === 0) continue;
-            const expr = styleBinding.expression;
-            if (styleBinding.isComputed) {
-                styleEvaluators.push({ index: styleBinding.index, elementPath: styleBinding.elementPath, evaluator: null, expression: expr, isComputed: true, computedName: styleBinding.computedName });
-                continue;
-            }
-            // Always compile a context-object evaluator for the fast-path.
-            // styleBinding.compiledFn uses positional args (from _getCompiledExpression)
-            // which is incompatible with the fast-path's merged context pattern.
-            let evalFn = null;
-            const allVars = [...new Set(styleBinding.expressionVars || [])];
-            if (allVars.length > 0) {
-                evalFn = this._compileMergedCtxEvaluator(expr, allVars, 'style-eval', false);
-            }
-            styleEvaluators.push({ index: styleBinding.index, elementPath: styleBinding.elementPath, evaluator: evalFn, expression: expr, isComputed: false });
-        }
-        if (metadata.rootBindings.hasBindStyle && metadata.rootBindings.bindStyleExpr) {
-            const expr = metadata.rootBindings.bindStyleExpr;
-            const evalFn = this._compileMergedCtxEvaluator(
-                expr, this._extractExpressionVars(expr), 'root-style-eval', false);
-            styleEvaluators.unshift({ elementPath: [], evaluator: evalFn, expression: expr, isRoot: true, isComputed: false });
-        }
-        metadata.styleEvaluators = styleEvaluators;
-
-        // Pre-compile attr evaluators for fast-path rendering
-        const attrEvaluators = [];
-        for (const attrBinding of metadata.attrBindings) {
-            // Skip the root's indexed duplicate; the isRoot unshift below covers it
-            // (root is both walked and unshifted, else evaluated twice per frame).
-            if (metadata.rootBindings.hasBindAttr && attrBinding.elementPath && attrBinding.elementPath.length === 0) continue;
-            const expr = attrBinding.expression;
-            if (attrBinding.isComputed) {
-                attrEvaluators.push({ index: attrBinding.index, elementPath: attrBinding.elementPath, evaluator: null, expression: expr, isComputed: true, computedName: attrBinding.computedName });
-                continue;
-            }
-            // Always compile context-object evaluator (same reason as style evaluators)
-            let evalFn = null;
-            const allVars = [...new Set(attrBinding.expressionVars || [])];
-            if (allVars.length > 0) {
-                evalFn = this._compileMergedCtxEvaluator(expr, allVars, 'attr-eval', false);
-            }
-            attrEvaluators.push({ index: attrBinding.index, elementPath: attrBinding.elementPath, evaluator: evalFn, expression: expr, isComputed: false });
-        }
-        if (metadata.rootBindings.hasBindAttr && metadata.rootBindings.bindAttrExpr) {
-            const expr = metadata.rootBindings.bindAttrExpr;
-            const evalFn = this._compileMergedCtxEvaluator(
-                expr, this._extractExpressionVars(expr), 'root-attr-eval', false);
-            attrEvaluators.unshift({ elementPath: [], evaluator: evalFn, expression: expr, isRoot: true, isComputed: false });
-        }
-        metadata.attrEvaluators = attrEvaluators;
 
         // Applier-program scaffolding (additive; NO consumer yet). ONE flat ordered
         // record list over every paint binding — the structure the execution engine
@@ -2049,17 +1892,16 @@ export const TemplateSystemMethods = {
      * unsafe expression, syntax error); callers fall back to standard evaluation.
      * @param {string} expr - Final expression source (hyphenated keys quoted)
      * @param {string[]} allVars - Variables to destructure from ctx
-     * @param {string} cacheTag - AST-cache tag for the CSP path
      * @param {boolean} wrapObjectLiteral - Paren-wrap a `{...}` expression so
      *   `return {...}` can't be misparsed (class-family behavior)
      * @returns {Function|null}
      * @private
      */
-    _compileMergedCtxEvaluator(expr, allVars, cacheTag, wrapObjectLiteral) {
+    _compileMergedCtxEvaluator(expr, allVars, wrapObjectLiteral) {
         let evalFn = null;
         try {
             if (this._useCSPSafeEvaluation) {
-                evalFn = getCSPSafeMergedContextEvaluator(expr, allVars, this._astCache, cacheTag);
+                evalFn = getCSPSafeMergedContextEvaluator(expr, allVars, this._astCache);
                 if (evalFn) evalFn._usesMergedContext = true;
             } else if (!_EXPR_FOOTGUN_RE.test(expr)) {
                 let exprForReturn = expr;
@@ -2076,24 +1918,52 @@ export const TemplateSystemMethods = {
         }
         return evalFn;
     },
-    }),
     /**
-     * Extract data-render binding metadata for one element: shared verbatim
-     * by the list-template compiler and the component compiler. The negate
-     * strip, computed: detection, and expression precompile must stay
-     * identical in both so _resolveCompiledBinding treats either source the
-     * same way. Only the list compiler passes storeShorthands.
+     * The evaluators for a template's class, style or attr bindings, the
+     * root's first. The root was walked with the other elements, so its
+     * indexed entry is left out: evaluating it twice would cost a pool that
+     * much on every frame. A null evaluator sends the caller to the slower
+     * per-binding evaluation of `expression`.
+     * @param {Array} bindings - The bindings the template walk collected
+     * @param {string|null} rootExpr - The root element's own expression
+     * @param {boolean} isClass
      * @private
      */
-    _compileRenderBinding(renderPath, i, elementPath, storeShorthands = false) {
+    _buildObjectEvaluators(bindings, rootExpr, isClass) {
+        const evaluators = [];
+        if (rootExpr) {
+            evaluators.push({
+                elementPath: [],
+                evaluator: this._compileMergedCtxEvaluator(rootExpr, this._extractExpressionVars(rootExpr), isClass),
+                expression: rootExpr,
+                isRoot: true,
+                isComputed: false
+            });
+        }
+        for (const { index, elementPath, expression, isSimpleProperty, isComputed, computedName, expressionVars } of bindings) {
+            if (rootExpr && elementPath.length === 0) continue;
+            const vars = [...new Set(expressionVars || [])];
+            let evaluator = null;
+            if (isSimpleProperty) {
+                evaluator = this._createPropertyAccessor(expression);
+                evaluator._isPropertyAccessor = true;
+            } else if (isClass || vars.length > 0) {
+                evaluator = this._compileMergedCtxEvaluator(expression, vars, isClass);
+            }
+            evaluators.push({ index, elementPath, evaluator, expression, isSimpleProperty, isComputed: isComputed && !isClass, computedName });
+        }
+        return evaluators;
+    },
+    /**
+     * Extract data-render binding metadata for one element of a row template.
+     * @private
+     */
+    _compileRenderBinding(renderPath, i, elementPath) {
         const negate = isNegatedPath(renderPath);
         let actualRenderPath = negate ? renderPath.slice(1) : renderPath;
-        // List templates: $store.path becomes external('store', 'path'), as
-        // for data-show there, since _resolveCompiledBinding does no
-        // normalization of its own. The component compiler leaves it as
-        // written: normalizing touches a query named by the path, which would
-        // wake a query inside a hidden section.
-        if (storeShorthands && actualRenderPath.includes('$') && this._normalizeStoreShorthands) {
+        // $store.path becomes external('store', 'path'), as for data-show,
+        // since _resolveCompiledBinding does no normalization of its own.
+        if (actualRenderPath.includes('$') && this._normalizeStoreShorthands) {
             actualRenderPath = this._normalizeStoreShorthands(actualRenderPath);
         }
         const isRenderComputed = actualRenderPath.includes('computed:');
@@ -2103,6 +1973,8 @@ export const TemplateSystemMethods = {
         const renderBinding = {
             index: i,
             path: actualRenderPath,
+            isListContextVar: !!this._listContextVars && this._listContextVars.has(actualRenderPath),
+            listContextVarType: actualRenderPath,
             negate,
             isComputed: isRenderComputed,
             computedName: isRenderComputed ? actualRenderPath.slice(9) : null,
@@ -2118,7 +1990,6 @@ export const TemplateSystemMethods = {
 
         return renderBinding;
     },
-    ...((__FEATURE_LISTS__ || __FEATURE_POOLS__) && {
     /**
      * Create a property accessor function for a dot-notation path
      * Compiles "user.profile.name" into a fast accessor function
@@ -2141,241 +2012,6 @@ export const TemplateSystemMethods = {
             return value;
         };
     },
-    }),
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // JIT COMPONENT COMPILATION (Flyweight Pattern for TBT Optimization)
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    /**
-     * Compile a component's DOM structure into reusable binding metadata.
-     * This is the "compile once, instantiate many" pattern (Flyweight).
-     *
-     * @param {HTMLElement} element - The component's root element
-     * @param {string} componentName - The component type name
-     * @returns {Object} Compiled binding metadata with element paths
-     * @private
-     */
-    _compileComponentBindings(element, componentName) {
-        // Build selector for all binding types (respects useWfPrefixOnly mode)
-        const allBindingSelector = [
-            this._attrSelector('bind'),
-            this._attrSelector('bind-html'),
-            this._attrSelector('bind-class'),
-            this._attrSelector('bind-style'),
-            this._attrSelector('bind-attr'),
-            this._attrSelector('model'),
-            this._attrSelector('show'),
-            this._attrSelector('render'),
-            this._attrSelector('action')
-        ].join(',');
-
-        // Query ALL binding elements once
-        const allElementsRaw = element.querySelectorAll(allBindingSelector);
-
-        // Filter out elements that should not be processed:
-        // - Inside nested data-list containers (list items compiled separately)
-        // - Inside nested components (bindings processed by that component)
-        // - Inside data-use-template-rendered (slot bindings handled by slot system)
-        const allElements = Array.from(allElementsRaw).filter(el => {
-            // Check if inside slot template content (handled by _setupSlotBindings)
-            if (el.closest('[data-use-template-rendered]')) {
-                return false;
-            }
-            let parent = el.parentElement;
-            while (parent && parent !== element) {
-                if (this._hasAttr(parent, 'list') || this._hasAttr(parent, 'component') || this._hasAttr(parent, 'pool')) {
-                    return false; // Inside a nested list, component, or pool - skip
-                }
-                parent = parent.parentElement;
-            }
-            return true;
-        });
-
-        // Build metadata structure (similar to _compileTemplate but for components)
-        const metadata = {
-            componentName,
-            fingerprint: this._generateDOMFingerprint(element),
-            elementCount: allElements.length,
-            bindings: [],      // data-bind elements
-            htmlBindings: [],  // data-bind-html elements
-            classBindings: [], // data-bind-class elements
-            styleBindings: [], // data-bind-style elements
-            attrBindings: [],  // data-bind-attr elements
-            models: [],        // data-model elements
-            shows: [],         // data-show elements
-            renders: [],       // data-render elements
-            actions: [],       // data-action elements
-            lists: [],         // data-list elements
-            pools: [],         // data-pool elements
-            elementPaths: []   // Pre-computed paths for all elements
-        };
-
-        // Also find data-list elements (handled specially - not in allElements)
-        // List elements need to be collected but their children are NOT processed
-        const listElements = element.querySelectorAll(this._attrSelector('list'));
-        for (const listEl of listElements) {
-            // Skip lists inside nested components, and lists inside another
-            // list. The second kind matters only in server-rendered rows (a
-            // client list removes everything but its template when it first
-            // mounts): such a list is mounted from its row, and its element
-            // path runs through this instance's rows, so a snapshot shared
-            // with another instance must not carry it.
-            let parent = listEl.parentElement;
-            let skip = false;
-            while (parent && parent !== element) {
-                if (this._hasAttr(parent, 'component') || this._hasAttr(parent, 'list')) {
-                    skip = true;
-                    break;
-                }
-                parent = parent.parentElement;
-            }
-            if (!skip) {
-                const listPath = this._getAttr(listEl, 'list');
-                const keyProp = this._getAttr(listEl, 'key'); // data-key="id" or data-wf-key="id"
-                metadata.lists.push({
-                    path: listPath,
-                    elementPath: this._getElementPath(listEl, element),
-                    key: keyProp || 'id' // Default to 'id' property
-                });
-            }
-        }
-
-        // Also find data-pool elements (entity pools for high-performance rendering)
-        const poolElements = __FEATURE_POOLS__ ? element.querySelectorAll(this._attrSelector('pool')) : [];
-        for (const poolEl of poolElements) {
-            let parent = poolEl.parentElement;
-            let insideNestedComponent = false;
-            while (parent && parent !== element) {
-                if (this._hasAttr(parent, 'component')) {
-                    insideNestedComponent = true;
-                    break;
-                }
-                parent = parent.parentElement;
-            }
-            if (!insideNestedComponent) {
-                metadata.pools.push({
-                    path: this._getAttr(poolEl, 'pool'),
-                    elementPath: this._getElementPath(poolEl, element)
-                });
-            }
-        }
-
-        // Process each element and extract binding metadata
-        for (let i = 0; i < allElements.length; i++) {
-            const el = allElements[i];
-            const elementPath = this._getElementPath(el, element);
-            metadata.elementPaths[i] = elementPath;
-
-            // Extract data-bind
-            const bindPath = this._getAttr(el, 'bind');
-            if (bindPath) {
-                const tagName = el.tagName;
-                const isInput = tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT';
-                const isExpression = this.isExpression(bindPath);
-
-                const binding = {
-                    index: i,
-                    path: bindPath,
-                    elementPath,
-                    isInput,
-                    isExpression,
-                    isLengthProperty: bindPath.endsWith('.length')
-                };
-
-                // Pre-compile expression if needed
-                if (isExpression) {
-                    binding.expressionVars = this._extractExpressionVars(bindPath);
-                    binding.compiledFn = this._getCompiledExpression(bindPath, binding.expressionVars, 'componentBinding');
-                }
-
-                metadata.bindings.push(binding);
-            }
-
-            // Extract data-bind-html
-            const bindHtmlPath = this._getAttr(el, 'bind-html');
-            if (bindHtmlPath) {
-                metadata.htmlBindings.push({
-                    index: i,
-                    path: bindHtmlPath,
-                    elementPath
-                });
-            }
-
-            // Extract data-bind-class
-            const bindClassExpr = this._getAttr(el, 'bind-class');
-            if (bindClassExpr) {
-                metadata.classBindings.push({
-                    index: i,
-                    expression: bindClassExpr,
-                    elementPath
-                });
-            }
-
-            // Extract data-bind-style
-            const bindStyleExpr = this._getAttr(el, 'bind-style');
-            if (bindStyleExpr) {
-                metadata.styleBindings.push({
-                    index: i,
-                    expression: bindStyleExpr,
-                    elementPath
-                });
-            }
-
-            // Extract data-bind-attr
-            const bindAttrExpr = this._getAttr(el, 'bind-attr');
-            if (bindAttrExpr) {
-                metadata.attrBindings.push({
-                    index: i,
-                    expression: bindAttrExpr,
-                    elementPath
-                });
-            }
-
-            // Extract data-model
-            const modelPath = this._getAttr(el, 'model');
-            if (modelPath) {
-                metadata.models.push({
-                    index: i,
-                    path: modelPath,
-                    type: el.type || null,
-                    tagName: el.tagName,
-                    elementPath
-                });
-            }
-
-            // Extract data-show
-            const showPath = this._getAttr(el, 'show');
-            if (showPath) {
-                const negate = showPath.startsWith('!');
-                metadata.shows.push({
-                    index: i,
-                    path: negate ? showPath.slice(1) : showPath,
-                    negate,
-                    elementPath
-                });
-            }
-
-            // Extract data-render (enhanced for _resolveCompiledBinding compatibility)
-            const renderPath = this._getAttr(el, 'render');
-            if (renderPath) {
-                metadata.renders.push(this._compileRenderBinding(renderPath, i, elementPath));
-            }
-
-            // Extract data-action
-            const actionValue = this._getAttr(el, 'action');
-            if (actionValue) {
-                metadata.actions.push({
-                    index: i,
-                    actionValue,
-                    elementPath,
-                    isForm: el.tagName === 'FORM'
-                });
-            }
-        }
-
-        return metadata;
-    },
 
     /**
      * Compute DOM path (array of child indices) from root to element.
@@ -2397,115 +2033,6 @@ export const TemplateSystemMethods = {
             current = parent;
         }
         return path;
-    },
-
-    /**
-     * Generate a fingerprint hash of a component's DOM structure.
-     * Used to detect when two instances have identical structure AND binding paths.
-     *
-     * @param {HTMLElement} element - The component's root element
-     * @returns {string} A fingerprint string representing the DOM structure
-     * @private
-     */
-    _generateDOMFingerprint(element) {
-        // Build a string representing the DOM structure (tag names, binding attributes AND values)
-        // Including values is critical for inherited templates where paths may differ
-        const parts = [];
-
-        const walk = (el, depth) => {
-            if (depth > 10) return; // Prevent infinite recursion
-
-            // Include tag name
-            let sig = el.tagName;
-
-            // Add binding attribute signatures WITH their values
-            // This ensures different binding paths result in different fingerprints
-            const bindVal = this._getAttr(el, 'bind');
-            if (bindVal) sig += ':b=' + bindVal;
-
-            const htmlVal = this._getAttr(el, 'bind-html');
-            if (htmlVal) sig += ':h=' + htmlVal;
-
-            const classVal = this._getAttr(el, 'bind-class');
-            if (classVal) sig += ':c=' + classVal;
-
-            const styleVal = this._getAttr(el, 'bind-style');
-            if (styleVal) sig += ':s=' + styleVal;
-
-            const modelVal = this._getAttr(el, 'model');
-            if (modelVal) sig += ':m=' + modelVal;
-
-            const showVal = this._getAttr(el, 'show');
-            if (showVal) sig += ':w=' + showVal;
-
-            const renderVal = this._getAttr(el, 'render');
-            if (renderVal) sig += ':r=' + renderVal;
-
-            const actionVal = this._getAttr(el, 'action');
-            if (actionVal) sig += ':a=' + actionVal;
-
-            const listVal = this._getAttr(el, 'list');
-            if (listVal) sig += ':l=' + listVal;
-
-            // The compiled snapshot registers pool containers by this path,
-            // so two instances that differ only in the pool they name must
-            // not share a snapshot (the second would bind the first's pool).
-            const poolVal = __FEATURE_POOLS__ && this._getAttr(el, 'pool');
-            if (poolVal) sig += ':p=' + poolVal;
-
-            parts.push(sig);
-
-            // Skip children of data-list (they're templates, not actual structure)
-            if (!listVal) {
-                for (const child of el.children) {
-                    walk(child, depth + 1);
-                }
-            }
-        };
-
-        walk(element, 0);
-
-        // Simple hash - just join the signatures
-        // For a more robust hash, we could use a real hashing algorithm
-        return parts.join('|');
-    },
-
-    /**
-     * Get or create compiled bindings for a component type.
-     * Implements the Flyweight pattern - compile once, reuse for all instances.
-     *
-     * @param {HTMLElement} element - The component's root element
-     * @param {string} componentName - The component type name
-     * @returns {Object|null} Compiled binding metadata, or null if structure differs
-     * @private
-     */
-    _getCompiledComponentBindings(element, componentName) {
-        const definition = this.componentDefinitions.get(componentName);
-        if (!definition) return null;
-
-        // Skip JIT for components using inherited templates (data-use-template)
-        // These templates change DOM structure AFTER initialization, so we can't
-        // reliably cache bindings from the initial DOM state
-        if (element.querySelector(this._attrSelector('use-template'))) {
-            return null;
-        }
-
-        // Check if we already have compiled bindings
-        if (definition._compiledBindings) {
-            // Verify fingerprint matches (optional safety check)
-            const currentFingerprint = this._generateDOMFingerprint(element);
-            if (definition._compiledBindings.fingerprint === currentFingerprint) {
-                return definition._compiledBindings;
-            }
-            // Structure differs - fall back to regular processing
-            // This shouldn't happen in well-designed apps
-            return null;
-        }
-
-        // First instance - compile and cache
-        const compiled = this._compileComponentBindings(element, componentName);
-        definition._compiledBindings = compiled;
-
-        return compiled;
     }
+    })
 };

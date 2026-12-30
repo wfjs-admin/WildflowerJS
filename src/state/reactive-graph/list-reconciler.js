@@ -166,6 +166,19 @@ export function reconcile(arrayFn, mapFn, options = {}) {
       // Optional: whether a surviving row can still show its item. A row
       // that cannot is removed and made again, as if its key were new.
       const fits = options.rowFits;
+      // Take over the rows a bulk create made, from `start` on. onBulkCreate
+      // builds each entry with the fields, in the order, `next` holds.
+      const adopt = (made, start) => {
+        for (let i = 0; i < n - start; i++) {
+          next[start + i] = made[i]
+            || { key: keys[start + i], element: undefined, itemProxy: items[start + i], disposeEffect: null };
+        }
+        if (options.onDeferredEffects) options.onDeferredEffects(made, next, undefined);
+      };
+      // Dispose every old row, then tear their DOM down in one batch.
+      const removeAll = () => {
+        options.onBulkRemove(prev.map((e) => { _disposeRow(e); return e.element; }), prev);
+      };
 
       mUntrack(() => {
         // Full-clear fast path: the list emptied (`state.rows = []`) with existing
@@ -173,16 +186,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
         // onBulkRemove (one cleanup pass + replaceChildren) instead of N per-item
         // onRemove calls (each tears down contexts/nested components + el.remove).
         if (n === 0 && oldLen > 0 && options.onBulkRemove) {
-          // One pass over the old rows: dispose the per-row effect where one
-          // exists (bulk-created rows carry none) and collect the element for
-          // the batched DOM teardown.
-          const oldEls = new Array(oldLen);
-          for (let i = 0; i < oldLen; i++) {
-            const e = prev[i];
-            if (e.disposeEffect) _disposeRow(e);
-            oldEls[i] = e.element;
-          }
-          options.onBulkRemove(oldEls, prev);
+          removeAll();
           if (options.onComplete) options.onComplete(arr, oldLen, 0);
           return; // cleared; skip the per-item reconcile
         }
@@ -202,15 +206,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
         if (oldLen === 0 && n >= 10 && keyProp && options.onBulkCreate) {
           const bulkResults = options.onBulkCreate(arr, keyProp, 0);
           if (bulkResults && bulkResults.length > 0) {
-            for (let i = 0; i < n; i++) {
-              const r = bulkResults[i];
-              next[i] = r
-                ? r /* adopted as-is: onBulkCreate builds { key, element, itemProxy, disposeEffect } in this field order */
-                : { key: keys[i], element: undefined, itemProxy: items[i], disposeEffect: null };
-            }
-            // onDeferredEffects writes each created disposeEffect back into the
-            // matching next[] entry (keyed by .key), so survivors dispose correctly.
-            if (options.onDeferredEffects) options.onDeferredEffects(bulkResults, next, undefined);
+            adopt(bulkResults, 0);
             if (options.onComplete) options.onComplete(arr, oldLen, n);
             return; // bulk handled; rows already inserted; skip the per-item reconcile
           }
@@ -237,14 +233,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
             const bulkResults = options.onBulkCreate(arr, keyProp, oldLen);
             if (bulkResults && bulkResults.length > 0) {
               for (let i = 0; i < oldLen; i++) { next[i] = prev[i]; used.add(keys[i]); }
-              for (let j = 0; j < bulkResults.length; j++) {
-                const r = bulkResults[j];
-                const idx = oldLen + j;
-                next[idx] = r
-                  ? r /* adopted as-is: onBulkCreate builds { key, element, itemProxy, disposeEffect } in this field order */
-                  : { key: keys[idx], element: undefined, itemProxy: items[idx], disposeEffect: null };
-              }
-              if (options.onDeferredEffects) options.onDeferredEffects(bulkResults, next, undefined);
+              adopt(bulkResults, oldLen);
               if (options.onComplete) options.onComplete(arr, oldLen, n);
               return; // append handled; front reused, tail appended; skip the reconcile
             }
@@ -261,31 +250,18 @@ export function reconcile(arrayFn, mapFn, options = {}) {
           let overlap = false;
           for (let i = 0; i < n; i++) { if (oldByKey.has(keys[i])) { overlap = true; break; } }
           if (!overlap) {
-            // Dispose old effects, then batch-clean + clear the old rows.
-            for (let i = 0; i < prev.length; i++) {
-              const e = prev[i];
-              _disposeRow(e);
-            }
-            const oldEls = new Array(prev.length);
-            for (let i = 0; i < prev.length; i++) oldEls[i] = prev[i].element;
-            options.onBulkRemove(oldEls, prev);
+            removeAll();
             // Bulk-create into the now-empty container. onBulkCreate returns null for
             // templates it can't fast-path; recreate those per-item (container is
             // already empty, so onInsert appends in order).
             const bulkResults = options.onBulkCreate(arr, keyProp, 0);
             if (bulkResults && bulkResults.length > 0) {
-              for (let i = 0; i < n; i++) {
-                const r = bulkResults[i];
-                next[i] = r
-                  ? r /* adopted as-is: onBulkCreate builds { key, element, itemProxy, disposeEffect } in this field order */
-                  : { key: keys[i], element: undefined, itemProxy: items[i], disposeEffect: null };
-              }
-              if (options.onDeferredEffects) options.onDeferredEffects(bulkResults, next, undefined);
+              adopt(bulkResults, 0);
             } else {
               for (let i = 0; i < n; i++) {
                 const res = mapFn(mReactive(items[i]), i, false) || {};
                 next[i] = { key: keys[i], element: res.element, itemProxy: items[i], disposeEffect: res.disposeEffect };
-                if (options.onInsert && next[i].element) options.onInsert(next[i].element, i);
+                if (options.onInsert && next[i].element) options.onInsert(next[i].element, i, i && next[i - 1].element);
               }
             }
             if (options.onComplete) options.onComplete(arr, oldLen, n);
@@ -333,7 +309,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
             anyCreated = true;
             const res = mapFn(mReactive(items[i]), i, false) || {};
             next[i] = { key: k, element: res.element, itemProxy: items[i], disposeEffect: res.disposeEffect };
-            if (options.onInsert && next[i].element) options.onInsert(next[i].element, i);
+            if (options.onInsert && next[i].element) options.onInsert(next[i].element, i, i && next[i - 1].element);
           }
         }
         for (let i = 0; i < prev.length; i++) {
@@ -377,8 +353,13 @@ export function reconcile(arrayFn, mapFn, options = {}) {
             if (!el) continue;
             const ref = (i + 1 < n) ? next[i + 1].element : null;
             const oldIdx = oldIndexOf(e);
-            if (oldIdx === -1) continue; // freshly inserted: already placed by onInsert
-            const inPlace = keepInPlace ? keepInPlace.has(i) : (el.nextSibling === ref);
+            // options.placeOf: what is on the page for a row that may be hidden.
+            // onInsert puts such a list's new row after the row before it, by
+            // the old order, so a new row is checked here too.
+            const at = options.placeOf;
+            if (oldIdx === -1 && !at) continue; // freshly inserted: already placed by onInsert
+            const inPlace = keepInPlace ? keepInPlace.has(i)
+              : at ? at(el).nextSibling === at(ref) : (el.nextSibling === ref);
             // Fully unchanged row: same index value AND already in the right DOM slot.
             // onMove would only re-write the identical _listIndex/_bindItemIndex and
             // re-check DOM position; skip it. For a far swap or a single removal this
@@ -399,7 +380,7 @@ export function reconcile(arrayFn, mapFn, options = {}) {
     const dispose = mEffect(() => {
       try { reconcileOnce(); }
       catch (error) { console.error(`[Effect "data-list=${options.name}"] Error:`, error); }
-    }, { scope: options.scope });
+    }, { scope: options.scope, owner: options.owner });
 
     // === Structural operation fast paths ===
     // The structural effect above runs a full O(n) keyed reconcile on every

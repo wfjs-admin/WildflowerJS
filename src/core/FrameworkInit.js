@@ -4,7 +4,7 @@
  * @module
  */
 import { ContextRecords } from '../state/ContextRecords.js';
-import { listTemplateId, WF_ERRORS, wfError } from './wfUtils.js';
+import { listTemplateId, WF_ERRORS, wfError, wfWarn } from './wfUtils.js';
 
 /**
  * WF-525 (dev-only): somebody used an element wired with data-action or
@@ -140,8 +140,6 @@ const FrameworkInitHead = {
             this._mountLists(this.domElements.lists);
         }
 
-        this._processDeferredDependencies();
-
         // Set up event delegation for lists
         if (__FEATURE_LISTS__) {
             this.domElements.lists.forEach(list =>
@@ -160,11 +158,9 @@ const FrameworkInitHead = {
         // Remove data-cloak attributes after first render pass completes
         // Users add [data-cloak] { display: none; } in <head> CSS to prevent FOUC
         // Framework removes the attribute after processing, making elements visible
-        // IMPORTANT: Must use RAF because _scheduleRender (which evaluates data-show/
-        // data-render conditionals) is itself deferred via requestAnimationFrame.
-        // With autoSave restoring state (e.g., localStorage), stripping cloaks
-        // synchronously here would expose elements for 1 frame before conditionals
-        // hide them, defeating the purpose of data-cloak.
+        // In a frame callback, not here: the conditionals re-run after this
+        // turn when init() or a restored state (autoSave) writes, and an
+        // element uncloaked now could show for a frame before they hide it.
         //
         // Before removing the attribute we commit a visibility verdict for any
         // element that also carries data-show. This closes the Chrome-observed
@@ -333,6 +329,9 @@ const FrameworkInitHead = {
         document.addEventListener('focusout', boundValidationBlur, true);
         // Also validate on change; clears errors immediately for selects, checkboxes, radios
         document.addEventListener('change', boundValidationBlur, true);
+        // And on input, for a field that shows a message. Added after the
+        // handler that writes state, which the rules read.
+        document.addEventListener('input', boundValidationBlur, true);
 
         if (__DEV__) {
             for (const type of ['click', 'input', 'change', 'submit']) {
@@ -533,17 +532,6 @@ export const ListContextMethods = {
                     this._propagateToParent(newData);
                 }
 
-                if (this.componentInstance)
-                {
-                    if (!this._wf._componentsToUpdate)
-                    {
-                        this._wf._componentsToUpdate = new Set();
-                    }
-                    this._wf._componentsToUpdate.add(this.componentInstance.id);
-
-                    // Schedule render
-                    this._wf._scheduleRender();
-                }
             }
 
             return hasChanged;

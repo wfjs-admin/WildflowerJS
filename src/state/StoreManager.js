@@ -531,10 +531,6 @@ export class StoreManager {
                             throw error;
                         }
                     };
-                    // Expose the original user function so computed analysis can
-                    // inspect the real body, not this call wrapper (whose
-                    // `fn.call(...)` would otherwise read as a function call).
-                    wrapped._wfOriginalFn = fn;
                     boundComputedProps[propName] = wrapped;
                 });
 
@@ -650,8 +646,8 @@ export class StoreManager {
                 }
             }
 
-            // Set up: a subscription to a computed now takes its baseline when
-            // it is made (see EntityHandle._wireComputedNotifiers).
+            // Set up: from here on, a subscription to a computed takes its
+            // baseline when it is made (see EntityHandle._wireComputedNotifiers).
             stateManager._wireComputedNotifiers();
 
             // Register tick lifecycle hook if defined (shared rAF loop with
@@ -877,23 +873,7 @@ export class StoreManager {
      * @private
      */
     _parseSubscribeDeclaration(subscribe) {
-        if (!subscribe) return {};
-
-        // Array syntax: ['store1', 'store2'] - wait only, no paths
-        if (Array.isArray(subscribe)) {
-            const result = {};
-            for (const storeName of subscribe) {
-                result[storeName] = [];
-            }
-            return result;
-        }
-
-        // Object syntax: { storeName: ['path1', 'path2'] }
-        if (typeof subscribe === 'object') {
-            return subscribe;
-        }
-
-        return {};
+        return this.framework._parseSubscribeDeclaration(subscribe);
     }
 
     /**

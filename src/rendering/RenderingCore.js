@@ -1,14 +1,12 @@
 /**
- * RenderingCore - Core render scheduling and binding processing
+ * RenderingCore - Binding registration and processing
  *
  * @module
  */
 
-import { listBoundElements } from '../core/DomMetadata.js';
-import { WF_ERRORS, wfError, mergeData, isNegatedPath, pathResolver } from '../core/wfUtils.js';
+import { listBoundElements, sectionMarkup } from '../core/DomMetadata.js';
+import { WF_ERRORS, wfError, mergeData, isNegatedPath, pathResolver, rowValue } from '../core/wfUtils.js';
 import { getContextMethod } from '../state/ContextProxy.js';
-import { microtask } from '../state/reactive-graph/core.js';
-import { recording as __tlOn, timelineNoteFrame as __tlFrame } from '../state/TimelineRecorder.js';
 import { applyShow, applyAttrObj, applyAttrValue, applyStyleObj, applyStyleProp, applyText, applyModel, applyClass, classTokens } from '../core/BindingWriters.js';
 
 /** Blocklisted attributes for data-bind-attr security (O(1) lookup, no per-call allocation).
@@ -35,6 +33,16 @@ const _ROOT_BINDINGS_SELECTOR = ['show', 'render', 'bind', 'bind-html', 'bind-cl
 
 /** A root: block compiled to effect entries, once per definition (_createRootEffect). */
 const _rootSpecs = new WeakMap();
+
+/** The attributes _registerComponentElements records, and where. */
+const _REGISTERED_ELEMENTS = [
+    ['bind', 'bindings'],
+    ['bind-html', 'htmlBindings'],
+    ['show', 'conditionals'],
+    ['list', 'lists'],
+    ['model', 'models'],
+    ...(__FEATURE_POOLS__ ? [['pool', 'pools']] : [])
+];
 
 /** Whether an effect entry or a section record is the one for `root`. */
 const _entryIsFor = (entry, root) => entry.element === root || (!!entry.context && entry.context.element === root);
@@ -169,10 +177,8 @@ const RenderingCoreDevMethods = {
                 // against the object named by data-with, so their bindings
                 // resolve in THAT scope, not this component's state. Validating
                 // them here reported valid bindings as undefined (WF-509 false
-                // positive). Every runtime binding processor already skips these
-                // via the same closest() guard — see the call sites around
-                // _processBindingElements / _processClassBindingElements.
-                if (el.closest('[data-use-template-rendered]')) return false;
+                // positive). _isOwnedBindingElement skips them the same way.
+                if (this._inSlotOf(el, componentElement)) return false;
                 // Same for children of a <template>: only reachable when the
                 // template sits inside <svg> (parsed as an inert element with
                 // live children); they belong to the pool, not to state.
@@ -1217,7 +1223,7 @@ export const RenderingCoreMethods = {
         const conditionValue = this._evaluateCondition(path, instance, element);
 
         // Clone the element as template before any DOM manipulation
-        const templateClone = element.cloneNode(true);
+        const templateClone = sectionMarkup.get(element) || element.cloneNode(true);
         // Strip data-cloak from template so re-insertions don't inherit it
         templateClone.removeAttribute('data-cloak');
         templateClone.removeAttribute('data-wf-cloak');
@@ -1424,476 +1430,60 @@ export const RenderingCoreMethods = {
 
         return value;
     },
-/**
-     * Schedule a render to update the UI
-     * @private
-     */
-
-    _scheduleRender()
-    {
-        // Skip scheduling if renders are suppressed during batching
-        if (this._suppressRender && !this._ensureRender) {
-            return;
-        }
-
-        this._ensureRender = false;
-
-        const now = Date.now();
-        if (this._lastRenderScheduled && (now - this._lastRenderScheduled < 20)) {
-            // Only throttle if there's actually a pending render that will pick up changes.
-            // If no pending render, we MUST schedule one even within the throttle window
-            if (this._renderScheduled) {
-                return;
-            }
-            // No pending render - fall through to schedule one
-        }
-
-        this._lastRenderScheduled = now;
-
-        // Render dedup is handled by the `_renderScheduled` boolean flag: the
-        // queued microtask below early-returns when it has been cleared, and a
-        // repeat schedule within the same turn just re-folds pending changes. No
-        // rAF handle is involved (the old cancelAnimationFrame(this._renderScheduled)
-        // here was dead: the flag is a boolean, and cancelAnimationFrame coerces
-        // it to handle 1, risking cancellation of an unrelated frame).
-
-        // No per-change component sweep here. The former
-        // _componentMightBeAffected walk (every component's state keys through
-        // the facade's ownKeys/has traps, on every state change) only fed
-        // _batchChangedComponents, which _render merged into a set nothing
-        // consumed once effects took over DOM updates. Batch mode still fills
-        // _batchChangedComponents itself (applyBatch) for _applyBatchToLists.
-
-        // Schedule a new render. EXPERIMENT: microtask instead of rAF so the
-        // commit isn't gated behind a fireAnimationFrame (j-f-b penalty). Under
-        // ReactiveGraph the DOM is mutated by graph effects (also microtasks);
-        // _render is bookkeeping that just needs to run after them.
-        this._renderScheduled = true;
-        microtask(() =>
-        {
-            if (!this._renderScheduled) return;
-            const __tlT0 = (__DEV__ && __tlOn) ? performance.now() : 0;
-
-            // Call the render
-            this._render();
-
-            // Clear scheduled flag
-            this._renderScheduled = null;
-
-            if (__DEV__ && __tlOn) __tlFrame(performance.now() - __tlT0);
-        });
-
-    },
     /**
-     * Render all components
+     * Collect the render effect's metadata for a component being initialized,
+     * one entry per binding, in the order _effectMetaSpecs lists them. The
+     * conditionals are their own pass, since a false data-render takes its
+     * section out of the page. (A re-inserted section is collected by
+     * _collectComponentBindingMeta.)
      * @private
      */
-
-
-    _render()
-    {
-        // SSR-hydrated lists are not mapArray-backed; their context-driven
-        // re-renders run through this collect/sweep pair, which lives in
-        // ssr-list.js and drops out of the 12 non-SSR variants. Collection
-        // happens BEFORE deferred dependencies (matching the historical
-        // ordering); the sweep runs after.
-        const ssrListContexts = (__FEATURE_SSR__ && __FEATURE_LISTS__) ? this._ssrCollectListContexts() : null;
-
-        if (this._contextSystemInitialized && this._deferredDependencies && this._deferredDependencies.length > 0)
-        {
-            this._processDeferredDependencies();
-        }
-
-        if (__FEATURE_SSR__ && ssrListContexts)
-        {
-            this._ssrSweepListContexts(ssrListContexts);
-        }
-
-        // Clear update tracking after processing both types
-        if (this._contextsToUpdate) {
-            this._contextsToUpdate.clear();
-        }
-
-        // The component queues (_componentsToUpdate, _batchChangedComponents)
-        // are no longer merged into a processing set here: bindings, lists and
-        // conditionals are effect-driven, so the merged set had no consumer.
-        // _componentsToUpdate is reset below.
-
-        if (!this._renderCounter) this._renderCounter = 0;
-        ++this._renderCounter;
-
-        // Bindings/HTML/class/models are handled by effects. List bootstrap is
-        // handled at discovery time (_mountLists at every scan/reveal path), so
-        // the render cycle no longer sweeps domElements.lists.
-        // List-item data-show/data-render conditionals are resolved natively: the
-        // per-item effect handles data-driven changes, and the list reconcile's
-        // onComplete re-evaluates position-frame conditionals (literal _last via
-        // _updateListContextClassBindings, item-level computeds via
-        // _reEvalListItemComputedConditionals). No component-level sweep needed.
-
-        // Mark components that were actually rendered in this cycle as having been rendered
-        // CRITICAL: Only mark components whose lists were actually processed, not just queued for update
-        // This happens after ALL update methods (bindings, lists, conditionals, models) have completed
-        if (__FEATURE_LISTS__ && this._actuallyRenderedComponents && this._actuallyRenderedComponents.size > 0)
-        {
-            this._actuallyRenderedComponents.forEach(componentId =>
-            {
-                const instance = this.componentInstances.get(componentId);
-                if (instance && instance._hasRendered === false)
-                {
-                    instance._hasRendered = true;
+    _collectInitialBindingMeta(instance) {
+        const { element } = instance;
+        for (const [attr, build] of this._effectMetaSpecs()) {
+            if (attr === 'show') {
+                this._processConditionalElements(instance);
+                continue;
+            }
+            for (const el of this._querySelfAndDescendants(element, this._attrSelector(attr))) {
+                const path = this._getAttr(el, attr);
+                if (!path || !this._isOwnedBindingElement(el, element)) continue;
+                if (attr === 'bind') {
+                    // Text a list renders is the list's: a row that is already
+                    // here, and the container itself, except a select, whose
+                    // options are the list and whose data-bind is its value.
+                    if (listBoundElements.has(el)) continue;
+                    const from = el.tagName === 'SELECT' ? el.parentElement : el;
+                    const list = from && from.closest(this._attrSelector('list'));
+                    if (list && this._getComponentElement(list) === element) continue;
                 }
-            });
-
-            // Clear the tracking set for the next render cycle
-            this._actuallyRenderedComponents.clear();
+                if (attr === 'model') {
+                    // Store paths are read-only in data-model (WF-501).
+                    if (path.includes('$')) {
+                        if (__DEV__) wfError(WF_ERRORS.MODEL_STORE_SHORTHAND, {
+                            context: `data-model="${path}"`,
+                            suggestion: 'Use component state and an action that mediates writes back to the store.',
+                            warn: true
+                        });
+                        continue;
+                    }
+                    // What the input handlers read off the element. A custom
+                    // element is wired by _bindWebComponentModel instead.
+                    if (!el.tagName.includes('-')) el._wfModel = this._buildModelRecord(el, instance);
+                }
+                instance._effectMeta.push(build(el, path));
+            }
         }
-
-
-        // Use new Set() to reset completely
-        this._componentsToUpdate = new Set();
-
-        // Clean up batch tracking after render completes
-        if (this._batchChangedComponents)
-        {
-            this._batchChangedComponents = null;
-            this._batchChangedPaths = null;
-        }
-
-        // _componentsToUpdate is pre-initialized in the constructor for V8 hidden class stability
-
-
-
     },
     /**
-     * Process binding elements and create binding contexts
-     * @param {Object} instance - Component instance
+     * Build the element-local model record for a non-list data-model binding,
+     * which _handleInputChange reads.
      * @private
      */
-    _processBindingElements(instance)
-    {
-        if (!this._contextSystemInitialized) return;
-
-        const {element, id: instanceId} = instance;
-
-        // Find all binding elements directly in this component (including component root)
-        const bindingElements = this._querySelfAndDescendants(element, this._attrSelector('bind'))
-            .filter(el =>
-            {
-                // Skip elements that have been bound by a list (prevent component from overwriting)
-                if (listBoundElements.has(el)) {
-                    return false;
-                }
-                // Skip elements inside list containers (they're list item bindings, not component bindings).
-                // BOTH halves must be prefix-aware. The list half always was; the component half read
-                // bare `[data-component]` only, so on a data-wf-* page it resolved to null, the row was
-                // never skipped, and the component effect claimed the row's own binding. It then wrote
-                // the row's path in COMPONENT scope, where the field does not exist, and __wf_txt set
-                // the existing text node's .data to '' in place. Invisible on a list rendered from
-                // state (the renderer repaints the correct value straight after) and fatal on rows that
-                // arrived pre-rendered, where the emptied text IS the content: the server's own markup.
-                let listAncestor = el.closest(this._attrSelector('list'));
-                // A select whose options are a list is its own nearest list,
-                // but its data-bind is its value, not a row's binding: it
-                // belongs to whatever the select itself sits in. (Skipped as
-                // "inside a list", it was never bound at all.)
-                if (listAncestor === el && el.tagName === 'SELECT') {
-                    listAncestor = el.parentElement ? el.parentElement.closest(this._attrSelector('list')) : null;
-                }
-                if (listAncestor && listAncestor.closest(this._attrSelector('component')) === element) {
-                    return false;
-                }
-                // Skip slot template bindings (handled by slot template system)
-                if (el.closest('[data-use-template-rendered]')) {
-                    return false;
-                }
-                // This component's own elements, and the roots of the
-                // components directly inside it (_isOwnedBindingElement).
-                return this._isOwnedBindingElement(el, element);
-            });
-
-
-        bindingElements.forEach(bindingElement =>
-        {
-            const bindPath = this._getAttr(bindingElement, 'bind');
-            if (!bindPath) return;
-
-            // Non-list text data-bind no longer creates a per-binding context:
-            // the render effect owns paint + updates via the meta below.
-            // These elements are pre-filtered to non-list, so there is nothing else
-            // for a context to do here.
-
-            if (instance._effectMeta) {
-                const needsExprEval = this.isExpression(bindPath) || bindPath.includes('$');
-                const entry = {
-                    element: bindingElement,
-                    type: 'bind',
-                    path: bindPath,
-                    isInput: bindingElement.tagName === 'INPUT' || bindingElement.tagName === 'TEXTAREA' || bindingElement.tagName === 'SELECT',
-                    isExpression: needsExprEval
-                };
-                if (bindingElement.tagName.includes('-')) entry.isWebComponent = true;
-                instance._effectMeta.push(entry);
-            }
-        });
-    },
-    /**
-     * Create a binding context for an element, handling list vs non-list branching.
-     * Returns { context, inList, itemIndex, listItem, listElement } or null if in list but no valid context.
-     * @private
-     */
-    _createListAwareBindingContext(bindingElement, bindPath, instance) {
-        const listItem = __FEATURE_LISTS__ ? this._findListItemAncestor(bindingElement) : null;
-
-        if (listItem) {
-            const listElement = this._findRowList(listItem);
-            if (listElement && listElement._listContext) {
-                const itemIndex = listItem._listIndex;
-                // In-list per-binding CM context removed (probe: 0 hits; in-list
-                // binding elements are filtered by _isOwnedBindingElement before
-                // reaching here, so this branch never created a context). Callers
-                // guard on a null context and push effect-meta off the inList shape.
-                return { context: null, inList: true, itemIndex, listItem, listElement };
-            }
-            return null;
-        }
-
-        // Non-list binding types ride the component render effect; no per-binding
-        // CM context is created (it would only carry a redundant one-shot setup
-        // write). Callers push effect-meta on the inList=false shape.
-        return { context: null, inList: false, itemIndex: 0, listItem: null, listElement: null };
-    },
-    /**
-     * Process HTML binding elements
-     * @private
-     */
-    _processHTMLBindingElements(instance)
-    {
-        if (!this._contextSystemInitialized) return;
-
-        const {element} = instance;
-        const htmlBindingElements = this._querySelfAndDescendants(element, this._attrSelector('bind-html'))
-            .filter(el => this._isOwnedBindingElement(el, element));
-
-        const markHtmlReady = (bindPath) => {
-            if (instance._htmlContextsReady) {
-                const propertyName = bindPath.startsWith('computed:') ? bindPath.slice(9) : bindPath;
-                instance._htmlContextsReady.add(propertyName);
-            }
-        };
-
-        htmlBindingElements.forEach(bindingElement => {
-            const bindPath = this._getAttr(bindingElement, 'bind-html');
-            if (!bindPath) return;
-
-            const result = this._createListAwareBindingContext(bindingElement, bindPath, instance);
-            if (!result) return;
-
-            // The render effect owns the HTML write; mark readiness so any queued
-            // initial HTML flushes. Called regardless of whether a per-binding
-            // context exists; non-list bind-html no longer creates one.
-            markHtmlReady(bindPath);
-
-            if (instance._effectMeta) {
-                instance._effectMeta.push({
-                    element: bindingElement,
-                    type: 'html',
-                    path: bindPath,
-                    isExpression: this.isExpression(bindPath) || bindPath.includes('$')
-                });
-            }
-        });
-    },
-    /**
-     * Process class binding elements
-     * @private
-     */
-    _processClassBindingElements(instance)
-    {
-        if (!this._contextSystemInitialized) return;
-
-        const {element} = instance;
-        const classBindingElements = this._querySelfAndDescendants(element, this._attrSelector('bind-class'))
-            .filter(el => this._isOwnedBindingElement(el, element));
-
-        classBindingElements.forEach(bindingElement => {
-            const bindPath = this._getAttr(bindingElement, 'bind-class');
-            if (!bindPath) return;
-
-            const result = this._createListAwareBindingContext(bindingElement, bindPath, instance);
-            if (!result) return;
-
-            // Initial class paint is owned by the render effect (non-list) and the
-            // list-row machinery (in-list); no per-binding context paint here.
-
-            // See the matching guard in _processObjectBindingElements for the
-            // rationale: don't register a component-level effect for in-list
-            // elements, or the list-row machinery and the component effect
-            // race to write competing values to the same chip.
-            if (instance._effectMeta && !result.inList) {
-                instance._effectMeta.push({
-                    element: bindingElement,
-                    type: 'class',
-                    path: bindPath,
-                    prevClasses: null,
-                    isExpression: this.isExpression(bindPath) || bindPath.includes('$')
-                });
-            }
-        });
-    },
-    /**
-     * Unified processor for object binding elements (data-bind-style, data-bind-attr)
-     * @private
-     */
-    _processObjectBindingElements(type, instance)
-    {
-        if (!this._contextSystemInitialized) return;
-
-        const config = {
-            style: { attrName: 'bind-style' },
-            attr: { attrName: 'bind-attr' }
-        };
-
-        const cfg = config[type];
-        if (!cfg) return;
-
-        const {element} = instance;
-        const bindingElements = this._querySelfAndDescendants(element, this._attrSelector(cfg.attrName))
-            .filter(el => this._isOwnedBindingElement(el, element));
-
-        bindingElements.forEach(bindingElement => {
-            const expr = this._getAttr(bindingElement, cfg.attrName);
-            if (!expr) return;
-
-            const result = this._createListAwareBindingContext(bindingElement, expr, instance);
-            if (!result) return;
-
-            const { inList } = result;
-
-            // Only register a component-level effect for elements that are NOT
-            // inside a data-list. List-row elements are updated by the list-row
-            // machinery (PropsSystem._refreshListItemBindings + the binding
-            // path through ListExpressionEval._processObjectBinding, which
-            // resolves item[expr] first per the documented contract). Pushing
-            // a component-effect meta for an in-list element causes a second
-            // writer (the component-level computed of the same name) to race
-            // the list-row writer; initial render usually shows the
-            // component-computed value (race winner) and the list-row's per-row
-            // field is silently shadowed. Surfaced on a team page where
-            // project chips bound to data-bind-style="iconStyle"
-            // rendered the parent team's color most of the time, alternating
-            // with the project's own color on reload (intermittent in both
-            // Chrome and Firefox). Sibling guard: see the listBoundElements check on
-            // data-bind text in _processComponentBindingsFromCompiled; text
-            // binds already had this guard; style/attr did not.
-            if (instance._effectMeta && !inList) {
-                instance._effectMeta.push({
-                    element: bindingElement,
-                    type: type,
-                    path: expr,
-                    isExpression: this.isExpression(expr) || expr.includes('$')
-                });
-            }
-        });
-    },
-    /**
-     * Process style binding elements (data-bind-style)
-     * @param {Object} instance - Component instance
-     * @private
-     */
-    _processStyleBindingElements(instance)
-    {
-        this._processObjectBindingElements('style', instance);
-    },
-    /**
-     * Process attr binding elements (data-bind-attr)
-     * @param {Object} instance - Component instance
-     * @private
-     */
-    _processAttrBindingElements(instance)
-    {
-        this._processObjectBindingElements('attr', instance);
-    },
-    /**
-     * Process model binding elements
-     * @param {Object} instance - Component instance
-     * @private
-     */
-    _processModelElements(instance)
-    {
-        if (!this._contextSystemInitialized) return;
-
-        const {element, id: instanceId} = instance;
-
-        // Find all model elements (including component root)
-        const modelElements = this._querySelfAndDescendants(element, this._attrSelector('model'))
-            .filter(el => this._isOwnedBindingElement(el, element));
-
-        // Process each model element
-        modelElements.forEach(modelElement =>
-        {
-            const modelPath = this._getAttr(modelElement, 'model');
-            if (!modelPath) return;
-
-            // WF-501: Warn if using $store.path in data-model (store paths are read-only)
-            if (modelPath.includes('$')) {
-                if (__DEV__) wfError(WF_ERRORS.MODEL_STORE_SHORTHAND, {
-                    context: `data-model="${modelPath}"`,
-                    suggestion: 'Use component state and an action that mediates writes back to the store.',
-                    warn: true
-                });
-                return; // Skip this element - it's an invalid binding
-            }
-
-            // Collect effect metadata for ALL model elements (including web components)
-            // The effect's _executeModelBindForEffect handles adapter-based property pushing
-            if (instance._effectMeta) {
-                const inputType = (modelElement.type || '').toLowerCase();
-                instance._effectMeta.push({
-                    element: modelElement,
-                    type: 'model',
-                    path: modelPath,
-                    isExpression: false,
-                    isCheckbox: inputType === 'checkbox',
-                    isRadio: inputType === 'radio',
-                    isSelectMultiple: modelElement.tagName === 'SELECT' && modelElement.multiple,
-                    _webComponentAdapter: this._webComponentAdapters?.get(modelElement.tagName.toLowerCase()) || null
-                });
-            }
-
-            // Skip context creation for custom elements: they are handled by
-            // _bindWebComponentModel in FormHandling.js for DOM→state event wiring.
-            // The effect handles state→DOM sync via the meta entry above.
-            if (modelElement.tagName.toLowerCase().includes('-')) return;
-
-            const result = this._createListAwareBindingContext(modelElement, modelPath, instance);
-            if (!result) return;
-
-            const { inList } = result;
-            if (!inList) {
-                // Non-list data-model no longer creates a per-binding CM context.
-                // Stash a slim element-local record carrying everything the live
-                // input path needs (owning instance, model path, modifiers, element
-                // meta). _handleInputChange / _updateModelValue accept any object of
-                // this shape, so the existing write-back logic is reused verbatim.
-                modelElement._wfModel = this._buildModelRecord(modelElement, modelPath, instance);
-            }
-        });
-    },
-    /**
-     * Build the element-local model record for a non-list data-model binding.
-     * Shaped to match what _handleInputChange / _updateModelValue read off a CM
-     * context (path, componentInstance, modelModifiers, elementMeta), so neither
-     * needs a per-binding context.
-     * @private
-     */
-    _buildModelRecord(element, path, instance) {
+    _buildModelRecord(element, instance) {
         const inputType = element.type;
         return {
-            element,
-            path,
             componentInstance: instance,
-            _isModelBinding: true,
             modelModifiers: {
                 trim: this._hasAttr(element, 'model-trim'),
                 number: this._hasAttr(element, 'model-number'),
@@ -1936,16 +1526,6 @@ export const RenderingCoreMethods = {
                 container.appendChild(slotContent);
             }
         });
-    },
-    /**
-     * Lazy initialization helpers - ensure data structures exist before use
-     * @private
-     */
-    _ensureSet(propertyName) {
-        if (!this[propertyName]) {
-            this[propertyName] = new Set();
-        }
-        return this[propertyName];
     },
     /**
      * DOM traversal helpers - centralize common DOM queries
@@ -2030,7 +1610,7 @@ export const RenderingCoreMethods = {
      * @private
      */
     _isOwnedBindingElement(el, componentElement) {
-        if (el.closest('[data-use-template-rendered]')) return false;
+        if (this._inSlotOf(el, componentElement)) return false;
         // Elements inside a <template> belong to a list or pool template, not
         // to the component. An HTML <template> keeps its content in an inert
         // fragment that querySelectorAll never sees, so this only bites for the
@@ -2050,7 +1630,7 @@ export const RenderingCoreMethods = {
         // or not, are not this component's.
         return closestComponent === el && this._rootOwnerElement(el) === componentElement;
     },
-    // _findListItemAncestor, _getComponentId and _getListItems (lists only)
+    // _findListItemAncestor and _getListItems (lists only)
     // live in ListSharedMethods; shared callers are gated on __FEATURE_LISTS__.
     /**
      * Get a value from an object using dot notation
@@ -2060,6 +1640,12 @@ export const RenderingCoreMethods = {
     {
         // Every caller reads a list item.
         if (!__FEATURE_LISTS__) return;
+        // $item.field names a field of the row, which may be a plain value:
+        // $item.length of '' is 0.
+        if (path && path.startsWith('$this')) {
+            if (path === '$this' || item === null || item === undefined) return rowValue(item);
+            return pathResolver.get(Object(item), path.slice(6));
+        }
         return pathResolver.get(item, path);
     },
     /**
@@ -2078,23 +1664,6 @@ export const RenderingCoreMethods = {
             current = current.children[path[i]];
         }
         return current;
-    },
-    /**
-     * Configuration for binding type collection
-     * Centralizes the repetitive binding collection patterns
-     * Supports both data-* and data-wf-* prefixes
-     * @private
-     */
-    get _bindingTypeConfigs() {
-        // classBindings/styleBindings removed; effects handle class and style binding updates
-        return [
-            { attribute: 'data-bind', altAttribute: 'data-wf-bind', collectionName: 'bindings' },
-            { attribute: 'data-bind-html', altAttribute: 'data-wf-bind-html', collectionName: 'htmlBindings', datasetKey: 'bindHtml', altDatasetKey: 'wfBindHtml' },
-            { attribute: 'data-show', altAttribute: 'data-wf-show', collectionName: 'conditionals' },
-            { attribute: 'data-list', altAttribute: 'data-wf-list', collectionName: 'lists' },
-            { attribute: 'data-model', altAttribute: 'data-wf-model', collectionName: 'models' },
-            ...(__FEATURE_POOLS__ ? [{ attribute: 'data-pool', altAttribute: 'data-wf-pool', collectionName: 'pools' }] : [])
-        ];
     },
 //COMPONENT RELATIONSHIPS
 
@@ -2133,7 +1702,7 @@ export const RenderingCoreMethods = {
      */
     _processComponentBindings(instance)
     {
-        const { element, id: instanceId, name: componentName } = instance;
+        const { element } = instance;
 
         // data-query pre-pass (full tier): rewrite [data-query]+<template>
         // to data-list BEFORE bindings are compiled. This is the one site
@@ -2145,19 +1714,7 @@ export const RenderingCoreMethods = {
             this._transformQueryElements(element, instance);
         }
 
-        // ═══════════════════════════════════════════════════════════════════
-        // JIT COMPILATION FAST PATH (Flyweight Pattern)
-        // Try to use pre-compiled binding metadata for this component type
-        // ═══════════════════════════════════════════════════════════════════
-        const compiled = this._getCompiledComponentBindings(element, componentName);
-
-        if (compiled) {
-            // FAST PATH: Use pre-compiled element paths instead of querySelectorAll
-            this._processComponentBindingsFromCompiled(instance, compiled);
-        } else {
-            // SLOW PATH: Fall back to DOM scanning (first instance or structure mismatch)
-            this._processComponentBindingsFallback(instance);
-        }
+        this._registerComponentElements(instance);
 
         if (this._contextSystemInitialized)
         {
@@ -2167,15 +1724,7 @@ export const RenderingCoreMethods = {
             // Collect effect metadata during context creation (eliminates duplicate DOM scan)
             instance._effectMeta = [];
 
-            // Process each binding type to create appropriate contexts
-            this._processBindingElements(instance);
-            this._processHTMLBindingElements(instance);
-            this._processClassBindingElements(instance);
-            this._processStyleBindingElements(instance);
-            this._processAttrBindingElements(instance);
-            this._processConditionalElements(instance);
-
-            this._processModelElements(instance);
+            this._collectInitialBindingMeta(instance);
         }
 
         // Create Render Effect for component bindings
@@ -2191,130 +1740,39 @@ export const RenderingCoreMethods = {
     },
 
     /**
-     * FAST PATH: Process bindings using pre-compiled element paths
-     * Skips querySelectorAll entirely - uses O(depth) path traversal instead
+     * Record a component's lists, pools and form controls in domElements,
+     * where the list and pool renderers find their containers, and its text,
+     * html and show elements beside them for the DevTools hook and the
+     * development-build validation. The bindings themselves are painted from
+     * the render effect's metadata, not from here.
      * @private
      */
-    _processComponentBindingsFromCompiled(instance, compiled) {
-        const { element, id: instanceId } = instance;
+    _registerComponentElements(instance) {
+        const { element, id: componentId } = instance;
+        const componentSel = this._attrSelector('component');
+        const rowSel = `${componentSel},${this._attrSelector('list')},${this._attrSelector('pool')}`;
+        const rootIsOwned = this._rootOwnerElement(element);
 
-        // Ensure collections exist
-        if (!this.domElements.bindings) this.domElements.bindings = [];
-        if (!this.domElements.htmlBindings) this.domElements.htmlBindings = [];
-        if (!this.domElements.conditionals) this.domElements.conditionals = [];
-        if (!this.domElements.models) this.domElements.models = [];  // needed by dev-mode binding validation
+        for (const [attr, name] of _REGISTERED_ELEMENTS) {
+            const collection = this.domElements[name] || (this.domElements[name] = []);
+            // A component's root is not its own list or pool (WF-518), and a
+            // value binding there is read by the root's owner, when it has one.
+            const container = attr === 'list' || attr === 'pool';
+            const found = [...element.querySelectorAll(this._attrSelector(attr))];
+            if (!container && !rootIsOwned && this._hasAttr(element, attr)) found.unshift(element);
 
-        // Process data-bind elements
-        for (const binding of compiled.bindings) {
-            const el = this._getElementByPath(element, binding.elementPath);
-            // Skip elements that have been bound by a list (prevent component from overwriting)
-            // Also skip SSR list items (real DOM elements inside data-list within data-ssr components)
-            const inSSRList = el && el.closest(this._attrSelector('list'))?.closest(this._attrSelector('ssr', 'true'));
-            if (el && !listBoundElements.has(el) && !inSSRList) {
-                this.domElements.bindings.push({
-                    element: el,
-                    componentId: instanceId,
-                    path: binding.path
-                });
+            for (const el of found) {
+                // Rows, pool entities and nested components read their own
+                // bindings. (A pool is registered from inside a list too.)
+                if (el !== element && el.parentElement.closest(attr === 'pool' ? componentSel : rowSel) !== element) continue;
+                // A slot's lists and pools are the component's.
+                if (listBoundElements.has(el) || (!container && this._inSlotOf(el, element))) continue;
+                const path = this._getAttr(el, attr);
+                collection.push({ element: el, componentId, path });
+                // A $store path is refused for data-model (_collectInitialBindingMeta).
+                if (attr === 'model' && !path.includes('$')) this._bindModelElement(el, instance);
             }
         }
-
-        // Process data-bind-html elements
-        for (const binding of compiled.htmlBindings) {
-            const el = this._getElementByPath(element, binding.elementPath);
-            if (el) {
-                this.domElements.htmlBindings.push({
-                    element: el,
-                    componentId: instanceId,
-                    path: binding.path
-                });
-            }
-        }
-
-        // data-bind-class and data-bind-style: effects handle these, no domElements tracking needed
-
-        // Process data-show elements (conditionals)
-        for (const binding of compiled.shows) {
-            const el = this._getElementByPath(element, binding.elementPath);
-            if (el) {
-                this.domElements.conditionals.push({
-                    element: el,
-                    componentId: instanceId,
-                    path: binding.negate ? '!' + binding.path : binding.path
-                });
-            }
-        }
-
-        // Process data-model elements (event listeners + validation tracking; state→DOM sync handled by effects)
-        for (const binding of compiled.models) {
-            const el = this._getElementByPath(element, binding.elementPath);
-            if (el) {
-                this.domElements.models.push({
-                    element: el,
-                    componentId: instanceId,
-                    path: binding.path
-                });
-                this._bindModelElement(el, instance);
-            }
-        }
-
-        // Process data-list elements
-        if (!this.domElements.lists) this.domElements.lists = [];
-        for (const list of compiled.lists) {
-            const el = this._getElementByPath(element, list.elementPath);
-            if (el) {
-                this.domElements.lists.push({
-                    element: el,
-                    componentId: instanceId,
-                    path: list.path
-                });
-            }
-        }
-
-        // Process data-pool elements (entity pools)
-        if (!this.domElements.pools) this.domElements.pools = [];
-        if (__FEATURE_POOLS__ && compiled.pools) {
-            for (const pool of compiled.pools) {
-                const el = this._getElementByPath(element, pool.elementPath);
-                if (el) {
-                    this.domElements.pools.push({
-                        element: el,
-                        componentId: instanceId,
-                        path: pool.path
-                    });
-                }
-            }
-        }
-
-        // Note: data-render and data-action are handled separately by other systems
-        // data-render: handled by _processConditionalElements
-        // data-action: handled by _bindComponentActions
-    },
-
-    /**
-     * SLOW PATH: Original DOM scanning approach
-     * Used for first component instance or when DOM structure differs
-     * @private
-     */
-    _processComponentBindingsFallback(instance) {
-        // Collect elements with various binding attributes using config-driven approach
-        // Supports both data-* and data-wf-* prefixes
-        this._bindingTypeConfigs.forEach(config => {
-            // Ensure collection exists
-            if (!this.domElements[config.collectionName]) {
-                this.domElements[config.collectionName] = [];
-            }
-
-            // Collect elements for this binding type (with alternate prefix support)
-            this._collectElementsWithAttribute(
-                instance,
-                config.attribute,
-                this.domElements[config.collectionName],
-                config.datasetKey,
-                config.altAttribute,
-                config.altDatasetKey
-            );
-        });
     },
 
     // =========================================================================
@@ -2359,7 +1817,8 @@ export const RenderingCoreMethods = {
             self._executeComponentBindingsForEffect(instance, bindingMeta);
         }, {
             scope: instance,
-            name: __DEV__ ? `component:${instance.name}` : undefined
+            name: __DEV__ ? `component:${instance.name}` : undefined,
+            paints: true
         });
 
         instance._renderEffect = stopEffect;
@@ -2432,7 +1891,7 @@ export const RenderingCoreMethods = {
         const metas = spec.map(entry => ({ ...entry, element: null, target }));
         instance._rootEffect = instance.stateManager.createEffect(() => {
             this._executeComponentBindingsForEffect(instance, metas);
-        }, { scope: instance, name: __DEV__ ? `root:${instance.name}` : undefined });
+        }, { scope: instance, name: __DEV__ ? `root:${instance.name}` : undefined, paints: true });
     },
 
     /**
@@ -2523,7 +1982,7 @@ export const RenderingCoreMethods = {
         const componentSel = this._attrSelector('component');
         const belongsToComponent = (el) => {
             if (listBoundElements.has(el)) return false; // Skip list-bound elements
-            if (el.closest('[data-use-template-rendered]')) return false; // Skip slot template bindings
+            if (this._inSlotOf(el, element)) return false; // Skip slot template bindings
             // Content another component portaled into this one is that component's.
             const portaled = el.closest('[data-portaled-from]');
             if (portaled && portaled.getAttribute('data-portaled-from') !== instance.id) return false;
@@ -2601,10 +2060,8 @@ export const RenderingCoreMethods = {
     },
 
     /**
-     * One spec per non-render binding type: [attr key, meta-entry builder].
-     * Entry shapes mirror what the init-time _process*Elements push into
-     * _effectMeta: the effect executor reads both interchangeably, so any
-     * field change here must be made there too.
+     * One spec per non-render binding type: [attr key, meta-entry builder],
+     * in the order the render effect paints them.
      * @private
      */
     _effectMetaSpecs() {
@@ -2631,21 +2088,10 @@ export const RenderingCoreMethods = {
                 path: path,
                 isExpression: needsExprEval(path)
             })],
-            ['show', (el, path) => {
-                const parsed = this._parseConditionPath(path);
-                return {
-                    element: el,
-                    type: 'show',
-                    path: parsed.path,
-                    negate: parsed.negate,
-                    isExpression: parsed.isExpression
-                };
-            }],
             ['bind-class', (el, path) => ({
                 element: el,
                 type: 'class',
                 path: path,
-                prevClasses: null, // Track previous classes for removal
                 isExpression: needsExprEval(path)
             })],
             ['bind-style', (el, path) => ({
@@ -2660,6 +2106,7 @@ export const RenderingCoreMethods = {
                 path: path,
                 isExpression: needsExprEval(path)
             })],
+            ['show', (el, path) => ({ element: el, type: 'show', ...this._parseConditionPath(path) })],
             // data-model: state→DOM sync only; DOM→state is event-driven
             ['model', (el, path) => {
                 const inputType = (el.type || '').toLowerCase();
@@ -2718,7 +2165,7 @@ export const RenderingCoreMethods = {
         // Typing into the root writes the scope that reads it.
         const modelPath = this._getAttr(element, 'model');
         if (modelPath && !element._wfModel && !modelPath.includes('$') && !element.tagName.includes('-')) {
-            element._wfModel = this._buildModelRecord(element, modelPath, owner);
+            element._wfModel = this._buildModelRecord(element, owner);
         }
 
         const reads = (list) => !!list && list.some(entry => _entryIsFor(entry, element));

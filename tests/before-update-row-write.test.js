@@ -3,8 +3,8 @@
  *
  * A row's field is written to its DOM with the write. The component that
  * renders the list has its beforeUpdate run first, so the hook sees the row
- * as it was, once per write, for a list over the component's own state and
- * for a list over a store.
+ * as it was, once for the frame, for a list over the component's own state
+ * and for a list over a store.
  */
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest'
@@ -125,7 +125,7 @@ suite('beforeUpdate and a write to a row field', () => {
         expect(text('.t')).toBe('acac')
     })
 
-    it('three writes in one turn run the hook for each, with the DOM as it was', async () => {
+    it('three writes in one turn run the hook once, with the DOM as it was before the first', async () => {
         const name = `bu-row-seq-${++seq}`
         const log = []
         let instance
@@ -140,7 +140,7 @@ suite('beforeUpdate and a write to a row field', () => {
         instance.items[1].t = 'q'
         instance.title = 'y'
         await settle()
-        expect(log).toEqual(['ab', 'pb', 'pq'])
+        expect(log).toEqual(['ab'])
     })
 
     it('a beforeUpdate that writes state on a row write', async () => {

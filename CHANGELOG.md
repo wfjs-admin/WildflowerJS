@@ -7,6 +7,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Per-entry detail lives at <https://www.wildflowerjs.com/changelog.html>.** Each entry below links to the full prose description on the website. Breaking changes are kept in full here so they are visible at upgrade time without leaving the package.
 
 
+## [1.7.0] - 2026-12-29
+
+### Added
+- [A failed submit moves focus to the first failing field](https://www.wildflowerjs.com/changelog.html#submit-moves-focus)
+- [More server-rendered rows stay in place when the page's data loads](https://www.wildflowerjs.com/changelog.html#ssr-rows-stay)
+- [More bindings in a list row can use `$item`, the row's own value](https://www.wildflowerjs.com/changelog.html#row-item-value)
+- [`data-render` is fully supported on a list row's own element](https://www.wildflowerjs.com/changelog.html#row-element-render)
+- [A `data-with` template can also hold lists and components, and its `data-render` sections follow the object](https://www.wildflowerjs.com/changelog.html#data-with-content)
+- [Actions and inputs in a `data-with` template take every modifier](https://www.wildflowerjs.com/changelog.html#data-with-modifiers)
+- [`data-model="$item.name"` in a list row writes the row's `name`](https://www.wildflowerjs.com/changelog.html#model-item-field)
+- [`component:onStateChange` runs for each write to a component's own state](https://www.wildflowerjs.com/changelog.html#on-state-change-hook)
+
+### Changed
+- [Every production build is about 10% smaller when minified](https://www.wildflowerjs.com/changelog.html#smaller-production-builds)
+- [A form's error message clears sooner, while the user is still typing](https://www.wildflowerjs.com/changelog.html#message-clears-typing)
+- [`beforeUpdate` and `onUpdate` run once for each frame in which the component changes](https://www.wildflowerjs.com/changelog.html#update-hooks-once-per-frame)
+- [`component:beforeUpdate` and `component:afterUpdate` run with the component's own update hooks, and list the frame's writes in `changes`](https://www.wildflowerjs.com/changelog.html#plugin-update-hooks-per-frame)
+- [Selecting a row is faster when a store holds the selection](https://www.wildflowerjs.com/changelog.html#store-selection-faster)
+- [Text updates are faster on pages with no server-rendered component or data query](https://www.wildflowerjs.com/changelog.html#text-updates-faster)
+- [List rows that read a store update on the same schedule as every other binding](https://www.wildflowerjs.com/changelog.html#list-store-schedule)
+- [Server-rendered rows no longer get a `data-index` attribute](https://www.wildflowerjs.com/changelog.html#ssr-no-data-index)
+- [A route guard that throws is reported once (WF-703)](https://www.wildflowerjs.com/changelog.html#guard-throw-once)
+
+### Fixed
+- [A `data-with` template follows its object in more cases](https://www.wildflowerjs.com/changelog.html#data-with-follows)
+- [An input in a `data-with` template writes to one place](https://www.wildflowerjs.com/changelog.html#data-with-one-place)
+- [A `data-with` template inside a `data-render` section stays connected when the section reopens](https://www.wildflowerjs.com/changelog.html#data-with-reopened)
+- [More of a list row's `data-render` section is current when it reopens](https://www.wildflowerjs.com/changelog.html#row-render-current)
+- [Submitting a form writes a child component's inputs to the child](https://www.wildflowerjs.com/changelog.html#submit-child-inputs)
+- [Values go to the right elements when a server-rendered row leaves one out](https://www.wildflowerjs.com/changelog.html#ssr-row-omits-element)
+- [A server-rendered list of strings or numbers is read back as those values](https://www.wildflowerjs.com/changelog.html#ssr-plain-values)
+
+### Deprecated
+- [`addBeforeContentUpdateHook()`](https://www.wildflowerjs.com/changelog.html#before-content-update-hook)
+
+
 ## [1.6.5] - 2026-12-28
 
 ### Added

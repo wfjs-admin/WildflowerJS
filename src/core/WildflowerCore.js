@@ -9,7 +9,7 @@
 
 // Import core dependencies
 import { StoreManager } from '../state/StoreManager.js';
-import { diagnosticLog, reportDiagnostic, parseWfPrefix } from './wfUtils.js';
+import { diagnosticLog, reportDiagnostic, parseWfPrefix, wfError } from './wfUtils.js';
 // Script-tag globals (window.WF_ERRORS, wfError, ...): a side-effect import
 // here, so every tier keeps them and headless bundles of the graph do not.
 import './wfGlobals.js';
@@ -59,6 +59,7 @@ export class WildflowerJS
             subscribeTimeout: 5000, // Default timeout (ms) for waiting on subscribed stores
             forceCSPMode: false, // When true, always use CSP-safe expression evaluation
             htmlSanitizer: null, // Optional function to sanitize data-bind-html content
+            focusInvalid: true, // When false, a failed submit does not move focus to the first failing field
             ...options
         };
 
@@ -162,9 +163,6 @@ export class WildflowerJS
             pools: [],
         };
 
-        // Hook for external code to prevent content updates (e.g., preserve syntax highlighting)
-        this._beforeContentUpdateHooks = [];
-
         // Global error boundary handlers - called when errors bubble past all component boundaries
         this._globalErrorHandlers = [];
 
@@ -175,8 +173,12 @@ export class WildflowerJS
 
         this._listParentCache = new WeakMap();
 
-        // Store reference to RAF for cancellation
-        this._renderScheduled = null;
+        // Server lists waiting for a sweep (ssr-list.js _scheduleServerListSweep)
+        if (__FEATURE_SSR__) {
+            this._contextsToUpdate = new Set();
+            this._sweepScheduled = false;
+            this._batchChangedComponents = null;
+        }
 
         // Pool rendering loop state
         this._poolLoopRunning = false;
@@ -188,10 +190,6 @@ export class WildflowerJS
         
         // Track which specific components are currently initializing (defers reactive updates during init)
         this._initializingComponentIds = new Set();
-
-        // Components whose beforeUpdate has run ahead of a row write in the
-        // write now in progress (see _beforeRowWrite).
-        if (__FEATURE_LISTS__) this._earlyBefore = null;
 
         // How many registered components define beforeUpdate or onUpdate.
         this._updateHookDefs = 0;
@@ -293,14 +291,10 @@ export class WildflowerJS
         // These are used across prototype mixins (EntitySystem, RenderingCore,
         // ComponentLifecycle, PropsSystem). Initializing here avoids hidden class
         // transitions when first assigned on hot paths.
-        this._renderCounter = 0;
-        this._bindingUpdateCount = 0;
         this._expressionCache = new Map();
-        this._componentsToUpdate = new Set();
-        this._contextsToUpdate = new Set();
         this._externalDependencies = new Map();
         this._notifyingPaths = new Set();
-        this._initialRenderQueue = new Set();
+        this._initialRenderScheduled = false;
         this._instanceIdCounter = 0;
 
         // Web Component adapter registry
@@ -775,12 +769,6 @@ export class WildflowerJS
     _forceCompleteRender()
     {
 
-        // Cancel any pending render. _renderScheduled is a boolean flag, not an
-        // rAF handle: clearing it makes the queued microtask early-return; the
-        // synchronous _render() below then commits. (No cancelAnimationFrame; it
-        // would coerce the boolean to handle 1 and cancel an unrelated frame.)
-        this._renderScheduled = null;
-
         // Mount any lists whose scheduled discovery-time mount hasn't fired yet
         // (this helper is called synchronously between scan and the initial-render
         // macrotask); "complete render" must include list bootstrap.
@@ -789,11 +777,7 @@ export class WildflowerJS
             this._mountLists(this.domElements.lists);
         }
 
-        // Force render now
-        if (typeof this._render === 'function')
-        {
-            this._render();
-        }
+        if (__FEATURE_SSR__) this._sweepServerLists();
 
         // Return a promise for async usage
         return Promise.resolve();
@@ -815,7 +799,7 @@ export class WildflowerJS
             //
             //   1. Microtask queue  : EffectScheduler.flush() is scheduled here
             //   2. setTimeout(0)    : Component init() is deferred here
-            //   3. rAF              : _scheduleRender and pool flushes fire here
+            //   3. rAF              : pool flushes fire here
             //   4. Final microtask  : Effects triggered by render/pool flush
             //
             // We chain through all four layers so the returned promise

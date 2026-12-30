@@ -122,8 +122,9 @@
  * ```
  *
  * @module RouteManager
- * @requires wfUtils.js - Error codes (WF_ERRORS, wfError, wfWarn)
  */
+import { WF_ERRORS, wfError, wfWarn } from '../core/wfUtils.js';
+
 // wfError() reads context and suggestion in development builds only (a
 // production build prints the code and the cause), so the router builds that
 // text under __DEV__ only.
@@ -151,7 +152,13 @@ const queryString = (query) => {
     }
     return pairs.length ? '?' + pairs.join('&') : '';
 };
-const PUSH_TO_HISTORY = true;
+
+// What a route's handler, and a loaded component's init, are given.
+const routeDetails = ({ params, query, path, hash, meta }, from) => ({ params, query, path, hash, meta, from });
+
+// A fragment as an address writes it, with its '#'.
+const withHash = (hash) => (hash && hash[0] !== '#' ? '#' + hash : hash);
+
 const NO_PUSH_TO_HISTORY = false;
 
 export class RouteManager {
@@ -210,8 +217,7 @@ export class RouteManager {
         this.urlParser = new URLParser(this.options.base, this.options.mode);
 
         // Bind methods
-        this._handlePopState = this._handlePopState.bind(this);
-        this._handleHashChange = this._handleHashChange.bind(this);
+        this._handleAddressChange = this._handleAddressChange.bind(this);
         this._handleLinkClick = this._handleLinkClick.bind(this);
 
         // Process centralized route configuration if provided
@@ -246,26 +252,7 @@ export class RouteManager {
                 continue;
             }
 
-            // Convert path to pattern (routes config uses 'path', onRoute uses pattern)
-            const pattern = routeConfig.path;
-
-            // Build config object for onRoute
-            const config = {
-                name: routeConfig.name,
-                handler: routeConfig.handler,
-                component: routeConfig.component,
-                meta: routeConfig.meta || {},
-                beforeEnter: routeConfig.beforeEnter,
-                beforeLeave: routeConfig.beforeLeave,
-                redirect: routeConfig.redirect,
-                alias: routeConfig.alias,
-                children: routeConfig.children,
-                defaults: routeConfig.defaults,
-                transition: routeConfig.transition  // Per-route transition config
-            };
-
-            // Register the route
-            this.onRoute(pattern, config);
+            this.onRoute(routeConfig.path, routeConfig);
         }
 
         return this;
@@ -452,41 +439,45 @@ export class RouteManager {
             config = handlerOrConfig;
         }
 
-        // Normalize alias to array
-        let aliases = [];
-        if (config.alias) {
-            aliases = Array.isArray(config.alias) ? config.alias : [config.alias];
-        }
+        this._addRoute(pattern, config, null);
+        return this; // Enable chaining
+    }
 
+    /**
+     * Add a route, its aliases and its children to the tree.
+     * @param {string} pattern - The full pattern (a child's holds its parent's)
+     * @param {object} config - The route as the application declared it
+     * @param {object|null} parent - The parent's route, for a child route
+     * @private
+     */
+    _addRoute(pattern, config, parent) {
+        const children = config.children || [];
         const route = {
             pattern,
             path: pattern,                        // Alias for pattern (for API consistency)
             regex: this._patternToRegex(pattern),
             paramNames: this._extractParamNames(pattern),
             name: config.name || null,
-            meta: config.meta || {},
+            meta: parent ? { ...parent.meta, ...config.meta } : config.meta || {},
             beforeEnter: config.beforeEnter || null,
             beforeLeave: config.beforeLeave || null,
             handler: config.handler || null,
             component: config.component || null,  // Lazy-loadable component
             redirect: config.redirect || null,
-            alias: aliases,
-            children: config.children || [],
+            // A child route has no aliases of its own
+            alias: !parent && config.alias ? [].concat(config.alias) : [],
+            children,
             defaults: config.defaults || {},      // Default parameter values
             transition: config.transition,        // Per-route transition config (string, false, or undefined)
-            parent: null  // Will be set for child routes
+            parent
         };
 
-        // Check if there's an index child (empty path)
-        const hasIndexChild = config.children && config.children.some(child => !child.path || child.path === '');
-
-        // Only add parent route to tree if it doesn't have an index child
-        // (index child will handle the parent path)
-        if (!hasIndexChild) {
+        // A top-level route with an index child (an empty path) is not
+        // matched itself: the child answers for its path.
+        if (parent || !children.some(child => !child.path)) {
             this.routeTree.push(route);
         }
 
-        // Store in named route map if it has a name
         if (route.name) {
             if (__DEV__ && this._namedRoutes.has(route.name)) {
                 wfWarn(`Route name "${route.name}" is already registered`);
@@ -494,71 +485,18 @@ export class RouteManager {
             this._namedRoutes.set(route.name, route);
         }
 
-        // Handle aliases
-        if (Array.isArray(route.alias) && route.alias.length > 0) {
-            route.alias.forEach(aliasPattern => {
-                this.routeTree.push({
-                    ...route,
-                    pattern: aliasPattern,
-                    regex: this._patternToRegex(aliasPattern),
-                    isAlias: true
-                });
+        for (const aliasPattern of route.alias) {
+            this.routeTree.push({
+                ...route,
+                pattern: aliasPattern,
+                regex: this._patternToRegex(aliasPattern),
+                isAlias: true
             });
         }
 
-        // Process children recursively
-        if (config.children && config.children.length > 0) {
-            this._registerChildren(route, config.children, pattern);
+        for (const child of children) {
+            this._addRoute(this._combinePaths(pattern, child.path || ''), child, route);
         }
-
-        return this; // Enable chaining
-    }
-
-    /**
-     * Register child routes recursively
-     * @private
-     */
-    _registerChildren(parentRoute, children, parentPath) {
-        children.forEach(childConfig => {
-            // Build full path by combining parent and child paths
-            const childPath = childConfig.path || '';
-            const fullPath = this._combinePaths(parentPath, childPath);
-
-            const childRoute = {
-                pattern: fullPath,
-                path: fullPath,                           // Alias for pattern (API consistency)
-                regex: this._patternToRegex(fullPath),
-                paramNames: this._extractParamNames(fullPath),
-                name: childConfig.name || null,
-                meta: { ...parentRoute.meta, ...(childConfig.meta || {}) },
-                beforeEnter: childConfig.beforeEnter || null,
-                beforeLeave: childConfig.beforeLeave || null,
-                handler: childConfig.handler || null,
-                component: childConfig.component || null,  // Lazy-loadable component
-                defaults: childConfig.defaults || {},
-                redirect: childConfig.redirect || null,
-                alias: [],
-                children: childConfig.children || [],
-                transition: childConfig.transition,        // Per-route transition config
-                parent: parentRoute  // Reference to parent route
-            };
-
-            // Store in route tree
-            this.routeTree.push(childRoute);
-
-            // Store in named route map if it has a name
-            if (childRoute.name) {
-                if (__DEV__ && this._namedRoutes.has(childRoute.name)) {
-                    wfWarn(`Route name "${childRoute.name}" is already registered`);
-                }
-                this._namedRoutes.set(childRoute.name, childRoute);
-            }
-
-            // Process grandchildren recursively
-            if (childConfig.children && childConfig.children.length > 0) {
-                this._registerChildren(childRoute, childConfig.children, fullPath);
-            }
-        });
     }
 
     /**
@@ -652,14 +590,10 @@ export class RouteManager {
 
 
         // Listen for browser back/forward or hash changes
-        if (this.options.mode === 'hash') {
-            window.addEventListener('hashchange', this._handleHashChange);
-        } else {
-            window.addEventListener('popstate', this._handlePopState);
-        }
+        window.addEventListener(this.options.mode === 'hash' ? 'hashchange' : 'popstate', this._handleAddressChange);
 
         // Intercept clicks on internal links for SPA navigation
-        this._setupLinkInterception();
+        document.addEventListener('click', this._handleLinkClick);
 
         // Number the entry the page loaded on, whether or not its route
         // can be entered.
@@ -695,14 +629,6 @@ export class RouteManager {
     _stepToCurrent() {
         const delta = this._pos - this._entryPos();
         if (delta) window.history.go(delta);
-    }
-
-    /**
-     * Set up click interception for internal links
-     * Enables SPA-style navigation without full page reloads
-     */
-    _setupLinkInterception() {
-        document.addEventListener('click', this._handleLinkClick);
     }
 
     /**
@@ -795,7 +721,7 @@ export class RouteManager {
 
 
         // Attach hash to location, with the '#' the address gives it
-        location.hash = hash && hash[0] !== '#' ? '#' + hash : hash;
+        location.hash = withHash(hash);
 
         // Circular redirect detection
         const visitedPaths = options._visitedPaths || [];
@@ -874,17 +800,10 @@ export class RouteManager {
             return '/';
         }
 
-        let path = this._fillPattern(route, params);
+        const path = this._fillPattern(route, params);
         if (path === null) return null;
 
-        path += queryString(query);
-
-        // Add hash fragment
-        if (hash) {
-            path += hash.startsWith('#') ? hash : '#' + hash;
-        }
-
-        return path;
+        return path + queryString(query) + (withHash(hash) || '');
     }
 
     /**
@@ -925,14 +844,7 @@ export class RouteManager {
      * Destroy the router
      */
     destroy() {
-        // Remove appropriate event listener based on mode
-        if (this.options.mode === 'hash') {
-            window.removeEventListener('hashchange', this._handleHashChange);
-        } else {
-            window.removeEventListener('popstate', this._handlePopState);
-        }
-
-        // Remove link click interception listener
+        window.removeEventListener(this.options.mode === 'hash' ? 'hashchange' : 'popstate', this._handleAddressChange);
         document.removeEventListener('click', this._handleLinkClick);
 
         this._namedRoutes.clear();
@@ -958,37 +870,7 @@ export class RouteManager {
             bubbles: true,
             cancelable
         });
-        const dispatched = document.dispatchEvent(event);
-        // dispatchEvent returns false if preventDefault was called
-        return dispatched;
-    }
-
-    /**
-     * Dispatch route:beforeChange event (cancelable)
-     * @param {object} to - Target route
-     * @param {object} from - Source route
-     * @returns {boolean} - Returns false if navigation should be blocked
-     */
-    _dispatchBeforeChange(to, from) {
-        return this._dispatchRouteEvent('route:beforeChange', { to, from }, true);
-    }
-
-    /**
-     * Dispatch route:afterChange event
-     * @param {object} to - Target route
-     * @param {object} from - Source route
-     */
-    _dispatchAfterChange(to, from) {
-        this._dispatchRouteEvent('route:afterChange', { to, from }, false);
-    }
-
-    /**
-     * Dispatch route:redirect event
-     * @param {string} from - Original path
-     * @param {string} to - Redirect target path
-     */
-    _dispatchRedirect(from, to) {
-        this._dispatchRouteEvent('route:redirect', { from, to }, false);
+        return document.dispatchEvent(event);
     }
 
     /**
@@ -1004,32 +886,10 @@ export class RouteManager {
     // ==================== INTERNAL METHODS ====================
 
     /**
-     * Handle browser back/forward
+     * The browser moved the address: Back, Forward, or a hash link. The
+     * listener is on popstate in history mode, on hashchange in hash mode.
      */
-    _handlePopState(event) {
-        // Ignore if we're currently navigating (prevents concurrent _matchAndExecute)
-        if (this.isNavigating) {
-            return;
-        }
-        const location = this.urlParser.parse(window.location);
-
-        // Skip if we're already at this location (prevents duplicate navigation)
-        if (this.currentRoute && this._isSameLocation(this.currentRoute, location)) {
-            return;
-        }
-
-        // Extract saved scroll position from history state (for back/forward)
-        const savedPosition = event.state && event.state.scrollX !== undefined
-            ? { x: event.state.scrollX, y: event.state.scrollY }
-            : null;
-
-        this._matchAndExecute(location, NO_PUSH_TO_HISTORY, [], { _savedPosition: savedPosition });
-    }
-
-    /**
-     * Handle hash changes
-     */
-    _handleHashChange(event) {
+    _handleAddressChange(event) {
         // Ignore if we're currently navigating (prevents recursive calls)
         if (this.isNavigating) {
             return;
@@ -1042,13 +902,43 @@ export class RouteManager {
             return;
         }
 
-        // Extract saved scroll position from history state (for back/forward in hash mode)
-        const state = window.history.state;
+        // The scroll position the entry was left at. A hashchange event does
+        // not carry the entry's state.
+        const state = event.state || window.history.state;
         const savedPosition = state && state.scrollX !== undefined
             ? { x: state.scrollX, y: state.scrollY }
             : null;
 
         this._matchAndExecute(location, NO_PUSH_TO_HISTORY, [], { _savedPosition: savedPosition });
+    }
+
+    /**
+     * Write a location to the address bar.
+     * @param {object} location - Parsed location object
+     * @param {boolean} push - Add a history entry (which keeps the scroll
+     *     position being left), or write over the current one
+     * @param {object} [custom] - The application's own history state
+     * @private
+     */
+    _writeAddress(location, push, custom) {
+        const state = {
+            path: location.pathname,
+            ...(push && { scrollX: window.scrollX, scrollY: window.scrollY }),
+            ...custom,
+            wfPos: push ? ++this._pos : this._pos
+        };
+        const url = this.urlParser.buildUrl(location);
+
+        if (this.options.mode !== 'hash') {
+            window.history[push ? 'pushState' : 'replaceState'](state, '', url);
+            return;
+        }
+        // Setting location.hash adds an entry; location.replace() writes over
+        // the current one, and its full address keeps a <base> element from
+        // moving the page. Neither carries the state, so it is written after.
+        if (push) window.location.hash = url.slice(1);
+        else window.location.replace(window.location.href.split('#')[0] + url);
+        window.history.replaceState(state, '');
     }
 
     /**
@@ -1119,13 +1009,7 @@ export class RouteManager {
                 location.pathname !== this.options.defaultRoute &&
                 !visitedPaths.includes(this.options.defaultRoute)) {
 
-                // Check if default route is actually registered
-                const defaultRouteExists = this.routeTree.some(route => {
-                    const regex = route.regex;
-                    return regex.test(this.options.defaultRoute);
-                });
-
-                if (defaultRouteExists) {
+                if (this.routeTree.some(route => route.regex.test(this.options.defaultRoute))) {
                     // The redirect is a navigation of its own: this one gives
                     // up the lock first, as the other redirects do, or the
                     // new one would wait for it until its retries ran out.
@@ -1142,16 +1026,13 @@ export class RouteManager {
         if (matchedRoute.redirect) {
             // Substitute parameters in redirect path (e.g., /users/:id -> /users/123)
             let redirectPath = matchedRoute.redirect;
-            if (params && Object.keys(params).length > 0) {
-                Object.keys(params).forEach(key => {
-                    // (?!\w): ':it' must not match inside ':item'
-                    redirectPath = redirectPath.replace(new RegExp(`:${key}(?!\\w)`), () => params[key]);
-                });
+            for (const key of Object.keys(params)) {
+                // (?!\w): ':it' must not match inside ':item'
+                redirectPath = redirectPath.replace(new RegExp(`:${key}(?!\\w)`), () => params[key]);
             }
 
-
             // Dispatch redirect event
-            this._dispatchRedirect(location.pathname, redirectPath);
+            this._dispatchRouteEvent('route:redirect', { from: location.pathname, to: redirectPath });
 
             // Clear isNavigating flag before redirect to prevent infinite loop
             this.isNavigating = false;
@@ -1204,61 +1085,29 @@ export class RouteManager {
             return true;
         };
 
-        // Run beforeLeave guard on current route (if any)
-        if (from && from.matched && from.matched.beforeLeave) {
+        // Run a guard and act on its answer: false blocks, a string or an
+        // object with a path redirects. Returns true if navigation should
+        // stop (aborted, blocked or redirected). When the redirect of a route
+        // being left (`leaving`) fails, the guard did not: the error is
+        // passed on without a report of its own.
+        const guardStops = async (guard, errorContext, leaving) => {
+            let redirecting = false;
             try {
-                const leaveResult = await from.matched.beforeLeave({ to, from });
-                if (aborted()) return;
-                if (leaveResult === false) {
-                    return stay();
-                }
-                if (typeof leaveResult === 'string') {
-                    this.isNavigating = false;
-                    return redirect(leaveResult);
-                }
-                if (leaveResult && typeof leaveResult === 'object' && leaveResult.path) {
-                    this.isNavigating = false;
-                    return redirect(leaveResult.path, leaveResult.query);
-                }
-                if (refused(leaveResult, __DEV__ && `beforeLeave guard for ${from.path}`)) return;
-            } catch (error) {
-                wfError(WF_ERRORS.ROUTE_GUARD_ERROR, {
-                    ...(__DEV__ && { context: `beforeLeave guard for ${from.path}` }),
-                    cause: error
-                });
-                this._dispatchError(error, to, from);
-                throw error;
-            }
-        }
-
-        // Dispatch route:beforeChange event (cancelable via preventDefault)
-        const shouldProceed = this._dispatchBeforeChange(to, from);
-        if (!shouldProceed) {
-            return stay();
-        }
-
-        // Shared guard result processing: false blocks, string redirects.
-        // Returns true if navigation should stop (aborted, blocked or redirected).
-        const processGuardResult = async (guardPromise, errorContext) => {
-            try {
-                const result = await guardPromise;
+                const result = await guard();
                 if (aborted()) return true;
                 if (result === false) {
                     stay();
                     return true;
                 }
-                if (typeof result === 'string') {
+                if (typeof result === 'string' || (result && typeof result === 'object' && result.path)) {
                     this.isNavigating = false;
-                    await redirect(result);
-                    return true;
-                }
-                if (result && typeof result === 'object' && result.path) {
-                    this.isNavigating = false;
-                    await redirect(result.path, result.query);
+                    redirecting = true;
+                    await (typeof result === 'string' ? redirect(result) : redirect(result.path, result.query));
                     return true;
                 }
                 if (refused(result, errorContext)) return true;
             } catch (error) {
+                if (leaving && redirecting) throw error;
                 wfError(WF_ERRORS.ROUTE_GUARD_ERROR, {
                     ...(__DEV__ && { context: errorContext }),
                     cause: error
@@ -1269,18 +1118,26 @@ export class RouteManager {
             return false;
         };
 
+        // The route being left answers first
+        if (from && from.matched && from.matched.beforeLeave && await guardStops(
+            () => from.matched.beforeLeave({ to, from }), __DEV__ && `beforeLeave guard for ${from.path}`, true
+        )) return;
+
+        // Dispatch route:beforeChange event (cancelable via preventDefault)
+        if (!this._dispatchRouteEvent('route:beforeChange', { to, from }, true)) {
+            return stay();
+        }
+
         // Run beforeEach guards
-        if (await processGuardResult(
-            this._runBeforeGuards(to, from), 'beforeEach guard'
+        if (await guardStops(
+            () => this._runBeforeGuards(to, from), __DEV__ && 'beforeEach guard'
         )) return;
 
         // Run per-route beforeEnter guard
-        if (matchedRoute.beforeEnter) {
-            if (await processGuardResult(
-                this._runBeforeEnter(matchedRoute.beforeEnter, to, from),
-                `beforeEnter guard for ${matchedRoute.pattern}`
-            )) return;
-        }
+        if (matchedRoute.beforeEnter && await guardStops(
+            () => matchedRoute.beforeEnter({ to, from, params: to.params, query: to.query }),
+            __DEV__ && `beforeEnter guard for ${matchedRoute.pattern}`
+        )) return;
 
         // Nothing below this point awaits before the handlers run.
         if (aborted()) return;
@@ -1291,57 +1148,10 @@ export class RouteManager {
         // arrived at, whose address is already right.
         this._pos = this._entryPos();
 
-        // Update browser history or hash
-        if (pushState) {
-            // Save scroll position before navigation
-            const scrollState = {
-                scrollX: window.scrollX,
-                scrollY: window.scrollY
-            };
-
-            // Build history state: scroll position + custom state from options
-            const historyState = {
-                path: location.pathname,
-                ...scrollState,
-                ...(transitionOptions._state || {}),
-                wfPos: ++this._pos
-            };
-
-            const url = this.urlParser.buildUrl(location);
-
-            if (this.options.mode === 'hash') {
-                // In hash mode, update the hash (strip leading # since it's auto-added)
-                const hashValue = url.startsWith('#') ? url.slice(1) : url;
-                window.location.hash = hashValue;
-                // Use replaceState to store scroll position and custom state
-                // (setting hash directly doesn't preserve history.state)
-                window.history.replaceState(historyState, '');
-            } else {
-                // In history mode, use pushState
-                window.history.pushState(historyState, '', url);
-            }
-        } else if (transitionOptions._replace) {
-            // navigate(path, { replace: true }): update the address bar in
-            // place, without adding a history entry. pushState === false also
-            // covers initial load and popstate, where the URL is already
-            // correct and must be left untouched; hence the explicit
-            // _replace flag rather than an unconditional else branch.
-            const url = this.urlParser.buildUrl(location);
-            const historyState = {
-                path: location.pathname,
-                ...(transitionOptions._state || {}),
-                wfPos: this._pos
-            };
-            if (this.options.mode === 'hash') {
-                // location.replace() writes over the current entry; setting
-                // location.hash would add one. The full address keeps a
-                // <base> element from moving the page.
-                const hashValue = url.startsWith('#') ? url.slice(1) : url;
-                window.location.replace(window.location.href.split('#')[0] + '#' + hashValue);
-                window.history.replaceState(historyState, '');
-            } else {
-                window.history.replaceState(historyState, '', url);
-            }
+        // Neither flag: the first load, Back, Forward, a hash link. The
+        // address is already right and is left alone.
+        if (pushState || transitionOptions._replace) {
+            this._writeAddress(location, pushState, transitionOptions._state);
         }
 
         // Update current route
@@ -1366,7 +1176,7 @@ export class RouteManager {
         this._runAfterHooks(to, from);
 
         // Dispatch route:afterChange event (not cancelable)
-        this._dispatchAfterChange(to, from);
+        this._dispatchRouteEvent('route:afterChange', { to, from });
 
         // Handle scroll behavior (pass savedPosition from popstate or hash)
         this._handleScrollBehavior(to, from, transitionOptions._savedPosition || null);
@@ -1382,53 +1192,16 @@ export class RouteManager {
      */
     async _runBeforeGuards(to, from) {
         for (const guard of this.guards.beforeEach) {
-            try {
-                // Call guard and get return value
-                const result = await guard({ to, from });
-
-                // Handle guard result
-                if (result === false) {
-                    return false; // Block navigation
-                }
-                if (typeof result === 'string') {
-                    return result; // Redirect to path
-                }
-                if (result && typeof result === 'object') {
-                    return result; // Redirect with options
-                }
-                // undefined, null, or true = continue to next guard
-            } catch (error) {
-                wfError(WF_ERRORS.ROUTE_GUARD_ERROR, {
-                    ...(__DEV__ && { context: 'beforeEach guard' }),
-                    cause: error
-                });
-                throw error;
+            const result = await guard({ to, from });
+            // false, a path, or an object is the answer; anything else goes
+            // on to the next guard. A guard that throws is reported by the
+            // caller.
+            if (result === false || typeof result === 'string' || (result && typeof result === 'object')) {
+                return result;
             }
         }
 
         return true; // All guards passed, allow navigation
-    }
-
-    /**
-     * Run beforeEnter guard (return-based API)
-     * Guard returns:
-     *   - undefined/null/true = allow navigation
-     *   - false = block navigation
-     *   - string = redirect to that path
-     *   - object = redirect with options
-     */
-    async _runBeforeEnter(guard, to, from) {
-        try {
-            // Call guard and get return value
-            const result = await guard({ to, from, params: to.params, query: to.query });
-            return result; // Return whatever the guard returned
-        } catch (error) {
-            wfError(WF_ERRORS.ROUTE_GUARD_ERROR, {
-                ...(__DEV__ && { context: `beforeEnter guard for ${to.path}` }),
-                cause: error
-            });
-            throw error;
-        }
     }
 
     /**
@@ -1514,6 +1287,8 @@ export class RouteManager {
      * @private
      */
     async _executeHandlerChain(matchedRoute, to, from) {
+        const details = routeDetails(to, from);
+
         // Build chain of routes from root to leaf
         const chain = [];
         let currentRoute = matchedRoute;
@@ -1528,14 +1303,7 @@ export class RouteManager {
         for (const route of chain) {
             if (route.handler) {
                 try {
-                    const result = await route.handler({
-                        params: to.params,
-                        query: to.query,
-                        path: to.path,
-                        hash: to.hash,
-                        meta: to.meta,
-                        from
-                    });
+                    const result = await route.handler({ ...details });
 
                     // If handler returns content (string), store it for outlet update
                     if (typeof result === 'string') {
@@ -1562,77 +1330,46 @@ export class RouteManager {
     }
 
     /**
+     * Call one of the application's loading callbacks, if it gave it. An
+     * error in a callback is reported and does not stop the load.
+     * @private
+     */
+    _callLoadingHook(name, ...args) {
+        if (!this.options[name]) return;
+        try {
+            this.options[name](...args);
+        } catch (error) {
+            wfError(WF_ERRORS.ROUTE_HOOK_ERROR, {
+                ...(__DEV__ && { context: `${name} callback` }),
+                cause: error
+            });
+        }
+    }
+
+    /**
      * Load a lazy component with timeout and error handling
      * @private
      */
     async _loadComponent(route, to, from) {
-        // Call onLoadingStart callback
-        if (this.options.onLoadingStart) {
-            try {
-                this.options.onLoadingStart(to, from);
-            } catch (error) {
-                wfError(WF_ERRORS.ROUTE_HOOK_ERROR, {
-                    ...(__DEV__ && { context: 'onLoadingStart callback' }),
-                    cause: error
-                });
-            }
-        }
+        this._callLoadingHook('onLoadingStart', to, from);
 
-        let timeoutId = null;
+        // The timeout does not stop the load, it only tells the application.
+        const timeoutId = this.options.loadingTimeout > 0
+            ? setTimeout(() => this._callLoadingHook('onLoadingTimeout', to, from), this.options.loadingTimeout)
+            : 0;
 
         try {
-            // Set up timeout callback if configured
-            if (this.options.loadingTimeout > 0) {
-                timeoutId = setTimeout(() => {
-                    if (this.options.onLoadingTimeout) {
-                        try {
-                            this.options.onLoadingTimeout(to, from);
-                        } catch (error) {
-                            wfError(WF_ERRORS.ROUTE_HOOK_ERROR, {
-                                ...(__DEV__ && { context: 'onLoadingTimeout callback' }),
-                                cause: error
-                            });
-                        }
-                    }
-                }, this.options.loadingTimeout);
-            }
-
-            // Load the component
-            const componentPromise = typeof route.component === 'function'
+            const componentModule = await (typeof route.component === 'function'
                 ? route.component()
-                : Promise.resolve(route.component);
+                : route.component);
 
-            // Wait for component to load (timeout doesn't reject, just fires callback)
-            const componentModule = await componentPromise;
-
-            // Clear timeout if it hasn't fired
-            if (timeoutId) {
-                clearTimeout(timeoutId);
-            }
-
-            // Call onLoadingEnd callback
-            if (this.options.onLoadingEnd) {
-                try {
-                    this.options.onLoadingEnd(to, from);
-                } catch (error) {
-                    wfError(WF_ERRORS.ROUTE_HOOK_ERROR, {
-                        ...(__DEV__ && { context: 'onLoadingEnd callback' }),
-                        cause: error
-                    });
-                }
-            }
+            clearTimeout(timeoutId);
+            this._callLoadingHook('onLoadingEnd', to, from);
 
             // Initialize the component if it has an init method
             if (componentModule && componentModule.default && componentModule.default.init) {
                 try {
-                    await componentModule.default.init({
-                        params: to.params,
-                        query: to.query,
-                        path: to.path,
-                        hash: to.hash,
-                        meta: to.meta,
-                        from
-                    });
+                    await componentModule.default.init(routeDetails(to, from));
                 } catch (error) {
                     wfError(WF_ERRORS.ROUTE_COMPONENT_ERROR, {
                         ...(__DEV__ && { context: `Component init for "${route.pattern}"` }),
@@ -1642,22 +1379,8 @@ export class RouteManager {
             }
 
         } catch (error) {
-            // Clear timeout on error
-            if (timeoutId) {
-                clearTimeout(timeoutId);
-            }
-
-            // Call onLoadingError callback
-            if (this.options.onLoadingError) {
-                try {
-                    this.options.onLoadingError(to, error);
-                } catch (cbError) {
-                    wfError(WF_ERRORS.ROUTE_HOOK_ERROR, {
-                        ...(__DEV__ && { context: 'onLoadingError callback' }),
-                        cause: cbError
-                    });
-                }
-            }
+            clearTimeout(timeoutId);
+            this._callLoadingHook('onLoadingError', to, error);
 
             wfError(WF_ERRORS.ROUTE_COMPONENT_ERROR, {
                 ...(__DEV__ && { context: `Loading component for "${route.pattern}"` }),
@@ -1939,51 +1662,19 @@ class URLParser {
     }
 
     /**
-     * Parse location object or URL
+     * Parse an address into { pathname, query, hash }.
+     * @param {Location|{pathname: string, search: string}} location -
+     *     window.location, or the parts navigate() split a path string into
      */
     parse(location) {
-        let pathname, search, fragment = '';
+        let { pathname, search, hash: fragment } = location;
 
-        // Hash mode: the whole route is inside the address's hash. Its own
-        // fragment starts at the next '#', and its query at the first '?'
-        // before that.
-        const fromHash = (hash) => {
-            [, pathname, search = '', fragment = ''] = /^#?([^?#]*)(\?[^#]*)?(#.*)?/.exec(hash);
+        // In hash mode the whole route is inside window.location's hash. Its
+        // own fragment starts at the next '#', and its query at the first
+        // '?' before that. (navigate()'s parts have no hash.)
+        if (this.mode === 'hash' && fragment !== undefined) {
+            [, pathname, search, fragment] = /^#?([^?#]*)(\?[^#]*)?(#.*)?/.exec(fragment);
             pathname = pathname || '/';
-        };
-
-        if (typeof location === 'string') {
-            const url = new URL(location, window.location.origin);
-            if (this.mode === 'hash') {
-                fromHash(url.hash);
-            } else {
-                pathname = url.pathname;
-                search = url.search;
-                fragment = url.hash || '';
-            }
-        } else if (location.pathname !== undefined) {
-            // Check if this is window.location (has .hash property) or a plain object
-            if (this.mode === 'hash' && location.hash !== undefined) {
-                // Parsing from window.location in hash mode - use hash
-                fromHash(location.hash);
-            } else {
-                // Parsing from plain object or history mode - use pathname
-                pathname = location.pathname;
-                search = location.search || '';
-                fragment = location.hash || '';
-            }
-        } else {
-            pathname = '/';
-            search = '';
-        }
-
-        // In hash mode, extract fragment hash from within the pathname (e.g. /page#section)
-        if (this.mode === 'hash') {
-            const fragIdx = pathname.indexOf('#');
-            if (fragIdx >= 0) {
-                fragment = pathname.slice(fragIdx);
-                pathname = pathname.slice(0, fragIdx);
-            }
         }
 
         // Strip base path if present, at a segment boundary: base '/app'
@@ -1994,35 +1685,16 @@ class URLParser {
             pathname = pathname.slice(this.base.length) || '/';
         }
 
-        // Parse query parameters
-        const query = this._parseQuery(search);
-
-        return {
-            pathname,
-            query,
-            hash: fragment
-        };
+        return { pathname, query: this._parseQuery(search), hash: fragment || '' };
     }
 
     /**
      * Build URL from location
      */
     buildUrl(location) {
-        let url = this.base !== '/' ? this.base + location.pathname : location.pathname;
-
-        url += queryString(location.query);
-
-        // Add hash fragment
-        if (location.hash) {
-            url += location.hash.startsWith('#') ? location.hash : '#' + location.hash;
-        }
-
         // In hash mode, prefix with #
-        if (this.mode === 'hash') {
-            return '#' + url;
-        }
-
-        return url;
+        return (this.mode === 'hash' ? '#' : '') + (this.base !== '/' ? this.base : '') +
+            location.pathname + queryString(location.query) + (withHash(location.hash) || '');
     }
 
     /**

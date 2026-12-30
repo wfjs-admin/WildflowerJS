@@ -58,6 +58,10 @@ class RenderRecord
         this.placeholder = null;
         this.itemData = undefined;
         this._ownerItemEl = undefined;
+        // Whether the element is a list row (_ownerItemEl) itself.
+        if (__FEATURE_LISTS__) this._rowRoot = false;
+        // The slot (data-with) the section is in, when that is its row.
+        if (__FEATURE_LISTS__) this._slot = undefined;
     }
 
     /**
@@ -116,7 +120,13 @@ class RenderRecord
         if (!this.placeholder.parentNode) return this._dropRecord();
 
         // Clone the template (templateClone set by _processDataRenderElement in wildflowerJS.js)
-        const newElement = this.templateClone.cloneNode(true);
+        let newElement = this.templateClone.cloneNode(true);
+        if (__FEATURE_LISTS__ && this._rowRoot) {
+            // The list knows a row by its element: that one goes back, with
+            // the clone's content. The row's own bindings follow (applyRow).
+            this._ownerItemEl.replaceChildren(...newElement.childNodes);
+            newElement = this._ownerItemEl;
+        }
         // Bound here, below: the document observer leaves it alone.
         newElement._wfInserted = true;
 
@@ -143,7 +153,7 @@ class RenderRecord
             // a child component's root (a data-render the parent wrote on the
             // child's tag) is scanned from its parent; that also clears the id
             // the clone carries from the generation that left with the section.
-            wildflower.scan(this._parentIndex === undefined && _cmHasAttr(newElement, 'component')
+            wildflower.scan((this._parentIndex === undefined || (__FEATURE_LISTS__ && this._rowRoot)) && _cmHasAttr(newElement, 'component')
                 ? newElement.parentNode : newElement);
 
             const instance = this.componentInstance;
@@ -293,7 +303,7 @@ class RenderRecord
             // content, not a row-level conditional (item-scoped, list-owned).
             const closest = wildflower._getComponentElement(el);
             if (closest && closest !== instance.element && root.contains(closest)) continue;
-            if (el.closest('[data-use-template-rendered]')) continue;
+            if (wildflower._inSlotOf(el, instance.element)) continue;
             const container = el.parentElement ? el.parentElement.closest(listSelector) : null;
             if (container && instance.element.contains(container)) continue;
             const path = _cmGetAttr(el, 'render');
@@ -361,9 +371,29 @@ class RenderRecord
         if (!this.element.parentNode) return this._dropRecord();
 
         // Insert placeholder and remove element
-        this.element.parentNode.insertBefore(placeholder, this.element);
-        this.element.parentNode.removeChild(this.element);
+        const section = this.element, owner = __FEATURE_LISTS__ && this._ownerItemEl;
+        section.parentNode.insertBefore(placeholder, section);
+        section.parentNode.removeChild(section);
         this.element = null;
+
+        // The conditions inside a row's section go with it, and are bound
+        // again when it is back. A run over the old array skips them.
+        if (owner && !this._rowRoot) {
+            owner._renderContexts = owner._renderContexts.filter((rc) => {
+                const gone = section.contains(rc.context.element || rc.context.placeholder);
+                if (gone) rc.context = null;
+                return !gone;
+            });
+        }
+
+        // A row's content is made again when it comes back, and the
+        // conditions inside it with it.
+        if (__FEATURE_LISTS__ && this._rowRoot) {
+            const row = this._ownerItemEl;
+            row.replaceChildren();
+            const records = row._renderContexts;
+            records.splice(0, records.length, ...records.filter((rc) => rc.context === this));
+        }
     }
 
     /**
@@ -398,18 +428,38 @@ class RenderRecord
         const selector = _cmAttrSelector('render') + ', ' + _cmAttrSelector('list') + ', ' + _cmAttrSelector('action') +
             (__FEATURE_POOLS__ ? ', ' + _cmAttrSelector('pool') : '');
         const queried = this.element.querySelectorAll(selector);
+        // The list row the section is in, or is.
+        const row = __FEATURE_LISTS__ && !componentLevel && this._ownerItemEl;
 
         const processEl = (el) => {
             // Skip elements belonging to nested components
             const closest = wildflower._getComponentElement(el);
             if (closest && closest !== instance.element && this.element.contains(closest)) return;
 
-            if (!componentLevel && _cmHasAttr(el, 'render')) this._processRenderElement(el, wildflower);
-            if (_cmHasAttr(el, 'list')) this._processListElement(el, wildflower);
+            if (!componentLevel && !row && _cmHasAttr(el, 'render')) this._processRenderElement(el, wildflower);
+            if (_cmHasAttr(el, 'list') && !(row && el._listContext)) this._processListElement(el, wildflower);
             if (_cmHasAttr(el, 'action')) this._processActionElement(el, wildflower);
             if (__FEATURE_POOLS__ && _cmHasAttr(el, 'pool')) this._processPoolElement(el);
         };
 
+        // What a row's list binds when it makes the row, for the part that is
+        // back: conditions and nested lists read the row's item. Untracked:
+        // the row's effect runs this, and what a child reads is the child's.
+        if (row && this._slot) {
+            wildflower._bindSlotSection(this._slot, row, this._rowRoot ? null : this.element);
+            return;
+        }
+        if (row) {
+            const list = row._rowList, sm = instance.stateManager, section = this._rowRoot ? null : this.element;
+            const item = sm.reactive ? sm.reactive(row._itemData) : row._itemData;
+            sm.untrack(() => {
+                wildflower._bindListItemConditionals(row, instance, list.path, row._listIndex, item, list.element, list, section);
+                wildflower._processNestedListsForItem(row, item, row._listIndex, list, instance, section);
+                queried.forEach(processEl);
+                wildflower._initializeNestedComponentsInItem(this.element);
+            });
+            return;
+        }
         processEl(this.element);
         queried.forEach(processEl);
 
@@ -477,13 +527,15 @@ class RenderRecord
     }
 
     /**
-     * Process a data-action element
+     * Process a data-action element. In a slot a bare name runs on
+     * `bareType`, the event the element is for, and not on a click.
      * @private
      */
-    _processActionElement(el, wildflower) {
+    _processActionElement(el, wildflower, bareType) {
         const instance = this.componentInstance;
         const actionAttr = _cmGetAttr(el, 'action');
         const actionDefs = wildflower._parseActions(actionAttr);
+        if (bareType && /^\s*[\w$]+\s*(\(|$)/.test(actionAttr)) actionDefs[0].eventType = bareType;
 
         // A form's submit and submit-invalid actions, and a bare name, which
         // parses as a click, are the submit dispatcher's
@@ -524,22 +576,13 @@ class RenderRecord
                 }
                 elBoundActions.add(bindingKey);
 
-                const actionContext = this._factory.createActionContext(
-                    methodName,
-                    instance,
-                    el,
-                    methodName,
-                    eventType
-                );
+                const actionContext = this._factory.createActionContext(methodName, instance, el, eventType, args);
 
                 if (actionContext) {
-                    // Arguments written in the attribute (setStatus('active')).
-                    if (args && args.length > 0) actionContext.data.actionArgs = args;
                     const handler = (event) => {
                         wildflower._handleActionWithContext(actionContext, event);
                     };
                     el.addEventListener(eventType, handler);
-                    el._wfActionBound = true;
 
                     // Store handler reference for cleanup
                     // Unique per binding: destroy removes each listener by this key.
@@ -582,6 +625,8 @@ class RenderRecord
         if (__FEATURE_PORTALS__ && wildflower._withdrawPortalsInSubtree) {
             wildflower._withdrawPortalsInSubtree(this.element, this.componentInstance);
         }
+
+        wildflower._dropSlotsIn(this.componentInstance, this.element);
 
         // Find and destroy nested components, and the section's own when it
         // is a child component's root (a data-render the parent wrote on the
@@ -671,8 +716,6 @@ class PortalBindingRecord
         // Set externally by PortalSystem (binding-kind flags + list-item linkage).
         this._isClassBinding = false;
         this._isStyleBinding = false;
-        this._isHTMLBinding = false;
-        this._portalListItemContext = undefined;
     }
 
     isElementAttached()
@@ -799,7 +842,7 @@ export class ContextRecords
      * read `.parent.type === 'list'` is gone: submits are dispatched by
      * FormHandling._handleFormSubmit, which makes no record.)
      */
-    createActionContext(path, componentInstance, element, method, eventType = 'click', parent = null, parentIndex = null) {
+    createActionContext(path, componentInstance, element, eventType, args, parent = null, parentIndex = null) {
         if (!parent && element) {
             parent = this._findDeepestParentListContext(element);
         }
@@ -811,8 +854,9 @@ export class ContextRecords
             element,
             parent,
             data: {
-                method,
-                event: eventType || 'click',
+                event: eventType,
+                // Arguments written in the attribute (setStatus('active')).
+                actionArgs: args && args.length ? args : undefined,
                 // null until someone gives the record its options: the
                 // component's binder does, when it makes one; for every other
                 // record the dispatcher works them out on first use

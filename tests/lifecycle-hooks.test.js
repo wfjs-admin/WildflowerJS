@@ -224,7 +224,7 @@ describe('Lifecycle Hooks', () => {
       expect(callOrder[1]).toBe('onUpdate')
     })
 
-    it('multiple different state changes trigger multiple hook calls', async () => {
+    it('two state changes in one handler run each hook once', async () => {
       let beforeUpdateCount = 0
       let onUpdateCount = 0
 
@@ -237,8 +237,6 @@ describe('Lifecycle Hooks', () => {
           onUpdateCount++
         },
         updateBoth() {
-          // Change two DIFFERENT paths to ensure both trigger hooks
-          // (same-path changes in the same microtask may be batched)
           this.state.count++
           this.state.name = 'updated'
         }
@@ -257,9 +255,9 @@ describe('Lifecycle Hooks', () => {
       button.click()
       await waitForUpdate(200)
 
-      // Each different path change should trigger hooks
-      expect(beforeUpdateCount).toBe(2)
-      expect(onUpdateCount).toBe(2)
+      // The two changes land in one frame: one pair
+      expect(beforeUpdateCount).toBe(1)
+      expect(onUpdateCount).toBe(1)
     })
   })
 

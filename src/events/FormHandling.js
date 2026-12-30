@@ -4,10 +4,11 @@
  * @module
  */
 
-import { validationCache } from '../core/DomMetadata.js';
+import { validationCache, slotOfControl } from '../core/DomMetadata.js';
 import { controlReadsAs } from '../core/BindingWriters.js';
 import { getContextMethod } from '../state/ContextProxy.js';
 import { pathResolver, WF_ERRORS, wfError } from '../core/wfUtils.js';
+import { nameRow, rowPath } from '../core/ExpressionEvaluator.js';
 import { parseExpression, getCSPSafeEvaluatorWithArgs, extractIdentifiers } from '../core/CSPExpressionEvaluator.js';
 
 // Compiled-evaluator cache for cross-field rule expressions (shared across
@@ -42,80 +43,42 @@ export const FormHandlingMethods = {
     },
 
     /**
-     * Write a data-model input value back to its source (component state, store,
-     * or list-item proxy). Relocated from ListItemBinding so data-model write-back
-     * ships in the nano tier; its deps (_getInputValue, _applyMapArrayMutation,
-     * pathResolver) are core/nano-shipped, and the row lookup
-     * (_findListItemAncestor, lists only) is gated on __FEATURE_LISTS__. The
-     * list-item branch is runtime-inert without list contexts.
+     * Write a control's value to what its data-model names: every input,
+     * change, and submit of a control outside a slot goes through here.
+     * A control in a list row writes the row's item. Any other writes the
+     * component's state, or a store's when the path's first name is a store
+     * and the component's own state does not declare it (the same rule the
+     * state-to-DOM direction follows in RenderingCore).
      * @private
      */
-    _updateModelValue(context, newValue)
+    _writeModel(input, path, value, instance)
     {
-        if (!context || !context.element) {
-            return false;
-        }
-
-        // Defensive fallback: if no value was passed, read from the element.
-        // Callers pass the input value captured at event-dispatch time so a
-        // mid-tick list re-render that swaps context.element doesn't cause a
-        // stale/empty read here.
-        if (newValue === undefined) {
-            newValue = this._getInputValue(context.element);
-        }
-        if (newValue === undefined) return false; // Skip unchecked radio
-
-        // Determine where to update based on context hierarchy
-        if (context.parent && context.parent.type === 'list' && context._parentIndex !== undefined)
+        const row = __FEATURE_LISTS__ ? this._findListItemAncestor(input) : null;
+        // In a slot the path is a field of the object data-with names now. A
+        // list inside the slot has rows of its own.
+        const slot = this._slotContextFor(input, instance);
+        const inSlot = slot && !(row && slot.renderedElements?.some((root) => root.contains(row)));
+        if (row || inSlot) path = rowPath(nameRow(this, path));
+        if (inSlot)
         {
-            // List-item model: write straight through the row's reactive
-            // item-proxy (the SAME proxy the render effect tracks), so the set
-            // propagates through the graph for top-level, computed-source, and
-            // nested lists alike; no immutable copy/replace/writeback or manual
-            // binding refresh required. Converges on the mapArray mutation path.
-            const rowEl = __FEATURE_LISTS__ ? this._findListItemAncestor(context.element) : null;
-            const item = (rowEl && rowEl._itemData) || context._itemData;
-            if (item) {
-                this._applyMapArrayMutation(item, context.path, newValue);
-                return true;
-            }
-            return false;
-        } else if (context.componentInstance)
-        {
-            // Check if this is a store path (e.g., "checkout.firstName")
-            const modelPath = context.path;
-            const firstDot = modelPath.indexOf('.');
-            if (firstDot > 0) {
-                const possibleStoreName = modelPath.slice(0, firstDot);
-                // Component-first: a bare name is component
-                // scope everywhere in the framework, so a root the
-                // component's own state declares binds COMPONENT state and
-                // the same-named store is never touched. The store route is
-                // the FALLBACK for roots the component does not own — the
-                // store-backed form pattern ($store.path is refused in
-                // data-model, WF-501, so the bare root is its only store
-                // spelling). Same discriminator as the state→DOM mirror in
-                // RenderingCore, so both directions of data-model tell one
-                // story; before this, a collision sent keystrokes to the
-                // store while the repaint read state's empty string.
-                const ownState = context.componentInstance.state;
-                const rootOwned = ownState != null && (possibleStoreName in ownState);
-                const storeComponent = rootOwned ? null : this.storeManager?.getStoreComponentByName(possibleStoreName);
-                if (storeComponent) {
-                    // Route to store state
-                    const storePath = modelPath.slice(firstDot + 1);
-                    // Use pathResolver for nested paths within store
-                    pathResolver.set(storeComponent.state, storePath, newValue);
-                    return true;
-                }
-            }
-
-            // Regular model - update component state directly
-            pathResolver.set(context.componentInstance.state, modelPath, newValue);
-            return true;
+            const data = instance.stateManager.getValue(slot.dataWithPath);
+            if (data && typeof data === 'object') this._setSlotValue(path, value, this._slotModelTarget(input, path, data, instance));
+            return;
         }
+        if (row)
+        {
+            // The row's value itself has no field to write (WF-501).
+            if (row._itemData && path !== '$this') this._applyMapArrayMutation(row._itemData, path, value);
+            return;
+        }
+        if (!instance) return;
 
-        return false;
+        const firstDot = path.indexOf('.');
+        const root = path.slice(0, firstDot);
+        const store = firstDot > 0 && !(root in instance.state) && this.storeManager
+            ? this.storeManager.getStoreComponentByName(root) : null;
+        if (store) pathResolver.set(store.state, path.slice(firstDot + 1), value);
+        else pathResolver.set(instance.state, path, value);
     },
 
     /**
@@ -194,43 +157,6 @@ export const FormHandlingMethods = {
     },
 
 /**
-     * Resolve a model path to either a store or component state target
-     * Detects if the path starts with a registered store name. A name the
-     * component's own state declares is the component's, as in
-     * _updateModelValue.
-     * @param {string} modelPath - The model path (e.g., "checkout.firstName" or "form.name")
-     * @param {Object} state - The component's state
-     * @returns {{ isStore: boolean, target: Object, path: string, storeComponent?: Object }}
-     * @private
-     */
-    _resolveModelTarget(modelPath, state) {
-        if (!modelPath) return null;
-
-        const firstDot = modelPath.indexOf('.');
-        if (firstDot > 0) {
-            const possibleStoreName = modelPath.slice(0, firstDot);
-            // Check if this is a registered store name
-            const storeComponent = possibleStoreName in state ? null
-                : this.storeManager?.getStoreComponentByName(possibleStoreName);
-            if (storeComponent) {
-                return {
-                    isStore: true,
-                    target: storeComponent.state,
-                    path: modelPath.slice(firstDot + 1),
-                    storeComponent: storeComponent
-                };
-            }
-        }
-
-        // Not a store path - will be resolved against component state
-        return {
-            isStore: false,
-            target: null,  // Will be set by caller to instance.state
-            path: modelPath
-        };
-    },
-
-/**
      * The component an element belongs to, for the submit dispatcher: the
      * nearest component above it, or, for content the portal system has moved
      * out of its component, the component it came from (the moved element
@@ -294,17 +220,9 @@ export const FormHandlingMethods = {
      */
     _handleFormSubmit(e)
     {
-        if (e.type !== 'submit')
-        {
-            return;
-        }
-
-        const formElement = e.target && e.target.closest ? e.target.closest('form') : null;
-        if (!formElement || formElement !== e.target)
-        {
-            // If the event target isn't the form itself, it might be bubbling from a nested form
-            return;
-        }
+        // (Code can dispatch a submit event on anything.)
+        const formElement = e.target;
+        if (formElement.tagName !== 'FORM') return;
 
         // Check if this form is related to our framework
         const owner = this._submitOwner(formElement);
@@ -392,13 +310,9 @@ export const FormHandlingMethods = {
         }
 
         // Sync all form input values to state before calling the action
-        if (slot) this._syncSlotFormToData(formElement, instance, slot);
-        else this._syncFormToState(formElement, instance);
+        this._syncForm(formElement);
 
-        if (slot)
-        {
-            detail = { item: instance.stateManager.getValue(slot.dataWithPath), path: slot.dataWithPath, slotContext: true };
-        }
+        if (slot) detail = this._slotDetail(slot);
 
         const actions = actionAttr ? this._parseActions(actionAttr) : [];
         const run = (event, action) =>
@@ -468,12 +382,8 @@ export const FormHandlingMethods = {
             return;
         }
 
-        // Resolve the model record for this input (populated at bind time).
-        // Non-list data-model bindings carry a slim element-local record (_wfModel);
-        // list-item model bindings still resolve through the CM list context. Both
-        // expose the same shape (modelModifiers / elementMeta / _isModelBinding /
-        // path / componentInstance), so the write-back below is record-agnostic.
-        // Falls back to DOM reads for document-level events without a record.
+        // The record made when the control was bound (RenderingCore's
+        // _buildModelRecord). Without one the modifiers are read off the DOM.
         const _modelRec = e.target._wfModel || null;
         const mods = _modelRec?.modelModifiers;
 
@@ -506,284 +416,42 @@ export const FormHandlingMethods = {
                 : e.target.value;
         }
 
-        // Resolve the write-back through the model record (element-local OR CM
-        // list context; _updateModelValue accepts either).
-        if (_modelRec && _modelRec._isModelBinding)
-        {
-            this._updateModelValue(_modelRec, currentValue);
-            return;
-        }
-
-
-        // LIST ITEM CHECK: Determine if input is in a list item using minimal DOM traversal
-        const listItem = __FEATURE_LISTS__ ? this._findListItemAncestor(e.target) : null;
-
-        if (listItem)
-        {
-            const listElement = this._findRowList(listItem);
-            if (listElement)
-            {
-                const componentElement = this._getComponentElement(listElement);
-                if (componentElement)
-                {
-                    const componentId = componentElement.dataset.componentId;
-                    const instance = this.componentInstances.get(componentId);
-
-                    if (instance)
-                    {
-                        // Get required paths
-                        const listPath = this._getAttr(listElement, 'list');
-                        const itemIndex = listItem._listIndex;
-                        const propertyPath = this._getAttr(e.target, 'model');
-
-                        // Skip direct list update for computed/store-backed lists
-                        // (no data in instance.state[listPath])
-                        if (listPath.startsWith('computed:') || listPath.startsWith('store:') || !instance.state[listPath])
-                        {
-                            // Fall through to normal model binding path
-                        }
-                        // MAPARRAY MODE: Use direct mutation instead of immutable array replacement
-                        // When mapArray is active, creating new arrays breaks proxy identity tracking
-                        // and causes stale value issues. Instead, directly mutate the item property.
-                        else if (listElement._mapArrayInitialized)
-                        {
-                            // Get value based on input type
-                            const value = this._getInputValue(e.target);
-                            if (value === undefined) {
-                                // Unchecked radio - skip
-                                return;
-                            }
-
-                            // Direct mutation: update the item property through the reactive proxy
-                            // CRITICAL: Use listItem._itemData to get the SAME proxy that the effect is tracking
-                            // instance.state[listPath][itemIndex] may return a different proxy or none at all
-                            const item = listItem._itemData || instance.state[listPath]?.[itemIndex];
-                            if (item) {
-                                this._applyMapArrayMutation(item, propertyPath, value);
-                            }
-
-                            // Mark event as handled
-                            e._handledByDirectUpdate = true;
-                            e.preventDefault();
-                            return;
-                        }
-                        else
-                        {
-                        // CONTEXT MODE: Use immutable array replacement for proper context updates
-                        // Start a batch update
-                        const batch = this.startBatch();
-
-                        try
-                        {
-                            // Get value based on input type
-                            const value = this._getInputValue(e.target);
-                            if (value === undefined) {
-                                // Unchecked radio - skip
-                                batch.cancel();
-                                return;
-                            }
-
-                            // Get the current list data - create new array for immutability
-                            const listData = [...instance.state[listPath]];
-
-                            // Create a new version of the item with updated property
-                            const updatedItem = {
-                                ...listData[itemIndex],
-                            };
-
-                            pathResolver.set(updatedItem, propertyPath, value);
-
-                            // Update the list item
-                            listData[itemIndex] = updatedItem;
-
-                            // Update component state
-                            instance.state[listPath] = listData;
-
-                            // Also update context if available
-                            if (instance._listContexts && instance._listContexts.has(listPath))
-                            {
-                                const context = instance._listContexts.get(listPath);
-                                context.updateData(listData);
-                            }
-
-                            batch.apply();
-
-                            // Mark event as handled
-                            e._handledByDirectUpdate = true;
-
-                            // Prevent default to avoid double-processing
-                            e.preventDefault();
-                            return;
-                        } catch (error)
-                        {
-                            if (__DEV__) console.error("Error in direct list item update:", error);
-                            batch.cancel();
-                        }
-                        } // End of else block for context mode direct list update
-                    }
-                }
-            }
-        }
-
-        // Find component using minimal DOM traversal
-        const componentElement = this._getComponentElement(e.target);
-        if (!componentElement) return;
-
-        const componentId = componentElement.dataset.componentId;
-        const instance = this.componentInstances.get(componentId);
-        if (!instance) return;
-
-        // For regular inputs, proceed with immediate update BUT ONLY if the
-        // event wasn't already handled by the direct list-item update path.
-        if (!e._handledByDirectUpdate)
-        {
-            this._syncInputToState(e.target, instance);
-        }
+        this._writeModel(e.target, this._getAttr(e.target, 'model'), currentValue, this._modelOwner(e.target));
     },
     /**
-     * Submit-time sync for a form rendered through a slot: its data-model
-     * paths are relative to the slot's data (data-with), so the values go
-     * there, as the slot's own live input handlers write them.
+     * The component a control writes to. The record names the one that bound
+     * the control, which the DOM cannot for one that has been moved (a
+     * portal, a dialog library) or for a component's own root; a slot's
+     * control has the slot. A control with neither (a list row's, one added
+     * after init) belongs to the component around it. That one may not have
+     * registered yet, which leaves the row, if there is one.
      * @private
      */
-    _syncSlotFormToData(formElement, instance, slotContext)
+    _modelOwner(control)
     {
-        const dataValue = instance.stateManager.getValue(slotContext.dataWithPath);
-        if (!dataValue || typeof dataValue !== 'object') return;
-        const inputElements = formElement.querySelectorAll('input, select, textarea');
-        for (let i = 0; i < inputElements.length; i++)
-        {
-            const modelPath = this._getAttr(inputElements[i], 'model');
-            if (!modelPath) continue;
-            const value = this._getInputValue(inputElements[i]);
-            if (value === undefined) continue; // Skip unchecked radios
-            this._setSlotValue(modelPath, value, dataValue, instance, slotContext);
-        }
-    },
-    // Form submission handling for list items
-    _syncFormToState(formElement, instance)
-    {
-        if (!formElement || !instance) return;
-
-        // Get all input, select, and textarea elements
-        const inputElements = formElement.querySelectorAll('input, select, textarea');
-
-        // Process all inputs and handle list items properly
-        inputElements.forEach(input =>
-        {
-            // Only process elements with data-model attribute
-            const modelPath = this._getAttr(input, 'model');
-            if (!modelPath) return;
-
-            // Determine the context of this input using DOM structure
-            const listItem = __FEATURE_LISTS__ ? this._findListItemAncestor(input) : null;
-            if (listItem)
-            {
-                // This is an input within a list item
-                const listElement = this._findRowList(listItem);
-                if (listElement)
-                {
-                    const listPath = this._getAttr(listElement, 'list');
-                    const itemIndex = listItem._listIndex;
-
-                    // Get value based on input type
-                    const value = this._getInputValue(input);
-                    if (value === undefined) return; // Skip unchecked radios
-
-                    // List row model write-back: mutate the reactive item proxy
-                    // directly (the same proxy the render effect tracks), so the
-                    // set propagates through the graph. state[listPath][index]
-                    // only exists for a top-level list held in component state;
-                    // for a nested row it found nothing, or a top-level list of
-                    // the same name, and for a store or computed list nothing.
-                    // The row's own record first, as the live input path does
-                    // (_updateModelValue): a write to one input can move the
-                    // row within a sorted or filtered list, and the next input
-                    // must still land on the same item.
-                    let item = listItem._itemData;
-                    if (!item) {
-                        const rowList = this._resolveRowListArray(listElement, listPath, instance);
-                        item = rowList && rowList[itemIndex];
-                    }
-                    if (item) {
-                        this._applyMapArrayMutation(item, modelPath, value);
-                    }
-                    return; // Skip standard handling
-                }
-            }
-
-            // If not in list context, use standard handling
-            const value = this._getInputValue(input);
-            if (value === undefined) return; // Skip unchecked radios
-
-            // Check if this is a store path (e.g., "checkout.firstName")
-            const modelTarget = this._resolveModelTarget(modelPath, instance.state);
-            if (modelTarget && modelTarget.isStore) {
-                pathResolver.set(modelTarget.target, modelTarget.path, value);
-            } else {
-                pathResolver.set(instance.state, modelPath, value);
-            }
-        });
-
-        return true;
+        if (control._wfModel) return control._wfModel.componentInstance;
+        const slot = slotOfControl.get(control);
+        if (slot) return slot.instance;
+        const host = this._getComponentElement(control);
+        return host && this.componentInstances.get(host.dataset.componentId);
     },
     /**
-     * Synchronizes a single input element's value to component state
-     * @param {HTMLElement} input - The input element
-     * @param {Object} instance - The component instance
+     * Write every control of a submitted form, for one that no event has
+     * reported yet (browser autofill, a value set from code), where typing
+     * in it would: one in a child component is the child's.
+     * @private
      */
-    _syncInputToState(input, instance)
+    _syncForm(formElement)
     {
-        const modelPath = this._getAttr(input, 'model');
-        if (!modelPath) return;
-
-        // Get appropriate value based on input type
-        const value = this._getInputValue(input);
-        if (value === undefined) return; // Skip unchecked radio buttons
-
-        // Check if input is within a list item
-        const listItem = __FEATURE_LISTS__ ? this._findListItemAncestor(input) : null;
-        if (listItem)
+        for (const input of formElement.querySelectorAll('input, select, textarea'))
         {
-            const listElement = this._findRowList(listItem);
-            if (listElement)
-            {
-                // The item the row renders (every row carries it, as
-                // _updateModelValue reads it). A list in a row can read a
-                // store or the component (data-list="$store.items",
-                // "settings.options"), so the source is never a path built
-                // through the outer row.
-                const item = listItem._itemData;
-                if (item) {
-                    this._applyMapArrayMutation(item, modelPath, value);
-                }
-                return;
-            }
-        }
-
-        // Update state with the new value (non-list context)
-        // Check if this is a store path (e.g., "checkout.firstName")
-        const modelTarget = this._resolveModelTarget(modelPath, instance.state);
-        if (modelTarget && modelTarget.isStore) {
-            // Route to store state
-            pathResolver.set(modelTarget.target, modelTarget.path, value);
-        } else {
-            // Route to component state
-            pathResolver.set(instance.state, modelPath, value);
+            const path = this._getAttr(input, 'model');
+            const value = path ? this._getInputValue(input) : undefined;
+            // No model, or an unchecked radio
+            if (value !== undefined) this._writeModel(input, path, value, this._modelOwner(input));
         }
     },
-    /**
-     * Sets a property on an object using a dot-notation path
-     * @param {Object} obj - The object to modify
-     * @param {string} path - The property path (e.g., 'user.address.city')
-     * @param {any} value - The value to set
-     * @returns {boolean} - Whether the operation was successful
-     */
     // #region FEATURE_VALIDATION
-    /**
-     * Enhanced form validation support (optional enhancement)
-     * This can be added if validation is desired as part of the form handling system
-     */
     /**
      * Parse a component's rules: block into evaluable form, once per
      * instance. Rule name is the user-facing message unless message:
@@ -810,179 +478,145 @@ export const FormHandlingMethods = {
             const isObj = spec && typeof spec === 'object';
             const message = (isObj && spec.message) || name;
             const check = (typeof spec === 'string') ? spec : (isObj ? spec.check : null);
+            // A check: or a when: in either form, as { vars, fn }: vars are the
+            // names an expression reads, null for a function. Returns null,
+            // with a warning, for one that cannot be used.
             const refuse = (why) => {
-                if (typeof __DEV__ !== 'undefined' && __DEV__) wfError(WF_ERRORS.RULE_CONFIG, { warn: true, context: `rule "${name}" in component "${instance.name}": ${why}` });
+                wfError(WF_ERRORS.RULE_CONFIG, { warn: true, context: `rule "${name}" in component "${instance.name}": ${why}` });
+                return null;
             };
-            const compile = (expr) => {
+            const compile = (source, notEither) => {
+                if (typeof source === 'function') return { vars: null, fn: source };
+                if (typeof source !== 'string') return __DEV__ ? refuse(notEither) : null;
                 let ast;
-                try { ast = parseExpression(expr); } catch (e) { refuse(`parse error (${e.message})`); return null; }
-                const ids = [...extractIdentifiers(ast, new Set())];
-                const unknown = ids.filter(v => !known.has(v));
-                if (unknown.length) { refuse(`unknown variable${unknown.length > 1 ? 's' : ''} "${unknown.join('", "')}"`); return null; }
-                const fn = getCSPSafeEvaluatorWithArgs(expr, ids, _ruleAstCache, 'rule');
-                if (!fn) { refuse('expression not evaluable'); return null; }
-                return { vars: ids, fn };
+                try { ast = parseExpression(source); } catch (e) { return __DEV__ ? refuse(`parse error (${e.message})`) : null; }
+                const vars = [...extractIdentifiers(ast, new Set())];
+                const unknown = vars.filter(v => !known.has(v));
+                if (unknown.length) return __DEV__ ? refuse(`unknown variable${unknown.length > 1 ? 's' : ''} "${unknown.join('", "')}"`) : null;
+                const fn = getCSPSafeEvaluatorWithArgs(source, vars, _ruleAstCache, 'rule');
+                if (!fn) return __DEV__ ? refuse('expression not evaluable') : null;
+                return { vars, fn };
             };
-            let checkC = null, fnCheck = null;
-            if (typeof check === 'function') fnCheck = check;
-            else if (typeof check === 'string') { checkC = compile(check); if (!checkC) continue; }
-            else { refuse('no check expression or function'); continue; }
-            // when: accepts the same two forms as check: (string or function),
-            // since a gate is a boolean fact about state exactly like a check.
-            let whenC = null, fnWhen = null;
+            const checkPart = compile(check, __DEV__ && 'no check expression or function');
+            if (!checkPart) continue;
+            let whenPart = null;
             if (isObj && spec.when !== undefined)
             {
-                if (typeof spec.when === 'function') fnWhen = spec.when;
-                else if (typeof spec.when === 'string') { whenC = compile(spec.when); if (!whenC) continue; }
-                else { refuse('when: must be a string or function'); continue; }
+                whenPart = compile(spec.when, __DEV__ && 'when: must be a string or function');
+                if (!whenPart) continue;
             }
             const fields = (isObj && Array.isArray(spec.fields))
                 ? spec.fields
-                : (checkC ? checkC.vars.filter(v => stateKeys.includes(v)) : []);
-            out.push({ name, message, fnCheck, checkC, fnWhen, whenC, fields, evalWarned: false });
+                : (checkPart.vars || []).filter(v => stateKeys.includes(v));
+            out.push({ name, message, check: checkPart, when: whenPart, fields });
         }
         instance._parsedRules = out.length ? out : null;
         return instance._parsedRules;
     },
 
     /**
-     * The return value of a function check: or when: IS the verdict, and
-     * three returns are never a real one: a promise (always truthy, so an
-     * async function would report success no matter what it resolves to),
-     * undefined (always falsy, usually a missing return), and a string
-     * (truthy even when it reads like a failure message). Shared by both
-     * surfaces since the failure modes are identical regardless of which
-     * boolean the function is deciding.
-     * @returns {string|null} the bad-verdict reason, or null when valid
+     * Whether a rule holds: true, false, or null when it cannot be told and
+     * the rule is skipped for this pass. A rule whose when: is off holds.
+     *
+     * What a function check: or when: returns IS the verdict, and three
+     * returns are never a real one: a promise (always truthy, so an async
+     * function would report success whatever it resolves to), undefined
+     * (usually a missing return), and a string (truthy even when it reads
+     * like a failure message).
+     * @returns {boolean|null}
      * @private
      */
-    _badFnVerdict(verdict)
+    _ruleHolds(rule, instance)
     {
-        return (verdict && typeof verdict.then === 'function') ? 'a promise (async checks are not supported; rules run synchronously)'
-            : (verdict === undefined) ? 'undefined (did you forget to return?)'
-            : (typeof verdict === 'string') ? `the string ${JSON.stringify(verdict)} (a rule returns true when it HOLDS; put the wording in the rule name or message:)`
-            : null;
+        const ctx = instance.context;
+        try
+        {
+            for (const part of [rule.when, rule.check])
+            {
+                if (!part) continue;
+                const verdict = part.vars ? part.fn(...part.vars.map(v => ctx[v])) : part.fn.call(ctx);
+                if (!part.vars && (verdict === undefined || typeof verdict === 'string' || (verdict && typeof verdict.then === 'function')))
+                {
+                    if (__DEV__ && !rule.verdictWarned)
+                    {
+                        rule.verdictWarned = true;
+                        const what = verdict === undefined ? 'undefined (did you forget to return?)'
+                            : typeof verdict === 'string' ? `the string ${JSON.stringify(verdict)} (a rule returns true when it HOLDS; put the wording in the rule name or message:)`
+                            : 'a promise (async checks are not supported; rules run synchronously)';
+                        wfError(WF_ERRORS.RULE_VERDICT_INVALID, { warn: true, context: `rule "${rule.name}" in component "${instance.name}"${part === rule.when ? ': when:' : ''} returned ${what}` });
+                    }
+                    return null;
+                }
+                if (part === rule.check) return !!verdict;
+                if (!verdict) return true;
+            }
+        } catch (e)
+        {
+            if (__DEV__ && !rule.evalWarned)
+            {
+                rule.evalWarned = true;
+                wfError(WF_ERRORS.RULE_EVAL_ERROR, { warn: true, context: `rule "${rule.name}" in component "${instance.name}" threw (${e.message}); skipped for this pass` });
+            }
+        }
+        return null;
+    },
+
+    /**
+     * Show a message in a form's data-error-for element for a field or a
+     * rule, or clear and hide it.
+     * @param {string|null} message
+     * @private
+     */
+    _showFormError(formElement, name, message)
+    {
+        const el = formElement.querySelector(this._attrSelector('error-for', CSS.escape(name)));
+        if (!el || el.textContent === (message || '')) return;
+        el.textContent = message || '';
+        el.style.display = message ? '' : 'none';
     },
 
     /**
      * Evaluate a component's cross-field rules against current state and
      * apply the standard status plumbing: .invalid on the fields' inputs,
      * data-error-for elements (per field and per rule name), entries in
-     * validationErrors when a collector is given. A rule whose when: gate
-     * is off passes; a throwing function check is skipped for the pass
-     * (WF-229, once per rule).
+     * validationErrors. A rule that cannot be told (_ruleHolds) is skipped
+     * and leaves the page as it is.
+     * @param {Object} [shown] - While the user types: the errors on the page.
+     *     A failing rule that is not among them counts, and shows nothing.
      * @returns {boolean} True when any rule failed
      * @private
      */
-    _applyComponentRules(formElement, instance, validationErrors, elementsToUpdate)
+    _applyComponentRules(formElement, instance, validationErrors, shown)
     {
-        const rules = this._parseComponentRules(instance);
-        if (!rules) return false;
-        const ctx = instance.context;
         let anyFailed = false;
-        for (const rule of rules)
+        for (const rule of this._parseComponentRules(instance) || [])
         {
-            let inForce = true;
-            let holds = true;
-            try
-            {
-                if (rule.fnWhen)
-                {
-                    const verdict = rule.fnWhen.call(ctx);
-                    const badVerdict = this._badFnVerdict(verdict);
-                    if (badVerdict)
-                    {
-                        if (typeof __DEV__ !== 'undefined' && __DEV__ && !rule.verdictWarned)
-                        {
-                            rule.verdictWarned = true;
-                            wfError(WF_ERRORS.RULE_VERDICT_INVALID, { warn: true, context: `rule "${rule.name}" in component "${instance.name}": when: returned ${badVerdict}` });
-                        }
-                        continue;
-                    }
-                    inForce = !!verdict;
-                }
-                else if (rule.whenC) inForce = !!rule.whenC.fn(...rule.whenC.vars.map(v => ctx[v]));
-                if (inForce)
-                {
-                    if (rule.fnCheck)
-                    {
-                        const verdict = rule.fnCheck.call(ctx);
-                        const badVerdict = this._badFnVerdict(verdict);
-                        if (badVerdict)
-                        {
-                            if (typeof __DEV__ !== 'undefined' && __DEV__ && !rule.verdictWarned)
-                            {
-                                rule.verdictWarned = true;
-                                wfError(WF_ERRORS.RULE_VERDICT_INVALID, { warn: true, context: `rule "${rule.name}" in component "${instance.name}" returned ${badVerdict}` });
-                            }
-                            continue;
-                        }
-                        holds = !!verdict;
-                    } else {
-                        holds = !!rule.checkC.fn(...rule.checkC.vars.map(v => ctx[v]));
-                    }
-                }
-            } catch (e)
-            {
-                if (typeof __DEV__ !== 'undefined' && __DEV__ && !rule.evalWarned)
-                {
-                    rule.evalWarned = true;
-                    wfError(WF_ERRORS.RULE_EVAL_ERROR, { warn: true, context: `rule "${rule.name}" in component "${instance.name}" threw (${e.message}); skipped for this pass` });
-                }
-                continue;
-            }
-            const ruleErrorEl = formElement.querySelector(this._attrSelector('error-for', CSS.escape(rule.name)));
-            if (inForce && !holds)
+            const holds = this._ruleHolds(rule, instance);
+            if (holds === null) continue;
+            if (!holds)
             {
                 anyFailed = true;
-                if (validationErrors) validationErrors[rule.name] = rule.message;
-                if (ruleErrorEl && ruleErrorEl.textContent !== rule.message)
-                {
-                    ruleErrorEl.textContent = rule.message;
-                    ruleErrorEl.style.display = '';
-                    if (elementsToUpdate) elementsToUpdate.push(ruleErrorEl);
-                }
-                for (const field of rule.fields)
-                {
-                    if (validationErrors) validationErrors[field] = rule.message;
-                    const input = formElement.querySelector(this._attrSelector('model', CSS.escape(field)));
-                    if (input && this._markInput(input, true) && elementsToUpdate) elementsToUpdate.push(input);
-                    const fieldErrorEl = formElement.querySelector(this._attrSelector('error-for', CSS.escape(field)));
-                    if (fieldErrorEl && fieldErrorEl.textContent !== rule.message)
-                    {
-                        fieldErrorEl.textContent = rule.message;
-                        fieldErrorEl.style.display = '';
-                        if (elementsToUpdate) elementsToUpdate.push(fieldErrorEl);
-                    }
-                }
-            } else
+                if (shown && !(rule.name in shown)) continue;
+                validationErrors[rule.name] = rule.message;
+            }
+            this._showFormError(formElement, rule.name, holds ? null : rule.message);
+            for (const field of rule.fields)
             {
-                // The per-input pass owns field-level clearing; the rule-name
-                // element is this pass's own and clears here.
-                if (ruleErrorEl && ruleErrorEl.textContent)
+                const input = formElement.querySelector(this._attrSelector('model', CSS.escape(field)));
+                if (!holds)
                 {
-                    ruleErrorEl.textContent = '';
-                    ruleErrorEl.style.display = 'none';
-                    if (elementsToUpdate) elementsToUpdate.push(ruleErrorEl);
+                    validationErrors[field] = rule.message;
+                    if (input) this._markInput(input, true);
+                    this._showFormError(formElement, field, rule.message);
                 }
                 // A rule that just started passing must also release inputs
                 // and field messages the per-input pass did not touch on this
                 // run (blur path touches only the blurred input). A field
                 // another rule has just failed keeps its mark.
-                for (const field of rule.fields)
+                else if (input && input.classList.contains('invalid') && !(field in validationErrors) && !this._validateInput(input))
                 {
-                    const input = formElement.querySelector(this._attrSelector('model', CSS.escape(field)));
-                    if (input && input.classList.contains('invalid') && !(validationErrors && field in validationErrors) && !this._validateInput(input))
-                    {
-                        this._markInput(input, false);
-                        const fieldErrorEl = formElement.querySelector(this._attrSelector('error-for', CSS.escape(field)));
-                        if (fieldErrorEl && fieldErrorEl.textContent)
-                        {
-                            fieldErrorEl.textContent = '';
-                            fieldErrorEl.style.display = 'none';
-                        }
-                        if (elementsToUpdate) elementsToUpdate.push(input);
-                    }
+                    this._markInput(input, false);
+                    this._showFormError(formElement, field, null);
                 }
             }
         }
@@ -999,13 +633,11 @@ export const FormHandlingMethods = {
      * a radio. A custom element describes itself to assistive technology.
      * @param {HTMLElement} input
      * @param {boolean} invalid
-     * @returns {boolean} True when the class changed
      * @private
      */
     _markInput(input, invalid)
     {
-        const changed = input.classList.contains('invalid') !== invalid;
-        if (changed) input.classList.toggle('invalid', invalid);
+        input.classList.toggle('invalid', invalid);
 
         const el = input.type === 'radio' ? input.closest('[role="radiogroup"]')
             : input.tagName.includes('-') ? null : input;
@@ -1020,7 +652,6 @@ export const FormHandlingMethods = {
                 ariaInvalidSet.add(el);
             }
         }
-        return changed;
     },
 
     /**
@@ -1036,70 +667,28 @@ export const FormHandlingMethods = {
      */
     _validateForm(formElement, instance, onInvalid)
     {
-        if (!formElement || !instance) return true;
-
-        // Check if validation is enabled for this form
-        if (!this._hasAttr(formElement, 'validate-on')) return true;
-
-        // Track validation errors
         let hasErrors = false;
         const validationErrors = {};
-
-        const elementsToUpdate = [];
-
-        // Process all form inputs with data-model
         const inputElements = formElement.querySelectorAll(this._attrSelector('model'));
 
         inputElements.forEach(input =>
         {
             const modelPath = this._getAttr(input, 'model');
             const error = this._validateInput(input);
-
             if (error)
             {
                 hasErrors = true;
                 validationErrors[modelPath] = error;
-
-                if (this._markInput(input, true)) elementsToUpdate.push(input);
-
-                // Update error message element if it exists
-                const errorElement = formElement.querySelector(this._attrSelector('error-for', CSS.escape(modelPath)));
-                if (errorElement)
-                {
-                    if (errorElement.textContent !== error)
-                    {
-                        errorElement.textContent = error;
-                        errorElement.style.display = '';
-                        elementsToUpdate.push(errorElement);
-                    }
-                }
-            } else
-            {
-                if (this._markInput(input, false)) elementsToUpdate.push(input);
-
-                // Clear error message
-                const errorElement = formElement.querySelector(this._attrSelector('error-for', CSS.escape(modelPath)));
-                if (errorElement && errorElement.textContent)
-                {
-                    errorElement.textContent = '';
-                    errorElement.style.display = 'none';
-                    elementsToUpdate.push(errorElement);
-                }
             }
+            this._markInput(input, !!error);
+            this._showFormError(formElement, modelPath, error);
         });
 
         // Cross-field rules: declared facts about form state, checked on the
         // same pass and folded into the same status plumbing.
-        if (this._applyComponentRules(formElement, instance, validationErrors, elementsToUpdate))
-        {
-            hasErrors = true;
-        }
+        if (this._applyComponentRules(formElement, instance, validationErrors)) hasErrors = true;
 
-        // Schedule a render if state changed (form validity or error messages)
-        if (this._storeFormValidity(instance, !hasErrors, validationErrors) && elementsToUpdate.length > 0)
-        {
-            this._scheduleRender();
-        }
+        this._storeFormValidity(instance, !hasErrors, validationErrors);
 
         if (hasErrors)
         {
@@ -1107,36 +696,83 @@ export const FormHandlingMethods = {
             // form would run again at the next failed submit.
             const listenerOptions = { capture: true, once: true };
             formElement.addEventListener('submit-invalid', onInvalid, listenerOptions);
-            formElement.dispatchEvent(new CustomEvent('submit-invalid', {
+            const fields = Array.from(inputElements).filter(input => input.classList.contains('invalid'));
+            const event = new CustomEvent('submit-invalid', {
                 bubbles: true,
                 cancelable: true,
-                detail: {
-                    errors: { ...validationErrors },
-                    fields: Array.from(inputElements).filter(input => input.classList.contains('invalid'))
-                }
-            }));
+                detail: { errors: { ...validationErrors }, fields }
+            });
+            const root = formElement.getRootNode();
+            const focused = root.activeElement;
+            formElement.dispatchEvent(event);
             formElement.removeEventListener('submit-invalid', onInvalid, listenerOptions);
+
+            // A task of its own, after the updates the handlers' writes
+            // queued: a section a handler opens is open by then, and focus
+            // the app moved, in the handler or just after, has moved.
+            if (this.options.focusInvalid)
+            {
+                setTimeout(() =>
+                {
+                    // A submit button that a binding disabled or hid has
+                    // lost its focus; the app did not move it.
+                    const lost = focused && (focused.matches(':disabled') || !focused.getClientRects().length);
+                    const now = root.activeElement;
+                    if (!event.defaultPrevented && (now === focused || (lost && (!now || now === document.body))))
+                    {
+                        this._goToInvalidField(fields, focused);
+                    }
+                });
+            }
         }
 
         return !hasErrors;
     },
+
+    /**
+     * Bring the user to the first failing field they can reach, by moving
+     * focus to it. Where touch is the main input that would open the
+     * on-screen keyboard over the page, so there focus moves only when the
+     * form was submitted from a text field, whose keyboard is open already.
+     * Otherwise the field is scrolled to the middle of the screen.
+     * @param {Array<HTMLElement>} fields - The failing inputs, in page order
+     * @param {Element|null} focused - The element that has focus
+     * @private
+     */
+    _goToInvalidField(fields, focused)
+    {
+        // :read-write matches text fields; not buttons, checkboxes or selects
+        if (matchMedia('(pointer: coarse)').matches && !(focused && focused.matches(':read-write')))
+        {
+            const field = fields.find(input => input.isConnected &&
+                (!input.checkVisibility || input.checkVisibility({ checkVisibilityCSS: true })));
+            if (field) field.scrollIntoView({ block: 'center' });
+        } else
+        {
+            // focus() does nothing on a field that is hidden or disabled
+            fields.find(input =>
+            {
+                input.focus();
+                return input.getRootNode().activeElement === input;
+            });
+        }
+    },
+
     /**
      * Write a validation pass's result to the component's state, when it
      * differs from what the state holds.
      * @param {Object} instance - The component instance
      * @param {boolean} valid - Whole-form validity
      * @param {Object} validationErrors - { [modelPath or rule name]: message }
-     * @returns {boolean} True when either value was written
      * @private
      */
     _storeFormValidity(instance, valid, validationErrors)
     {
         const state = instance.state;
         if (!state || (state.formValid === valid &&
-            JSON.stringify(state.validationErrors || {}) === JSON.stringify(validationErrors))) return false;
+            JSON.stringify(state.validationErrors || {}) === JSON.stringify(validationErrors))) return;
         state.formValid = valid;
         state.validationErrors = validationErrors;
-        return true;
     },
     /**
      * Validate a single input element
@@ -1230,11 +866,15 @@ export const FormHandlingMethods = {
     },
 
     /**
-     * Handle blur/change validation for forms with data-validate-on.
+     * Handle blur/change/input validation for forms with data-validate-on.
      * On focusout: validates only if "blur" is in the trigger list.
      * On change: always validates; selects, checkboxes, and radios are
      * deliberate, complete actions that should clear errors immediately.
-     * @param {Event} e - The focusout or change event
+     * On input: validates a field that is marked, or any field while a rule's
+     * message is on the page. Messages clear or change then, and none appears.
+     * A message that cleared only as the field lost focus would move the
+     * submit button while the mouse is pressed on it, and lose the click.
+     * @param {Event} e - The focusout, change or input event
      * @private
      */
     _handleValidationBlur(e) {
@@ -1248,39 +888,53 @@ export const FormHandlingMethods = {
 
         // Change events always validate (selects, checkboxes, radios are complete actions).
         // Focusout events only validate when "blur" is in the trigger list.
-        if (e.type !== 'change') {
-            const triggers = this._getValidationTriggers(form);
-            if (!triggers.has('blur')) return;
-        }
-
-        const modelSelector = this._attrSelector('model', CSS.escape(modelPath));
-        const error = this._validateInput(input);
-
-        // Radios share one value: choosing one settles the whole group. A
-        // group is the radios of one name, as it is to the browser: the same
-        // model path is a different question in each list row and component.
-        form.querySelectorAll(modelSelector).forEach(el =>
-        {
-            if (el === input || (input.type === 'radio' && input.name && el.name === input.name)) this._markInput(el, !!error);
-        });
-
-        const errorEl = form.querySelector(this._attrSelector('error-for', CSS.escape(modelPath)));
-        if (errorEl) {
-            errorEl.textContent = error || '';
-            errorEl.style.display = error ? '' : 'none';
-        }
+        const typing = e.type === 'input';
+        const marked = input.classList.contains('invalid');
+        if (e.type === 'focusout' && !this._getValidationTriggers(form).has('blur')) return;
 
         // The form's component, found as a submit finds it: a portaled form,
         // or one other code moved, is not inside it.
         const owner = this._submitOwner(form);
         const instance = owner && this.componentInstances.get(owner.id);
+        const listed = (instance && instance.state && instance.state.validationErrors) || {};
+
+        if (typing) {
+            // These write state on change, which validates them.
+            const mods = input._wfModel?.modelModifiers;
+            if (input.type === 'checkbox' || input.type === 'radio' || input.tagName.includes('-') ||
+                (mods ? mods.lazy : this._hasAttr(input, 'model-lazy'))) return;
+            if (!marked &&
+                !(instance && (this._parseComponentRules(instance) || []).some(rule => rule.name in listed))) return;
+        }
+
+        const error = typing && !marked ? null : this._validateInput(input);
+
+        const show = () =>
+        {
+            // Radios share one value: choosing one settles the whole group. A
+            // group is the radios of one name, as it is to the browser: the same
+            // model path is a different question in each list row and component.
+            form.querySelectorAll(this._attrSelector('model', CSS.escape(modelPath))).forEach(el =>
+            {
+                if (el === input || (input.type === 'radio' && input.name && el.name === input.name)) this._markInput(el, !!error);
+            });
+
+            const errorEl = form.querySelector(this._attrSelector('error-for', CSS.escape(modelPath)));
+            // A screen reader can read a message out again when the same text is written.
+            if (errorEl && !(typing && errorEl.textContent === (error || ''))) {
+                errorEl.textContent = error || '';
+                errorEl.style.display = error ? '' : 'none';
+            }
+        };
+        // While the user types, a field that is good now may still be in a
+        // failing rule: its message waits for the rules, below.
+        if (error || !typing || !instance) show();
         if (!instance) return;
 
         // formValid is the validity of the whole form, read from every input
         // without marking one the user has not reached. validationErrors
-        // lists the failing fields that are marked: the one just left and
+        // lists the failing fields that are marked: the one just checked and
         // the ones already listed.
-        const listed = (instance.state && instance.state.validationErrors) || {};
         const validationErrors = {};
         let valid = true;
         form.querySelectorAll(this._attrSelector('model')).forEach((el) => {
@@ -1288,13 +942,14 @@ export const FormHandlingMethods = {
             if (!message) return;
             valid = false;
             const path = this._getAttr(el, 'model');
-            if (el === input || path in listed) validationErrors[path] = message;
+            if ((el === input && error) || path in listed) validationErrors[path] = message;
         });
 
-        // Cross-field rules: live status on blur/change. data-model has
-        // already synced this input to state on the input event, so rules
-        // read current values.
-        if (this._applyComponentRules(form, instance, validationErrors, null)) valid = false;
+        // Cross-field rules: live status. data-model has already synced this
+        // input to state on the input event, so rules read current values.
+        const before = validationErrors[modelPath];
+        if (this._applyComponentRules(form, instance, validationErrors, typing && listed)) valid = false;
+        if (typing && marked && !error && validationErrors[modelPath] === before) show();
         this._storeFormValidity(instance, valid, validationErrors);
     },
 

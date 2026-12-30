@@ -63,12 +63,6 @@
  * - data-type attributes: "number", "boolean", "json" for type coercion
  * - data-list elements: Child items → array state
  *
- * PROTECTION HOOKS:
- * ────────────────
- * Content protection hook prevents framework from clearing server content:
- * - Blocks empty/undefined values during PROTECTED phase
- * - Protects SSR-adopted list items until framework re-renders
- *
  * ═══════════════════════════════════════════════════════════════════════════════════════
  * USAGE EXAMPLES
  * ═══════════════════════════════════════════════════════════════════════════════════════
@@ -137,10 +131,8 @@ export const SSRPhase = {
  * Element Properties (set on DOM elements):
  * - _ssrPhase     : Current SSRPhase value (UNINITIALIZED → COMPLETE)
  * - _ssrAdopted   : Boolean flag indicating element was SSR-processed
- * - _ssrAllowActions : Boolean to enable action binding during protection
  * - _initialRenderDone : Prevents framework from re-clearing SSR lists
  * - _lastDataFingerprint : For detecting state changes in activated lists
- * - _previousData : Enables fast removal optimizations for lists
  *
  * Manager Properties:
  * - protectedElements : Set<Element> - All SSR elements being protected
@@ -154,18 +146,17 @@ export const SSRPhase = {
  * Framework calls SSRManager at these points:
  * 1. Component scanning  → prepareElement() - Protect SSR element
  * 2. Definition setup    → enhanceDefinition() - Parse the page, merge with declared state
- * 3. Init complete       → completeIntegration() - Setup event handlers
- * 4. Framework ready     → activateAllComponents() - Full activation
+ * 3. Framework ready     → activateAllComponents() - Full activation
  *
- * SSRManager checks framework at these points:
+ * SSRManager checks framework at this point:
  * 1. List clearing       → _initialRenderDone flag prevents re-clearing SSR lists
- * 2. Content updates     → Content protection hook - Block empty values
  *
  * @class SSRManager
  */
 
-import { ssrAdoptedElements, ssrAllowActionsElements, boundActionsCache } from '../core/DomMetadata.js';
+import { ssrAdoptedElements } from '../core/DomMetadata.js';
 import { pathResolver, mergeNested, isPlainObject, wfError, WF_ERRORS } from '../core/wfUtils.js';
+import { nameRow, rowPath } from '../core/ExpressionEvaluator.js';
 
 // A plain path to state: names and indexes joined by dots, after a bracket
 // index is turned into a dot (items[0].name is items.0.name). A name is a
@@ -207,8 +198,6 @@ export class SSRManager {
 
         // Configuration
         this.config = {
-            preserveComments: false,
-            strictMode: false,
             logLevel: 'warn',
             enabled: true
         };
@@ -219,9 +208,6 @@ export class SSRManager {
             listsProtected: 0,
             componentsProcessed: 0
         };
-
-        // Register hook to protect binding content during SSR initialization
-        this._registerContentProtectionHook();
 
         // A browser that restores form fields when the user comes back to a
         // page writes them with no input event (Chromium after the load
@@ -267,40 +253,6 @@ export class SSRManager {
     isActivated(element) {
         if (!element) return false;
         return element._ssrPhase === SSRPhase.ACTIVATED || element._ssrPhase === SSRPhase.COMPLETE;
-    }
-
-    /**
-     * Register a hook to prevent CLEARING binding updates during SSR
-     * Blocks empty/undefined values that would clear server-rendered content
-     */
-    _registerContentProtectionHook() {
-        this.wildflower.addBeforeContentUpdateHook((element, newValue) => {
-            // Find the closest SSR component ancestor
-            const ssrComponent = element.closest(this._sel('ssr', 'true'));
-
-            // Protect during PROTECTED phase (before activation)
-            if (ssrComponent && ssrComponent._ssrPhase === SSRPhase.PROTECTED) {
-                // Block empty/undefined values that would clear server content
-                if (newValue === '' || newValue === undefined || newValue === null) {
-                    return true; // Prevent clearing update
-                }
-            }
-
-            // ALSO protect SSR-adopted list items even after activation
-            let listItem = element.parentElement;
-            while (listItem && listItem !== ssrComponent) {
-                if (ssrAdoptedElements.has(listItem)) {
-                    // Block empty values that would clear SSR content
-                    if (newValue === '' || newValue === undefined || newValue === null) {
-                        return true; // Prevent clearing update
-                    }
-                    break;
-                }
-                listItem = listItem.parentElement;
-            }
-
-            return false; // Allow the update
-        });
     }
 
     /**
@@ -476,31 +428,12 @@ export class SSRManager {
         // binds by position keeps the declared rows and fields it does not show.
         const enhanced = {
             ...originalDefinition,
-            state: mergeNested({ ...originalDefinition.state }, parsedState, pageArrays),
-            _ssrPhase: this.getPhase(element),
-            _ssrElement: element
+            state: mergeNested({ ...originalDefinition.state }, parsedState, pageArrays)
         };
+        this.stats.componentsProcessed++;
         if (__DEV__) this._warnVisibility(element, enhanced.state, originalDefinition.computed || {});
 
         return enhanced;
-    }
-
-    /**
-     * Complete minimal integration for SSR component
-     */
-    completeIntegration(instance) {
-        // Check if this is an SSR component
-        if (!instance.definition._ssrPhase || instance.definition._ssrPhase === SSRPhase.UNINITIALIZED) {
-            return;
-        }
-
-        __DEV__ && this._log('Completing minimal SSR integration for:', instance.id);
-        this.stats.componentsProcessed++;
-
-        // Minimal integration - just ensure event handlers work
-        this._setupEventIntegration(instance);
-
-        __DEV__ && this._log('SSR integration completed for:', instance.id);
     }
 
     /**
@@ -557,28 +490,8 @@ export class SSRManager {
                 const componentElement = listEl.closest(this._sel('component'));
                 if (componentElement) {
                     const instance = this.wildflower.componentInstances.get(componentElement.dataset.componentId);
-                    let data = null;
-                    if (instance && instance.state && instance.state[listName]) {
-                        data = instance.state[listName];
-                    } else if (listName) {
-                        // Query-fed list: data-query transformed this element
-                        // to data-list="$name.rows"; the seed rows live in
-                        // the query's backing store, not component state.
-                        const dollar = /^\$([A-Za-z_][\w-]*)\.rows$/.exec(listName);
-                        if (dollar && this.wildflower.getStore) {
-                            const qs = this.wildflower.getStore(dollar[1]);
-                            if (qs && Array.isArray(qs.rows)) data = qs.rows;
-                        }
-                    }
-                    if (data) {
-                        // Calculate initial fingerprint for SSR data. _getDataFingerprint
-                        // is list-only (ssr-list.js) — absent when the list feature isn't
-                        // built in (e.g. SSR + data-query with no data-list on the page).
-                        if (this.wildflower._getDataFingerprint) {
-                            listEl._lastDataFingerprint = this.wildflower._getDataFingerprint(data);
-                        }
-                        // Set previous data to enable fast removal optimizations
-                        listEl._previousData = [...data];
+                    if (instance && listName) {
+                        this.wildflower._ssrNoteData(listEl, this.wildflower._resolveListSourceData(listName, instance));
                     }
                 }
 
@@ -627,101 +540,8 @@ export class SSRManager {
             }
         });
 
-        // CRITICAL: Add data-index attributes to SSR list items AFTER activation
-        // This prevents triggering reactivity during framework initialization
-        this._addDataIndexToSSRLists(elementsToActivate);
-
-        // CRITICAL: Re-bind action contexts now that data-index attributes exist
-        this._rebindSSRActionContexts(elementsToActivate);
-
         __DEV__ && this._log(`Activated ${activatedCount} SSR components - now have exact equivalence to dynamic components`);
         return activatedCount;
-    }
-
-    /**
-     * Add data-index attributes to SSR list items after activation
-     * This is done as a final step to avoid triggering reactivity during init
-     */
-    _addDataIndexToSSRLists(elements = this.protectedElements) {
-        elements.forEach(element => {
-            const listElements = element.querySelectorAll(this._sel('list'));
-
-            listElements.forEach(listEl => {
-                // Process lists that have been adopted
-                if (ssrAdoptedElements.has(listEl)) {
-                    this._rowsOf(listEl).forEach((itemEl, index) => {
-                        if (!itemEl.hasAttribute('data-index')) {
-                            itemEl.setAttribute('data-index', index.toString());
-                        }
-                    });
-                }
-            });
-        });
-    }
-
-    /**
-     * Clear action contexts for component before re-binding
-     */
-    _clearActionContextsForComponent(instance) {
-        const actionElements = instance.element.querySelectorAll(this._sel('action'));
-
-        actionElements.forEach(el => {
-            // Action records are element-local (el._actionContext), not registered.
-            if (el._actionContext) {
-                // CRITICAL: Remove event handlers before clearing the record
-                const actionName = this._attr(el, 'action');
-                const eventHandlersToRemove = [];
-
-                // Find matching event handlers in the framework's eventHandlers Map
-                // Key format: "action-{instanceId}-{methodName}-{eventType}-{timestamp}"
-                this.wildflower.eventHandlers.forEach((handler, key) => {
-                    if (key.includes(instance.id) && key.includes(actionName)) {
-                        // Extract event type from key (4th segment)
-                        const parts = key.split('-');
-                        const eventType = parts.length >= 4 ? parts[parts.length - 2] : 'click';
-                        eventHandlersToRemove.push({ key, handler, element: el, eventType });
-                    }
-                });
-
-                // Remove the event listeners and handler references
-                eventHandlersToRemove.forEach(({ key, handler, element, eventType }) => {
-                    const fn = typeof handler === 'function' ? handler : handler?.handler;
-                    if (fn) element.removeEventListener(eventType, fn);
-                    this.wildflower.eventHandlers.delete(key);
-                });
-
-                // CRITICAL: Clear bound actions so re-binding can add new handlers
-                const elBoundActions = boundActionsCache.get(el);
-                if (elBoundActions) {
-                    elBoundActions.clear();
-                }
-
-                // Drop the element-local action record so re-binding recreates it
-                el._actionContext = null;
-            }
-        });
-    }
-
-    /**
-     * Re-bind action contexts for SSR list items after data-index attributes are added
-     * This ensures list action contexts have proper index information
-     */
-    _rebindSSRActionContexts(elements = this.protectedElements) {
-        elements.forEach(element => {
-            // Find component instance for this element
-            const componentId = element.dataset.componentId;
-
-            if (componentId && this.wildflower.componentInstances) {
-                const instance = this.wildflower.componentInstances.get(componentId);
-                if (instance) {
-                    // CRITICAL: Clear existing action contexts before re-binding
-                    this._clearActionContextsForComponent(instance);
-
-                    // Re-bind component actions now that data-index attributes exist
-                    this.wildflower._bindComponentActions(instance);
-                }
-            }
-        });
     }
 
     /**
@@ -1273,6 +1093,7 @@ export class SSRManager {
             const rankOf = new Map();
             const lengths = [];
             const itemSeed = this._readSeedAttribute(itemEl);
+            let plain;
             const write = (path, bindEl) => {
                 const value = this._rankedValue(rankOf, path, bindEl);
                 if (value === undefined) return;
@@ -1284,7 +1105,15 @@ export class SSRManager {
                 const raw = this._attr(bindEl, 'bind') || this._attr(bindEl, 'model') || this._attr(bindEl, 'bind-html');
                 if (raw.startsWith('computed:')) return;
                 if (bindEl.closest(containers) !== listEl) return;
-                const path = this._statePath(raw);
+                // $item is the row itself, and $item.name its field.
+                const named = rowPath(nameRow(this.wildflower, raw));
+                if (named === '$this') {
+                    const value = this._rankedValue(rankOf, named, bindEl);
+                    if (value !== undefined) plain = value;
+                    return;
+                }
+                if (raw !== named && named === 'length') return;
+                const path = this._statePath(named);
                 if (path === null) return;
                 if (path.endsWith('.length')) lengths.push([path, bindEl]);
                 else write(path, bindEl);
@@ -1321,10 +1150,13 @@ export class SSRManager {
             // data-seed on the item root: unrendered item fields (ids, flags).
             // The row's control values are recorded even with no seed of its
             // own, for a root seed that gives this row.
+            rankOf.delete('$this');
             this._mergeSeed(itemState, itemSeed, rankOf);
             if (itemSeed) for (const name in itemSeed) seeded.add(name);
 
-            listItems.push(itemState);
+            // A row that shows $item is a plain value, unless its seed gives
+            // fields: any other name in it is the component's.
+            listItems.push(plain !== undefined && !itemSeed ? plain : itemState);
         });
 
         if (bound.size > 0) deferred.push({ rowsOf: listItems, bound, seeded });
@@ -1419,6 +1251,16 @@ export class SSRManager {
             }
             for (const m of code.matchAll(/(?<![\p{ID_Continue}$.])([\p{ID_Start}_$][\p{ID_Continue}$]*)/gu)) {
                 const field = m[1];
+                // $item in an expression, in a row nothing gave a value.
+                if (/^\$(item|this)$/.test(field) && isPlainObject(row) && !Object.keys(row).length && !warnedNoSource.has(label + ':$item')) {
+                    warnedNoSource.add(label + ':$item');
+                    const list = this._listPath(containerEl);
+                    wfError(WF_ERRORS.SSR_FIELD_NO_SOURCE, {
+                        warn: true,
+                        context: `${label}: a row's data-${attr}="${raw}" reads "${field}", and no plain data-bind="$item" in the row shows its value`,
+                        suggestion: `Put the server's values in the component's data-seed: data-seed='{"${list}": […]}'`
+                    });
+                }
                 if (has(row, field) || params.has(field) || skip(field)) continue;
                 say(WF_ERRORS.SSR_FIELD_NO_SOURCE, field,
                     `a row's data-${attr}="${raw}" reads "${field}", which no plain binding and no data-seed in the row gives, so the row renders without it at activation`);
@@ -1475,7 +1317,7 @@ export class SSRManager {
     _dropComputedFields(d, definition) {
         for (const head of d.bound) {
             if (d.seeded.has(head) || !this._rowListIsComputed(definition, head)) continue;
-            for (const item of d.rowsOf) delete item[head];
+            for (const item of d.rowsOf) if (isPlainObject(item)) delete item[head];
         }
     }
 
@@ -1567,19 +1409,6 @@ export class SSRManager {
 
         // Default to text content
         return content;
-    }
-
-    /**
-     * Set up minimal event integration for SSR components
-     */
-    _setupEventIntegration(instance) {
-        // Find action elements and ensure they have event handlers
-        const actionElements = instance.element.querySelectorAll(this._sel('action'));
-        actionElements.forEach(el => {
-            // Let normal framework handle action binding
-            // We just ensure SSR protection doesn't interfere
-            ssrAllowActionsElements.add(el);
-        });
     }
 
     /**

@@ -1,9 +1,9 @@
 /**
- * Each write from outside a component that changes what the component
- * shows or subscribes to runs its update hooks: a row added to a list the
- * component's own computed supplies from a store, two writes to different
- * stores in one turn in either order, and a state field whose name starts
- * with "computed".
+ * A write from outside a component that changes what the component shows
+ * or subscribes to runs its update hooks, once for the frame: a row added to
+ * a list the component's own computed supplies from a store, two writes to
+ * different stores in one turn in either order (one pair), and
+ * a state field whose name starts with "computed".
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest'
 import { loadFramework, resetFramework, whenSettled, hasFeature, isMinifiedBuild } from './helpers/load-framework.js'
@@ -12,7 +12,7 @@ const itIfLists = hasFeature('lists') ? it : it.skip
 const itIfPortals = hasFeature('portals') ? it : it.skip
 const wait = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms))
 
-describe('update hooks run for each write from outside', () => {
+describe('update hooks for writes from outside', () => {
     let wildflower
     let container
     let seq = 0
@@ -153,9 +153,8 @@ describe('update hooks run for each write from outside', () => {
         container.innerHTML = `<div data-component="${name}"><i>static</i></div>`
         return { prices, flags, calls }
     }
-    const befores = (calls) => calls.filter((c) => c === 'before').length
 
-    it('a computed\'s input written, then another store, in one turn: the hooks run for both', async () => {
+    it('a computed\'s input written, then another store, in one turn: one pair', async () => {
         const { prices, flags, calls } = twoStores()
         wildflower.scan(container)
         await settle()
@@ -163,7 +162,7 @@ describe('update hooks run for each write from outside', () => {
         wildflower.getStore(prices).n++
         wildflower.getStore(flags).ready = true
         await settle()
-        expect(befores(calls)).toBe(2)
+        expect(calls).toEqual(['before', 'after'])
     })
 
     it('the same two writes the other way round', async () => {
@@ -174,7 +173,7 @@ describe('update hooks run for each write from outside', () => {
         wildflower.getStore(flags).ready = true
         wildflower.getStore(prices).n++
         await settle()
-        expect(befores(calls)).toBe(2)
+        expect(calls).toEqual(['before', 'after'])
     })
 
     it('the same two writes inside batch()', async () => {
@@ -187,7 +186,19 @@ describe('update hooks run for each write from outside', () => {
             wildflower.getStore(flags).ready = true
         })
         await settle()
-        expect(befores(calls)).toBe(2)
+        expect(calls).toEqual(['before', 'after'])
+    })
+
+    it('the two writes in separate frames: a pair for each', async () => {
+        const { prices, flags, calls } = twoStores()
+        wildflower.scan(container)
+        await settle()
+        calls.length = 0
+        wildflower.getStore(prices).n++
+        await settle()
+        wildflower.getStore(flags).ready = true
+        await settle()
+        expect(calls).toEqual(['before', 'after', 'before', 'after'])
     })
 
     // The count is the framework's own and has no public reading, so this
@@ -207,7 +218,7 @@ describe('update hooks run for each write from outside', () => {
         expect(wildflower._updateHookDefs).toBe(start)
     })
 
-    it('a field named computedPrice is a field: two writes in one turn run the hooks for each', async () => {
+    it('a field named computedPrice is a field: two writes in one turn run one pair', async () => {
         const store = 'uhpw-cart-' + (++seq), name = 'uhpw-' + seq
         const calls = []
         wildflower.store(store, { state: { n: 0, computedPrice: 0 } })
@@ -225,6 +236,6 @@ describe('update hooks run for each write from outside', () => {
         await settle()
         expect(container.querySelector('#n').textContent).toBe('1')
         expect(container.querySelector('#p').textContent).toBe('1')
-        expect(befores(calls)).toBe(2)
+        expect(calls).toEqual(['before', 'after'])
     })
 })

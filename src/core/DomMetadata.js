@@ -30,11 +30,14 @@ export const ssrAdoptedElements = new WeakSet();
 /** Adopted SSR lists that received an item-level write since their last render */
 export const ssrItemWriteMarks = new WeakSet();
 
+/** Form control or action element → the slot (data-with) that bound it, wherever it is moved */
+export const slotOfControl = new WeakMap();
+
+/** data-render element → a copy from before the slots inside it were drawn */
+export const sectionMarkup = new WeakMap();
+
 /** Top-level SSR lists to take over at activation: state no longer matches the server rows */
 export const ssrTakeoverAtActivation = new WeakSet();
-
-/** SSR elements with action binding enabled during protection */
-export const ssrAllowActionsElements = new WeakSet();
 
 // ═══════════════════════════════════════════════════════════════
 // Group B: Cached metadata (WeakMaps)
@@ -48,9 +51,6 @@ export const validationCache = new WeakMap();
 
 /** Cached parsed key modifiers for action elements */
 export const keyModifiersCache = new WeakMap();
-
-/** Cached slot data: { data, path } */
-export const slotDataCache = new WeakMap();
 
 /** Cached template element (removed from DOM during list init) */
 export const storedTemplateCache = new WeakMap();

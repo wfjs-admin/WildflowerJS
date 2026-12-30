@@ -14,9 +14,35 @@ import { dotFixedKeys, WF_ERRORS, wfError } from './wfUtils.js';
  *   Only matches when the entire expression is just $store.path with no operators
  * - STORE_SHORTHAND_INLINE_REGEX: Matches inline usages like "$expr.count > 3"
  *   Used for complex expressions with operators
+ * $this is a list row's own value (see nameRow), so it is never a store.
  */
-const STORE_SHORTHAND_REGEX = /^\$([a-zA-Z_][a-zA-Z0-9_-]*)\.([a-zA-Z0-9_.]+)$/;
-const STORE_SHORTHAND_INLINE_REGEX = /\$([a-zA-Z_][a-zA-Z0-9_-]*)\.([a-zA-Z0-9_.]+)/g;
+const STORE_SHORTHAND_REGEX = /^\$(?!this\.)([a-zA-Z_][a-zA-Z0-9_-]*)\.([a-zA-Z0-9_.]+)$/;
+const STORE_SHORTHAND_INLINE_REGEX = /\$(?!this\.)([a-zA-Z_][a-zA-Z0-9_-]*)\.([a-zA-Z0-9_.]+)/g;
+
+// Text in quotes, a longer name (my$item), then $item or $this, with the dot
+// of a field when one follows. `$item-list.x` names a store called item-list.
+const ROW_NAME_REGEX = /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\w\$\w+|\$(?:item|this)(?![\w$]|-[\w-]*\.)(\s*\??\.)?/g;
+
+/**
+ * A row binding's expression with the row's own value under one name: $item
+ * and $this both become $this, which every row evaluator resolves to the
+ * row's value. `$item.field` is left for the store lookup when a store or
+ * plugin is named item.
+ * @param {Object} wf - The framework instance
+ * @param {string|null} expression - The attribute's text
+ * @returns {string|null}
+ */
+export function nameRow(wf, expression) {
+    if (!__FEATURE_LISTS__ || !expression || !expression.includes('$')) return expression;
+    return expression.replace(ROW_NAME_REGEX, (match, field) =>
+        match[0] !== '$' || (field && match[1] === 'i'
+            && (wf.storeManager?.getStoreComponentByName('item') || wf._pluginStates?.has('item')))
+            ? match
+            : '$this' + (field || ''));
+}
+
+/** A path without the `$this.` that says it starts at the row. */
+export const rowPath = (path) => (path.startsWith('$this.') ? path.slice(6) : path);
 
 // Shared frozen empty array returned by _extractExpressionPaths for expressions
 // with no dotted member chains; avoids per-call allocation in the compile path.
@@ -52,7 +78,7 @@ const _isBuiltInMethod = (name) => [Array, String, Number, Date, Map, Set]
     .some((type) => name !== 'constructor' && typeof Object.getOwnPropertyDescriptor(type.prototype, name)?.value === 'function');
 function warnStoreCall(framework, expression) {
     if (_storeCallsSaid.has(expression)) return;
-    for (const [, store, path] of expression.matchAll(/\$([a-zA-Z_][\w-]*)\.([\w.]+)\s*\(/g)) {
+    for (const [, store, path] of expression.matchAll(/\$(?!this\.)([a-zA-Z_][\w-]*)\.([\w.]+)\s*\(/g)) {
         const method = path.slice(path.lastIndexOf('.') + 1);
         const entity = framework.storeManager?.getStoreComponentByName(store);
         const ofField = method !== path;
@@ -132,7 +158,7 @@ export const ExpressionEvaluatorMethods = {
         if (cached) return cached;
 
         const stripped = expression.replace(/'[^']*'|"[^"]*"/g, '');
-        const varNames = Array.from(stripped.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\b/g))
+        const varNames = Array.from(stripped.matchAll(/\$this\b|\b([a-zA-Z_][a-zA-Z0-9_]*)\b/g))
             .map(m => m[0])
             .filter(name => !this._expressionReservedWords.has(name));
         const result = [...new Set(varNames)];
@@ -161,7 +187,7 @@ export const ExpressionEvaluatorMethods = {
         const stripped = (__FEATURE_LISTS__ ? dotFixedKeys(expression) : expression).replace(/'[^']*'|"[^"]*"/g, '');
         // Member chains: an identifier followed by one or more `.identifier` segments.
         const matches = stripped.match(/[A-Za-z_$][\w$]*(?:\.[\w$]+)+/g) || _EMPTY_PATHS;
-        const result = matches.length ? [...new Set(matches)] : _EMPTY_PATHS;
+        const result = matches.length ? [...new Set(matches.map(rowPath))] : _EMPTY_PATHS;
         cache.set(expression, result);
         return result;
     },

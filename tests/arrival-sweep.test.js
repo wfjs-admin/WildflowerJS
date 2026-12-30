@@ -3,20 +3,15 @@
  *
  * Companion to the disposal sweep. Each cell states what a binding must do
  * when it arrives by a path other than first-instance init: data-render
- * insertion, SSR adoption, late entity registration, slot expansion, and the
- * compiled fast path a SECOND instance of a component name takes. Where the
+ * insertion, SSR adoption, late entity registration, slot expansion, and a
+ * SECOND instance of a component name. Where the
  * work is invisible the tests assert by count: requests, inits, copies. The
  * ids in the titles (A1, B3a) name a cell: a binding type and a way of
  * arriving.
  */
 
 import { describe, it, expect, beforeEach, afterEach, beforeAll } from 'vitest'
-import { loadFramework, resetFramework, hasFeature, isMinifiedBuild } from './helpers/load-framework.js'
-
-// Private registries and helpers are mangled in the production bundles, so the
-// assertions that look at them run on the dev and raw lanes only; the behaviour
-// they explain is asserted on every lane.
-const internals = !isMinifiedBuild()
+import { loadFramework, resetFramework, hasFeature } from './helpers/load-framework.js'
 
 const listsSuite = hasFeature('lists') ? describe : describe.skip
 const querySuite = hasFeature('query') ? describe : describe.skip
@@ -266,7 +261,7 @@ listsSuite('A4: html, style, attr bindings inside slot content', () => {
     })
 })
 
-describe('A5: the compiled fast path (second instance of a component name)', () => {
+describe('A5: a second instance of a component name', () => {
     function markup(c, dir, inner, tgt) {
         return `
             <div data-component="${c}">
@@ -288,7 +283,7 @@ describe('A5: the compiled fast path (second instance of a component name)', () 
         `
     }
 
-    it('takes the compiled path and every binding type works on the second instance, independently', async () => {
+    it('every binding type works on the second instance, independently', async () => {
         const c = uname('c'); const dir = uname('dir'); const inner = uname('inner')
         const tgt = hasFeature('portals') ? portalTarget() : null
         const counts = { dirInits: 0, innerInits: 0 }
@@ -299,21 +294,16 @@ describe('A5: the compiled fast path (second instance of a component name)', () 
             bump() { this.count++ }
         })
 
-        // First instance: compiles the snapshot.
         const first = document.createElement('div')
         first.innerHTML = markup(c, dir, inner, tgt)
         container.appendChild(first)
         wildflower.scan(first)
         await settle(150)
-        const def = wildflower.componentDefinitions.get(c)
-        if (internals) expect(def._compiledBindings).toBeTruthy()
 
-        // Second instance: prove the fingerprint matches BEFORE it initializes,
-        // so the compiled path is the one taken.
+        // The second arrives once the first has settled.
         const second = document.createElement('div')
         second.innerHTML = markup(c, dir, inner, tgt)
         container.appendChild(second)
-        if (internals) expect(wildflower._generateDOMFingerprint(second.firstElementChild)).toBe(def._compiledBindings.fingerprint)
         wildflower.scan(second)
         await settle(200)
 
@@ -623,15 +613,14 @@ portalsSuite('B5: a portal inside a data-render section', () => {
 })
 
 // ---------------------------------------------------------------------------
-// C: compiled fast path against the two subsystems the snapshot feeds
+// C: a second instance whose markup carries a pool or a query
 // ---------------------------------------------------------------------------
 
-poolsSuite('C1: data-pool on the compiled fast path', () => {
+poolsSuite('C1: data-pool in a second instance', () => {
     const poolMarkup = (c, pool) => `<div data-component="${c}"><div data-pool="${pool}" data-key="id"><template><i class="e" data-bind="n"></i></template></div></div>`
 
     // The scanner's MutationObserver initializes appended components on its
-    // own, so the second instance is appended only after the first settled
-    // and its fingerprint is taken synchronously, before any scan reaches it.
+    // own, so the second instance is appended only after the first settled.
     async function mountTwo(c, poolA, poolB) {
         const one = document.createElement('div')
         one.innerHTML = poolMarkup(c, poolA)
@@ -639,16 +628,9 @@ poolsSuite('C1: data-pool on the compiled fast path', () => {
         wildflower.component(c, { state: {} })
         wildflower.scan(one)
         await settle(100)
-        const def = wildflower.componentDefinitions.get(c)
         const two = document.createElement('div')
         two.innerHTML = poolMarkup(c, poolB)
         container.appendChild(two)
-        // Same pool name: the snapshot is reused. A different name must NOT
-        // match, since the snapshot registers the container by pool path.
-        if (internals) {
-            const same = wildflower._generateDOMFingerprint(two.firstElementChild) === def._compiledBindings.fingerprint
-            expect(same).toBe(poolA === poolB)
-        }
         wildflower.scan(two)
         await settle(100)
         return { one, two }
@@ -671,9 +653,6 @@ poolsSuite('C1: data-pool on the compiled fast path', () => {
 
     it('C1b: a different pool name in the second instance binds the container to the pool its markup names', async () => {
         const c = uname('c')
-        // The fingerprint used to omit data-pool, so the compiled path was
-        // taken and the second container was registered under pool "a"
-        // (mountTwo asserts the fingerprints now differ).
         const { one, two } = await mountTwo(c, 'a', 'b')
         const comps = wildflower.getComponentsByType(c)
         comps[1].context.getPool('b').add({ id: 1, n: 'second' })
@@ -684,7 +663,7 @@ poolsSuite('C1: data-pool on the compiled fast path', () => {
     })
 })
 
-querySuite('C2: data-query list and record on the compiled fast path', () => {
+querySuite('C2: data-query list and record in two instances', () => {
     it('two instances bind one query with one fetch, both render, both follow a refresh', async () => {
         const q = uname('q'); const r = uname('r'); const c = uname('c')
         wildflower.query(q, { from: '/api/' + q, key: 'id' })
@@ -701,11 +680,6 @@ querySuite('C2: data-query list and record on the compiled fast path', () => {
         wildflower.component(c, { state: {} })
         wildflower.scan(one)
         await settle(150)
-        const def = wildflower.componentDefinitions.get(c)
-        if (internals) expect(def._compiledBindings).toBeTruthy()
-        // Fingerprints are taken on the transformed markup; the second instance
-        // is transformed by its own init before the comparison, so compare the
-        // shape the first instance had at compile time.
         wildflower.scan(two)
         await settle(200)
 

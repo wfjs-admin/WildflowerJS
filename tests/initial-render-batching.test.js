@@ -57,46 +57,22 @@ describe('Initial Render Batching', () => {
     }
   })
 
-  it.skipIf(isMinifiedBuild())('does not create redundant timers when _scheduleInitialRender called while render is scheduled', async () => {
-    // The bug: when _initialRenderScheduled is true, each call to
-    // _scheduleInitialRender creates a new setTimeout(10). With N calls,
-    // N redundant timers fire _performInitialRender.
-
-    // Count how many setTimeout calls target _performInitialRender
+  it.skipIf(isMinifiedBuild())('one timer serves every _scheduleInitialRender call made before it fires', async () => {
+    await waitForCompleteRender()
     let timerCount = 0
     const originalSetTimeout = window.setTimeout
-    window.setTimeout = function(fn, delay, ...args) {
-      // Count timers set by _scheduleInitialRender (the 10ms ones from the else-if branch)
-      if (delay === 10 || delay === 0) {
-        const fnStr = fn.toString()
-        if (fnStr.includes('_performInitialRender') || fnStr.includes('initialRender')) {
-          timerCount++
-        }
-      }
-      return originalSetTimeout.call(window, fn, delay, ...args)
+    window.setTimeout = function(...args) {
+      timerCount++
+      return originalSetTimeout.apply(window, args)
     }
 
     try {
-      // Simulate the scenario: first call sets _initialRenderScheduled = true,
-      // subsequent calls should batch, not create individual timers
-      wildflower._scheduleInitialRender('fake-1')  // Sets _initialRenderScheduled = true
-      // Now _initialRenderScheduled is true, these should NOT each create a timer
-      wildflower._scheduleInitialRender('fake-2')
-      wildflower._scheduleInitialRender('fake-3')
-      wildflower._scheduleInitialRender('fake-4')
-      wildflower._scheduleInitialRender('fake-5')
-      wildflower._scheduleInitialRender('fake-6')
+      for (let i = 0; i < 6; i++) wildflower._scheduleInitialRender()
 
-      // With the fix: 1 timer (from the first call)
-      // With the bug: 1 timer (first call) + 5 timers (else-if branch) = 6
-      expect(timerCount).toBeLessThanOrEqual(2)
+      // The pass mounts lists, so a tier without lists schedules nothing.
+      expect(timerCount).toBe(wildflower.features.lists ? 1 : 0)
     } finally {
       window.setTimeout = originalSetTimeout
-      // Clean up the queued fake IDs
-      if (wildflower._initialRenderQueue) {
-        wildflower._initialRenderQueue.clear()
-      }
-      wildflower._initialRenderScheduled = false
       await waitForCompleteRender()
     }
   })

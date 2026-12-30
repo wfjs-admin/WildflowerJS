@@ -5,7 +5,7 @@
  */
 
 import { createContextProxy, patchSelfReferences, warnCollisions } from '../state/ContextProxy.js';
-import { validateEntityDefinition, warnDefinitionCollisions, wfYield, WF_ERRORS, wfError, ownTextWrites } from '../core/wfUtils.js';
+import { validateEntityDefinition, warnDefinitionCollisions, wfYield, WF_ERRORS, wfError, ownTextWrites, pathResolver } from '../core/wfUtils.js';
 import { warnLifecycleActionNames } from './ComponentLifecycle.js';
 import { boundActionsCache } from '../core/DomMetadata.js';
 
@@ -15,16 +15,15 @@ import { boundActionsCache } from '../core/DomMetadata.js';
 // diagnostic anywhere near the read sites (FormHandling.js, EventSystem.js,
 // ComponentLifecycle.js). Checked once per scan here rather than at each of
 // those read sites.
-// The document observer: added and removed nodes, text changed in place (a
-// morph sets a kept text node's value), the attributes the framework writes
-// onto an author's element for its own use, which another library may reset to
-// the server's copy (a morph, htmx 4's settle), and a component name another
-// library gives or takes (a morph from one page into the next). Only these
-// names produce attribute records, so the framework's classes, styles and
-// bound attributes cost the observer nothing.
+// The document observer: added and removed nodes, the attributes the framework
+// writes onto an author's element for its own use, which another library may
+// reset to the server's copy (a morph, htmx 4's settle), and a component name
+// another library gives or takes (a morph from one page into the next). Only
+// these names produce attribute records, so the framework's classes, styles
+// and bound attributes cost the observer nothing. Text changed in place is
+// added by _watchText().
 const OBSERVE_OPTIONS = {
     childList: true,
-    characterData: true,
     subtree: true,
     attributes: true,
     attributeOldValue: true,
@@ -149,6 +148,32 @@ const ComponentScanningDevMethods = {
  */
 export const ComponentScanningMethods = {
     ...(__DEV__ ? ComponentScanningDevMethods : {}),
+    ...(__FEATURE_SSR__ ? {
+    /**
+     * Watch the page for text another library changes in place (a morph sets a
+     * kept text node's value). Called when a server-rendered component mounts
+     * or a data query is registered. Every text write in the page then makes a
+     * record, the framework's own included, so a page with neither does not
+     * watch.
+     * @private
+     */
+    _watchText()
+    {
+        if (this._watchesText) return;
+        this._watchesText = true;
+        ownTextWrites.counted = true;
+        ownTextWrites.n = 0;
+        // Observing the same node again replaces the options and keeps the
+        // records already queued.
+        if (this._mutationObserver && document.documentElement) {
+            this._mutationObserver.observe(document.documentElement, this._observeOptions());
+        }
+    },
+    _observeOptions()
+    {
+        return this._watchesText ? { ...OBSERVE_OPTIONS, characterData: true } : OBSERVE_OPTIONS;
+    }
+    } : {}),
 _setupDynamicComponentDetection()
     {
         // Only set up once
@@ -174,13 +199,13 @@ _setupDynamicComponentDetection()
             // Text changed in place, and how much of it the framework wrote.
             let texts = null;
             const ownText = ownTextWrites.n;
-            ownTextWrites.n = 0;
+            if (__FEATURE_SSR__) ownTextWrites.n = 0;
 
             // Check mutations for added/removed components
             // OPTIMIZATION: Use for loop with early exit instead of forEach
             for (let i = 0; i < mutations.length; i++) {
                 const mutation = mutations[i];
-                if (mutation.type === 'characterData') {
+                if (__FEATURE_SSR__ && mutation.type === 'characterData') {
                     (texts || (texts = [])).push(mutation.target);
                     continue;
                 }
@@ -369,7 +394,7 @@ _setupDynamicComponentDetection()
             // element, an island of another framework) writes elsewhere.
             // After the re-stamp, which puts back the id the morph took off a
             // root.
-            if (texts && texts.length > ownText) {
+            if (__FEATURE_SSR__ && texts && texts.length > ownText) {
                 const rerender = new Set();
                 for (let i = 0; i < texts.length; i++) {
                     const el = texts[i].parentElement;
@@ -445,7 +470,7 @@ _setupDynamicComponentDetection()
         // precisely when it is least useful.
         const observeTarget = document.documentElement;
         if (observeTarget) {
-            this._mutationObserver.observe(observeTarget, OBSERVE_OPTIONS);
+            this._mutationObserver.observe(observeTarget, __FEATURE_SSR__ ? this._observeOptions() : OBSERVE_OPTIONS);
         } else {
             // No documentElement yet (document not yet parsed at all). Stored so
             // destroy() can remove it — an anonymous listener here would
@@ -454,7 +479,7 @@ _setupDynamicComponentDetection()
             // triggers its removal.
             this._domReadyMutationHandler = () => {
                 if (this._mutationObserver) {
-                    this._mutationObserver.observe(document.documentElement, OBSERVE_OPTIONS);
+                    this._mutationObserver.observe(document.documentElement, __FEATURE_SSR__ ? this._observeOptions() : OBSERVE_OPTIONS);
                 }
             };
             document.addEventListener('DOMContentLoaded', this._domReadyMutationHandler);
@@ -814,43 +839,13 @@ _setupDynamicComponentDetection()
     // _hasElementDelegation / _markElementDelegation (lists only) live in
     // ListSharedMethods.
     /**
-     * Register a hook to prevent content updates on specific elements
-     * @param {Function} hookFn - Function that receives (element, newValue) and returns boolean
-     *                           Return true to prevent the update, false to allow it
+     * Does nothing. It stays until 2.0 so that a page that calls it still runs.
+     * @deprecated
      */
-    addBeforeContentUpdateHook(hookFn)
-    {
-        this._beforeContentUpdateHooks.push(hookFn);
-    },
-    // _shouldPreventContentUpdate (SSR only) lives in ssr-list.js.
+    addBeforeContentUpdateHook() {},
     // =========================================================================
-    // SCAN CONTEXT AND UNIT-OF-WORK METHODS
+    // THE PAGE SCAN: one method per step, run in order by _scanPhases
     // =========================================================================
-    // These methods implement the "Unified Phased Execution" pattern:
-    // - Single source of truth for component scanning logic
-    // - Sync and async orchestrators share the same unit-of-work methods
-    // - Async version uses processWithIdleYield for fine-grained TBT optimization
-    // =========================================================================
-
-    /**
-     * Create a scan context object to hold state across phases.
-     * @param {HTMLElement} root - The root element to scan
-     * @returns {Object} Scan context
-     * @private
-     */
-    _createScanContext(root) {
-        return {
-            root,
-            scanStart: performance.now(),
-            // Discovery outputs
-            componentElements: [],
-            // Instance creation outputs
-            instances: [],
-            // Init preparation outputs
-            orderedInstances: [],
-            pendingInits: []
-        };
-    },
 
     /**
      * Unit of work: Prepare a single SSR element
@@ -858,9 +853,8 @@ _setupDynamicComponentDetection()
      * @private
      */
     _prepareSSRElement(element) {
-        if (__FEATURE_SSR__ && this.ssrManager) {
-            this.ssrManager.prepareElement(element);
-        }
+        // prepareElement is false for an element that is not server-rendered.
+        if (__FEATURE_SSR__ && this.ssrManager && this.ssrManager.prepareElement(element)) this._watchText();
     },
 
     /**
@@ -927,20 +921,6 @@ _setupDynamicComponentDetection()
     },
 
     /**
-     * Unit of work: Call beforeInit hook for a single instance
-     * @param {Object} instance - Component instance
-     * @private
-     */
-    _callSingleBeforeInitHook(instance) {
-        this._callBeforeInitHook(instance, instance.name);
-    },
-
-    /**
-     * Unit of work: Setup features for a single instance
-     * @param {Object} instance - Component instance
-     * @private
-     */
-    /**
      * Walk the entire root DOM once and populate _listRelationships
      * from every template before any component renders.
      *
@@ -972,6 +952,13 @@ _setupDynamicComponentDetection()
         }
     },
 
+    /**
+     * Set up an instance's watchers, slots, bindings, actions, pools,
+     * directives, and portals: for the page scan, and for a component mounted
+     * on its own (_initializeComponentElement).
+     * @param {Object} instance - Component instance
+     * @private
+     */
     _setupSingleInstanceFeatures(instance) {
         // Setup declarative store subscriptions (subscribe: {} in definition)
         // This must be called before watchers/bindings to ensure onStoreUpdate works
@@ -1001,15 +988,12 @@ _setupDynamicComponentDetection()
             this._processCustomDirectivesInSubtree(instance.element, instance);
         }
 
-        // Process portals declared in the component's initial markup. The
-        // incremental path (_initializeComponentElement) does this unconditionally;
-        // the batched path only otherwise processes portals inside _initWithStoreWait
-        // (for init-created portals), which no-init components never reach, so their
-        // markup portals were never teleported on real page loads. Idempotent with the
-        // later init-time pass, exactly as on the incremental path.
+        // Portals in the component's own markup. _initWithStoreWait looks again
+        // for those init() made; a component without init() never gets there.
         if (__FEATURE_PORTALS__ && this._processPortals) {
             this._processPortals(instance);
         }
+        instance._wfBound = true;
     },
 
     /**
@@ -1044,7 +1028,7 @@ _setupDynamicComponentDetection()
             if (this._triggerHook) {
                 this._triggerHook('component:beforeInit', instance);
             }
-            instance._initReady = true;
+            this._markReady(instance);
             // Pools are set up by now too, so this is the point to decide
             // which setup-time computed errors were real.
             this._checkSetupComputedErrors(instance);
@@ -1065,17 +1049,6 @@ _setupDynamicComponentDetection()
         // Set up list contexts for each component (critical for nested lists)
         if (__FEATURE_LISTS__) {
             this._setupListContexts(instance);
-        }
-    },
-
-    /**
-     * Unit of work: Complete SSR integration for a single instance
-     * @param {Object} instance - Component instance
-     * @private
-     */
-    _completeSingleSSRIntegration(instance) {
-        if (__FEATURE_SSR__ && this.ssrManager && instance.definition._ssrPhase) {
-            this.ssrManager.completeIntegration(instance);
         }
     },
 
@@ -1108,245 +1081,78 @@ _setupDynamicComponentDetection()
         }, 0);
     },
 
-    // =========================================================================
-    // SYNC ORCHESTRATOR
-    // =========================================================================
+    /**
+     * The page scan as an ordered list of phases, each a set of items and the
+     * work to do for one of them. The driver decides the pacing: all at once
+     * (_scanForComponents) or in slices (_scanForComponentsAsync).
+     * @private
+     */
+    *_scanPhases(pendingInits) {
+        const elements = Array.from(this.root.querySelectorAll(this._attrSelector('component')));
+        const ctx = { instances: [], pendingInits };
+        const instances = ctx.instances;
+
+        yield [elements, element => this._prepareSSRElement(element)];
+        yield [elements, element => this._createSingleInstance(element, ctx)];
+
+        // Every store subscription is declared before any computed runs, and
+        // with no yield between them: a store write that lands during a later
+        // yield then reaches every component that reads the store.
+        for (const instance of instances) this._setupStoreSubscriptions(instance);
+
+        yield [instances, instance => this._setupSingleInstanceComputed(instance)];
+        yield [instances, instance => this._callBeforeInitHook(instance)];
+
+        // The features phase renders, and a list that renders asks which
+        // lists are nested in it, so the whole page's nesting is read first.
+        this._prepopulateListRelationships();
+        yield [instances, instance => this._setupSingleInstanceFeatures(instance)];
+        yield [this._orderComponentsByHierarchy(instances), instance => this._prepareSingleInstanceForInit(instance, ctx)];
+
+        // Last: from here on, a subscription to a computed takes its
+        // baseline when it is made (see EntityHandle._wireComputedNotifiers).
+        yield [instances, instance => instance.stateManager._wireComputedNotifiers()];
+    },
 
     /**
-     * Scan the DOM for components to initialize (synchronous)
+     * Scan the page for components in one synchronous pass.
      * @private
      */
     _scanForComponents() {
-        // Set flag to prevent HTML binding updates during component initialization
         this._isInitializingComponents = true;
-
         try {
-            const ctx = this._createScanContext(this.root);
-
-            // Discover all components in DOM
-            ctx.componentElements = Array.from(this.root.querySelectorAll(this._attrSelector('component')));
-
-            // SSR preparation
-            for (const element of ctx.componentElements) {
-                this._prepareSSRElement(element);
-            }
-
-            // Create all component instances
-            for (const element of ctx.componentElements) {
-                this._createSingleInstance(element, ctx);
-            }
-
-            // Pre-pass: declare store subscriptions BEFORE computed setup.
-            // The async path may yield between phases (wfYield chunks);
-            // the sync path doesn't yield, but we mirror the same order here
-            // so the behavior is identical regardless of which orchestrator
-            // ran. Without this pre-pass, the first computed-eval microtask
-            // flush can run before subscribePath registers the component as
-            // an entity-dep of its declared stores; and any store mutation
-            // between the two won't dirty the component's computeds, leaving
-            // stale cached values that no subsequent cascade re-evaluates.
-            for (const instance of ctx.instances) {
-                this._setupStoreSubscriptions(instance);
-            }
-
-            // Setup computed properties
-            for (const instance of ctx.instances) {
-                this._setupSingleInstanceComputed(instance);
-            }
-
-            // Call beforeInit hooks
-            for (const instance of ctx.instances) {
-                this._callSingleBeforeInitHook(instance);
-            }
-
-            // Pre-populate _listRelationships from all templates BEFORE features.
-            // Same phase position as the async orchestrator (see comment there):
-            // _setupSingleInstanceFeatures creates the render effect, which may
-            // trigger _renderList before per-component _setupListContexts runs;
-            // without the relationships map, nested lists never bind.
-            this._prepopulateListRelationships();
-
-            // Setup component features
-            for (const instance of ctx.instances) {
-                this._setupSingleInstanceFeatures(instance);
-            }
-
-            // Setup list contexts (parent-first order)
-            ctx.orderedInstances = this._orderComponentsByHierarchy(ctx.instances);
-            for (const instance of ctx.orderedInstances) {
-                this._prepareSingleInstanceForInit(instance, ctx);
-            }
-
-            // SSR completion, the last setup step: a subscription to a
-            // computed now takes its baseline when it is made (see
-            // EntityHandle._wireComputedNotifiers).
-            for (const instance of ctx.instances) {
-                this._completeSingleSSRIntegration(instance);
-                instance.stateManager._wireComputedNotifiers();
-            }
-
-            // Update tracking
-            this._ensureSet('_componentsToUpdate');
-            for (const instance of ctx.instances) {
-                this._componentsToUpdate.add(instance.id);
-            }
-
-            // List processing
-            if (__FEATURE_LISTS__) {
-                this._mountLists(this.domElements.lists);
-            }
-
-            // Deferred init() execution via macrotask
-            this._executeDeferredInits(ctx.pendingInits);
-
+            const pendingInits = [];
+            for (const [items, work] of this._scanPhases(pendingInits)) items.forEach(work);
+            if (__FEATURE_LISTS__) this._mountLists(this.domElements.lists);
+            this._executeDeferredInits(pendingInits);
         } finally {
             this._isInitializingComponents = false;
         }
     },
 
-    // =========================================================================
-    // ASYNC ORCHESTRATOR
-    // =========================================================================
-
     /**
-     * Async version of _scanForComponents for page load.
-     * Processes components in batches to reduce Total Blocking Time (TBT).
-     * Uses "Sprint then Jog" strategy with cooperative yields (wfYield).
-     *
+     * Scan the page at load: synchronous for the first 20 ms, then in 8 ms
+     * slices with a yield between them, so input and paint wait for one
+     * slice at most.
      * @private
-     * @returns {Promise<void>} Resolves when all components are initialized
      */
     async _scanForComponentsAsync() {
-        // Set flag to prevent HTML binding updates during component initialization
+        const SPRINT_BUDGET = 20, CHUNK_BUDGET = 8;
+        const scanStart = performance.now();
         this._isInitializingComponents = true;
-
         try {
-            const ctx = this._createScanContext(this.root);
-
-            // "Sprint then Jog" strategy for TBT optimization:
-            // Sprint (0-20ms): Process synchronously for fast initial render
-            // Jog (20ms+): budget-chunked work with cooperative yields between chunks
-            const SPRINT_BUDGET = 20;
-
-            // Check if we're still in sprint phase
-            const inSprintPhase = () => performance.now() - ctx.scanStart <= SPRINT_BUDGET;
-
-            // Helper: Process items with fine-grained yielding
-            // Maintains TBT optimization while using shared unit-of-work methods
-            const processWithIdleYield = async (items, processItem) => {
+            const pendingInits = [];
+            for (const [items, work] of this._scanPhases(pendingInits)) {
                 let index = 0;
-
-                // Sprint phase: process synchronously
-                while (index < items.length && inSprintPhase()) {
-                    processItem(items[index]);
-                    index++;
+                while (index < items.length && performance.now() - scanStart <= SPRINT_BUDGET) work(items[index++]);
+                while (index < items.length) {
+                    await wfYield();
+                    const chunkStart = performance.now();
+                    while (index < items.length && performance.now() - chunkStart < CHUNK_BUDGET) work(items[index++]);
                 }
-
-                // Jog phase: budget-chunked with cooperative yields (wfYield).
-                // Replaced requestIdleCallback: idle priority starves under
-                // main-thread contention (418 ms -> 90 ms in the headroom
-                // probe; see wfYield in wfUtils). Each chunk works ~8 ms then
-                // yields, so pending input and paint are serviced between
-                // chunks and the worst-case input wait is one chunk, while
-                // progress no longer depends on the browser finding idle time.
-                if (index < items.length) {
-                    const CHUNK_BUDGET = 8;
-                    while (index < items.length) {
-                        await wfYield();
-                        const chunkStart = performance.now();
-                        while (index < items.length && performance.now() - chunkStart < CHUNK_BUDGET) {
-                            processItem(items[index]);
-                            index++;
-                        }
-                    }
-                }
-            };
-
-            // Discover all components in DOM
-            ctx.componentElements = Array.from(this.root.querySelectorAll(this._attrSelector('component')));
-
-            // SSR preparation (uses shared unit-of-work method)
-            await processWithIdleYield(ctx.componentElements, (element) => {
-                this._prepareSSRElement(element);
-            });
-
-            // Create all component instances (uses shared unit-of-work method)
-            await processWithIdleYield(ctx.componentElements, (element) => {
-                this._createSingleInstance(element, ctx);
-            });
-
-            // Pre-pass: declare store subscriptions BEFORE computed setup.
-            // processWithIdleYield can yield between the computed-setup loop
-            // and the features loop. During those yields, the computed-eval
-            // microtask flush runs initial body evaluations, but if
-            // subscribePath hasn't registered entity-deps yet, store
-            // mutations that fire between yields don't dirty the
-            // component's computeds. The cached null result from that first
-            // eval then persists indefinitely. Running subscribePath as its
-            // own pre-pass ensures all entity-deps exist BEFORE any computed
-            // body runs.
-            //
-            // Synchronous loop (no yielding), so an async store init
-            // (e.g. `await PMStorage.open()` resolving while the scanner
-            // is mid-pass) can't slip a mutation through with only some
-            // components subscribed.
-            for (const instance of ctx.instances) {
-                this._setupStoreSubscriptions(instance);
             }
-
-            // Setup computed properties (uses shared unit-of-work method)
-            await processWithIdleYield(ctx.instances, (instance) => {
-                this._setupSingleInstanceComputed(instance);
-            });
-
-            // Call beforeInit hooks (uses shared unit-of-work method)
-            await processWithIdleYield(ctx.instances, (instance) => {
-                this._callSingleBeforeInitHook(instance);
-            });
-
-            // Pre-populate _listRelationships from all templates BEFORE features.
-            // _setupSingleInstanceFeatures creates the render effect, which fires
-            // synchronously and may trigger _renderList. _renderList queries
-            // _listRelationships to decide whether nested-list integration runs.
-            // If we wait for per-component _setupListContexts (which runs in the
-            // next phase), the first batch of renders sees an empty map and
-            // nested lists never bind. Walking the root once up-front ensures
-            // every render (early or late) sees the relationships it needs.
-            this._prepopulateListRelationships();
-
-            // Setup component features (uses shared unit-of-work method)
-            await processWithIdleYield(ctx.instances, (instance) => {
-                this._setupSingleInstanceFeatures(instance);
-            });
-
-            // Setup list contexts (parent-first order)
-            ctx.orderedInstances = this._orderComponentsByHierarchy(ctx.instances);
-            await processWithIdleYield(ctx.orderedInstances, (instance) => {
-                this._prepareSingleInstanceForInit(instance, ctx);
-            });
-
-            // SSR completion (uses shared unit-of-work method), the last
-            // setup step: a subscription to a computed now takes its baseline
-            // when it is made (see EntityHandle._wireComputedNotifiers).
-            await processWithIdleYield(ctx.instances, (instance) => {
-                this._completeSingleSSRIntegration(instance);
-                instance.stateManager._wireComputedNotifiers();
-            });
-
-            // Update tracking
-            this._ensureSet('_componentsToUpdate');
-            for (const instance of ctx.instances) {
-                this._componentsToUpdate.add(instance.id);
-            }
-
-            // List processing (async with yielding)
-            if (__FEATURE_LISTS__) {
-                await this._mountListsAsync(this.domElements.lists, ctx.scanStart);
-            }
-
-            // Deferred init() execution via macrotask (shared method)
-            this._executeDeferredInits(ctx.pendingInits);
-
+            if (__FEATURE_LISTS__) await this._mountListsAsync(this.domElements.lists, scanStart);
+            this._executeDeferredInits(pendingInits);
         } finally {
             this._isInitializingComponents = false;
         }
@@ -1435,9 +1241,6 @@ _setupDynamicComponentDetection()
 
         // Setup hierarchy tracking using helper
         this._setupHierarchyTracking(instanceId, parentId, parentInstance, instance);
-
-        // Register in context system using helper
-        this._registerComponentInContextSystem(instance, parentInstance, parentId, element, componentName);
 
         // Declaration order: a component ancestor with no instance yet means the
         // parent's definition registers later. Park the link on that element;

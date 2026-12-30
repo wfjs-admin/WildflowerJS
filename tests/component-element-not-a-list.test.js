@@ -65,6 +65,18 @@ describe('WF-518: a component element that is also a list or pool container', ()
         }
     })
 
+    it.skipIf(!hasFeature('lists'))('the rows are the parent\'s when the parent is registered last', async () => {
+        host.innerHTML = '<div data-component="cel-last-parent"><ul data-component="cel-first-kid" data-list="tags" data-key="id"><template><li data-bind="name"></li></template></ul></div>'
+        wildflower.component('cel-first-kid', { state: { tags: [{ id: 9, name: 'own' }] } })
+        wildflower.scan()
+        await settle()
+        wildflower.component('cel-last-parent', { state: { tags: [{ id: 1, name: 'parent-a' }] } })
+        wildflower.scan()
+        await settle()
+
+        expect(texts(host.querySelectorAll('li'))).toEqual(['parent-a'])
+    })
+
     it.skipIf(!hasFeature('lists'))('a component created inside a list row is checked too', async () => {
         wildflower.component('cel-row-kid', { state: {} })
         wildflower.component('cel-row-parent', { state: { rows: [{ id: 1, tags: [{ id: 1, name: 't' }] }, { id: 2, tags: [] }] } })

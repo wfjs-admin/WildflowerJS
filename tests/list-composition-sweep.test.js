@@ -92,7 +92,7 @@ const FEATURES = {
         want: (it) => [it.id, !!it.visible]
     },
     'render': {
-        // data-render on a row's root element is not supported (WF-517).
+        // A hidden row is not on the page to be read: list-row-root-render.test.js.
         root: null,
         child: () => `<div><span class="f" data-render="visible">x</span>${ID}</div>`,
         read: (el, row) => [idOf(row), !!el],

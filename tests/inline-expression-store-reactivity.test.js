@@ -600,10 +600,6 @@ describe('inline expression store reactivity', () => {
             expect(gamma.className).toContain('badge-normal')
         })
 
-        // Known issue: list item bindings don't re-evaluate when store-backed computed changes.
-        // The conservative fix only targets standalone object-syntax bindings (style/attr).
-        // List context re-evaluation requires changes to _updateListClassBindingsForProperty
-        // or _refreshListItemComputedBindings — tracked separately.
         it('F2: inline expression in list updates when store changes', async () => {
             wildflower.store('metric', {
                 state: { cpu: 30 }

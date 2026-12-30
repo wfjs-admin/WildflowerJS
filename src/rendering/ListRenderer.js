@@ -70,22 +70,22 @@
 
 // Import CSP-safe evaluation functions
 import { getCSPSafeMergedContextEvaluator } from '../core/CSPExpressionEvaluator.js';
-import { _EXPR_FOOTGUN_RE } from '../core/ExpressionEvaluator.js';
+import { _EXPR_FOOTGUN_RE, rowPath } from '../core/ExpressionEvaluator.js';
 import { ListNestedMethods } from './ListNestedManager.js';
-import { ListItemBindingMethods } from './ListItemBinding.js';
+import { ListItemBindingMethods, bindingReads } from './ListItemBinding.js';
 import { ListExpressionMethods, warnItemComputedCalls } from './ListExpressionEval.js';
 import { ListEventDelegationMethods } from '../events/EventSystem.js';
 import { ListSharedMethods } from './ListSharedMethods.js';
 import { TemplateLookupMethods, rowPathElement } from './TemplateSystem.js';
-import { needsComponentInitSet, storedTemplateCache, storedTemplatesCache } from '../core/DomMetadata.js';
+import { listBoundElements, needsComponentInitSet, storedTemplateCache, storedTemplatesCache } from '../core/DomMetadata.js';
 import { SSRListMethods } from './ssr-list.js';
 import { DIRECT_WRITERS } from '../state/bindingConstants.js';
 import { applyAttrObj, applyAttrValue, applyStyleProp, applyStyleObj, applyClass, reapplySelectValue } from '../core/BindingWriters.js';
 import { WF_ERRORS, wfError, isDigits, pathResolver, dotFixedKeys } from '../core/wfUtils.js';
 import { getContextMethod } from '../state/ContextProxy.js';
-import { __wf_str, __wf_txt, HAS_MOVE_BEFORE, wfYield, listTemplateId, NO_ITEM, rowFields, rowId } from '../core/wfUtils.js';
+import { __wf_str, __wf_txt, HAS_MOVE_BEFORE, wfYield, listTemplateId, NO_ITEM, rowFields, rowId, rowValue } from '../core/wfUtils.js';
 import { getRowCompileMode, getTextEmitters, applyRowText, shadowCompareRow,
-    createListSinkDispatcher, applyRowTextUpdate, applyRowTextByPath, getPureTextSpec } from './RowCompiler.js';
+    applyRowTextByPath } from './RowCompiler.js';
 
 /**
  * How a row's class bindings read one value of the component's state: 0 not at
@@ -114,18 +114,24 @@ const classUseOf = (evaluators, name, key) => {
 };
 
 /**
- * Whether an expression reads a field no path in it names: one looked up by a
- * changing key, cells[col], or read off a result, (user || {}).name.
+ * For an expression that reads a field no path in it names, one looked up by a
+ * changing key, cells[col], or read off a result, (user || {}).name: the names
+ * the lookup may be into. `$this` is the row itself, $item[col], and
+ * $item.cells[col] names cells. Null for an expression with no lookup.
  */
-const hasLookup = (expression) => /[\w$)\]](?:\?\.)?\[|\)\.[\w$]+\b(?!\s*\()/.test(
-    dotFixedKeys(expression).replace(/'[^']*'|"[^"]*"/g, "''"));
+const lookupNames = (expression, vars) => {
+    const code = dotFixedKeys(expression).replace(/'[^']*'|"[^"]*"/g, "''");
+    if (!/[\w$)\]](?:\?\.)?\[|\)\.[\w$]+\b(?!\s*\()/.test(code)) return null;
+    return [...vars.filter((v) => v !== '$this'),
+        ...Array.from(code.matchAll(/\$this(?![\w$])(?:\.([\w$]+))?/g), (m) => m[1] || '$this')];
+};
 /**
- * Whether the lookup may be into the row: a field of the item that the
- * expression reads holds an object, or nothing yet. In picked[id], with picked
- * on the component or in a store, none does.
+ * Whether the lookup may be into the row: into the item itself, or a field of
+ * it that holds an object, or nothing yet. In picked[id], with picked on the
+ * component or in a store, none does.
  */
-const looksIntoRow = (deps, item) => deps.lookup
-    && deps.reads.some((v) => v in item && (item[v] === undefined || typeof item[v] === 'object'));
+const looksIntoRow = (deps, item) => deps.lookup?.some((v) => (v === '$this' ? item !== NO_ITEM
+    : v in item && (item[v] === undefined || typeof item[v] === 'object')));
 
 /**
  * The names and dotted paths a row template reads (`ui.sel`, `picked.includes`,
@@ -218,6 +224,53 @@ const followEntries = (sm, value, inner) => {
     return entries;
 };
 
+/**
+ * The store values that nothing in a row template reads but its classes, and
+ * the classes that read them: { reads: _extReads entries, classes: [evaluator,
+ * names, run, { expression }] tuples }. `run` takes one object holding the item
+ * fields and component state in `names` and each store value under its entry's
+ * own name (e[6]), as `expression` has them.
+ *
+ * Null for a template with a class that reads a store in a way that needs more
+ * than those values followed: beside a computed, through an object the row
+ * holds, or deeper than one field of an entry. Cached on the metadata.
+ */
+const STORE_READ = /external\(\s*(['"])([^'"]+)\1\s*,\s*(['"])([^'"]+)\3\s*\)((?:\?\.)?\[\w+\](?:\??\.[\w$]+)?)?/g;
+const storeNames = new Map(); // entity and path -> the name its value goes by
+const storesOfClasses = (framework, metadata, sm) => {
+    if (!metadata) return null;
+    if (metadata._classStores !== undefined) return metadata._classStores;
+    metadata._classStores = null;
+    framework._computeDeps(metadata);
+    const reads = (metadata._extReads || []).filter((e) => e[5]);
+    if (!reads.length) return null;
+    for (const e of reads) {
+        const key = `${e[0]} ${e[1]}`;
+        if (!storeNames.has(key)) storeNames.set(key, `_wfs${storeNames.size}`);
+        e[6] = storeNames.get(key);
+    }
+    const classes = [];
+    for (const evaluator of metadata.classEvaluators || []) {
+        const code = framework._normalizeStoreShorthands(framework._quoteHyphenKeys(evaluator.expression || ''));
+        if (!code.includes('external(')) continue;
+        // Each read takes its name ($ for a value the row's other bindings
+        // read too); what is left has to be item fields and component state
+        // by name alone.
+        const named = code.replace(STORE_READ, (match, q, entity, p, path, key = '') =>
+            (reads.find((e) => e[0] === entity && e[1] === path)?.[6] || '$') + key);
+        const left = code.replace(STORE_READ, '0').replace(/'(\\.|[^'\\])*'|"(\\.|[^"\\])*"/g, "''");
+        const vars = framework._extractExpressionVars(named);
+        const names = vars.filter((name) => !/^_wfs\d/.test(name));
+        const run = !/[.[`$]|[\w$)]\s*\(/.test(left) && !named.includes('$')
+            && !names.some((name) => name[0] === '_' || sm.computed?.[name] || sm._originalComputedFunctions?.has(name))
+            && framework._compileMergedCtxEvaluator(named, vars, true);
+        if (!run) return null;
+        classes.push([evaluator, names, run, { expression: named }]);
+    }
+    for (const [evaluator] of classes) evaluator._followed = true;
+    return (metadata._classStores = { reads, classes });
+};
+
 // Shared text directWriter. The target element lives on the graph node
 // (node.dwEl, set at stamp time) and the field name is node.key, so this single
 // module-level function replaces the per-row closure that _stampDirectText used
@@ -292,7 +345,7 @@ export const ListRendererMethods = {
             this._mountComponentLists(entry, instance);
         }
 
-        this._setupListEventDelegation(listElements, false, instance);
+        this._setupListEventDelegation(listElements, instance);
     },
 
     /**
@@ -330,13 +383,11 @@ export const ListRendererMethods = {
             }
         }
 
-        this._setupListEventDelegation(listElements, false, null);
+        this._setupListEventDelegation(listElements, null);
     },
 
     /**
-     * Mount one component's lists. The rendered-component bookkeeping feeds
-     * _hasRendered in _render; there is no batch or update arbitration. A
-     * discovered list mounts unconditionally.
+     * Mount one component's lists. A discovered list mounts unconditionally.
      * @private
      */
     _mountComponentLists([componentId, componentLists], instance = null) {
@@ -353,15 +404,9 @@ export const ListRendererMethods = {
         }
         if (allInitialized) return;
 
-        this._actuallyRenderedComponents = this._actuallyRenderedComponents || new Set();
-        this._actuallyRenderedComponents.add(componentId);
-        if (this._componentsToUpdate) {
-            this._componentsToUpdate.add(componentId);
-        }
-
         for (const list of componentLists) {
             try {
-                this._processList(list, currentInstance, false);
+                this._processList(list, currentInstance);
             } catch (error) {
                 this._handleError(`Error updating list: ${list.path}`, error, currentInstance);
             }
@@ -372,13 +417,8 @@ export const ListRendererMethods = {
      * Helper for event delegation setup (shared by sync and async versions)
      * @private
      */
-    _setupListEventDelegation(listElements, restrictToChangedComponents, instance) {
-        const bcc = this._batchChangedComponents;
-        const listsToProcess = (restrictToChangedComponents && bcc) ?
-            listElements.filter(list => list && bcc.has(list.componentId)) :
-            listElements;
-
-        for (const list of listsToProcess) {
+    _setupListEventDelegation(listElements, instance) {
+        for (const list of listElements) {
             if (!list) continue;
 
             const { element, componentId, path } = list;
@@ -411,7 +451,6 @@ export const ListRendererMethods = {
      * Process a list with enhanced optimizations
      * @param {Object} list - The list configuration object
      * @param {Object} instance - The component instance
-     * @param {boolean} forceUpdate - Whether to force a full update
      * @returns {void}
      * @private
      */
@@ -421,8 +460,7 @@ export const ListRendererMethods = {
      * Resolve a top-level list's source array for the render diff without the
      * list context's resolveData cache: external(…) through the external fn,
      * everything else (state path / computed: / bare computed) through getValue.
-     * Returns a fresh copy (matching resolveData's snapshot semantics) so
-     * element._previousData stays a frozen snapshot for change detection.
+     * Returns a fresh copy (matching resolveData's snapshot semantics).
      * @private
      */
     _resolveListSourceData(path, instance) {
@@ -560,10 +598,6 @@ export const ListRendererMethods = {
                     if (context) {
                         context.element = element;
                         element._listContext = context;
-
-                        // Store explicit parent reference on list item
-                        listItem._parentContext = parentContext;
-                        listItem._itemIndex = itemIndex;
                     }
                 }
             }
@@ -654,7 +688,7 @@ export const ListRendererMethods = {
         return context;
     },
 
-    _processList(list, instance, forceUpdate = false) {
+    _processList(list, instance) {
         const {element, path} = list;
 
         const context = this.mountList(element, path, instance);
@@ -671,20 +705,11 @@ export const ListRendererMethods = {
             ? context.resolveData()
             : this._resolveListSourceData(path, instance);
 
-        // SSR builds: adopted/hydrated lists are not mapArray-backed, so a
-        // fingerprint/sparse diff arbitrates their re-renders. Lives in
-        // ssr-list.js (module dropped from the 12 non-SSR variants); returns
-        // true when the update was handled or no render is needed.
-        if (__FEATURE_SSR__) {
-            if (this._ssrListDiff(element, path, instance, context, data, forceUpdate)) {
-                return;
-            }
-        }
+        if (__FEATURE_SSR__ && this._ssrListUnchanged(element, data)) return;
 
-        // Non-SSR: this tail is only reached for a first mount (mapArray not
-        // yet initialized) or a forced template rerender; mounted lists
-        // return at the MAPARRAY EARLY EXIT above and update through their
-        // own effects. Both cases must render; nothing to arbitrate.
+        // A first mount, a forced template rerender, or an adopted list whose
+        // data changed. Mounted lists return at the MAPARRAY EARLY EXIT above
+        // and update through their own effects.
         this._renderList(element, data, context, instance);
     },
 
@@ -745,11 +770,7 @@ export const ListRendererMethods = {
         // (per-item effects + element-local records paint them, and they GC with
         // the removed element), so list items never carry contexts needing an
         // explicit registry sweep here.
-        const itemsHaveContextsNeedingCleanup = false;
-
-        // Quick check: if no directives and no contexts needing cleanup, skip expensive element collection
-        // Binding contexts don't need cleanup - they're in WeakMap and auto-GC when elements are removed
-        if (!hasCustomDirectives && !itemsHaveContextsNeedingCleanup) {
+        if (!hasCustomDirectives) {
             // NOTE: per-item effect disposal is NOT done here; the mapArray
             // reconciler already disposed every removed row's effect (via
             // _disposeRow) before calling onBulkRemove (this function's only
@@ -816,7 +837,7 @@ export const ListRendererMethods = {
         // such element (_directiveEls), so only those are visited: a row with
         // none costs nothing. Without that component, every row is walked.
         // Must be synchronous as directives may have cleanup side effects
-        if (hasCustomDirectives) {
+        {
             const list = items[0].parentElement;
             const ownerEl = list && this._getComponentElement(list);
             const owner = ownerEl && this.componentInstances.get(ownerEl.dataset.componentId);
@@ -914,9 +935,9 @@ export const ListRendererMethods = {
         // The templates the renderer puts back are its own, not another
         // library's change.
         el._wfOwnTemplates = templates;
-        // Mounted and rendered from its data directly: a list adopted from
-        // server rows was diffed against them (_ssrListDiff), and those rows
-        // are gone; from here it is a rendered list like any other.
+        // Mounted and rendered from its data directly: the server rows a list
+        // may have adopted are gone; from here it is a rendered list like any
+        // other.
         const context = this.mountList(el, path, instance);
         if (context) this._renderList(el, this._resolveListSourceData(path, instance), context, instance);
     },
@@ -999,13 +1020,7 @@ export const ListRendererMethods = {
             // Initialize mapArray rendering
             // Once initialized, mapArray handles all updates automatically via Effects
             this._renderListWithMapArray(element, data, context, instance);
-            return;
         }
-
-        // mapArray already initialized - it handles updates via Effects
-        // Just update _previousData for compatibility with other code paths
-        element._previousData = data;
-        element._previousDataLength = data.length;
     },
     // NOTE: Context-mode rendering code was removed - mapArray is the only list rendering path.
 
@@ -1077,21 +1092,6 @@ export const ListRendererMethods = {
             if (__DEV__) console.error('[WildflowerJS] stateManager.mapArray not available - list rendering requires a component with stateManager');
             return;
         }
-        // A static dispatcher reused by this mount: renew the liveness tag its
-        // last dispose released (see wrappedDispose), so its stamps count as a
-        // live list again.
-        const _reused = element._wfListSinkDispatcher;
-        if (_reused && !_reused.computedRows && _reused.tag && _reused.tag.disposed && sm.listTag) {
-            _reused.tag = sm.listTag(element);
-            // A NEW sink function for the new life: stamps the previous
-            // mount left on items (possibly items this list no longer
-            // renders) keep the old function and its released tag, so they
-            // stay dead instead of coming back with the renewed one.
-            const impl = _reused._sinkImpl || (_reused._sinkImpl = _reused.sink);
-            _reused.sink = (rawItem, key) => impl(rawItem, key);
-            _reused.sink._wfList = _reused.tag;
-        }
-
         // The template key, taken before anything touches the template and
         // before the SSR path returns, so a hydrated list (and the nested
         // lists that derive their key from it) is keyed too.
@@ -1244,12 +1244,6 @@ export const ListRendererMethods = {
                 }
             }
 
-            // Store on element for force-re-render edge case
-            element._templatesByType = templatesByType;
-            element._defaultPolyTemplate = defaultPolyTemplate;
-            element._compiledMetaByType = compiledMetaByType;
-            element._templateKeyProp = templateKeyProp;
-
             // Use the default template (or the first typed one) as the base templateContent/compiledMetadata
             // This ensures the "no template found" check below passes
             if (defaultPolyTemplate) {
@@ -1389,9 +1383,28 @@ export const ListRendererMethods = {
 
         // Get key property
         const keyProp = this._getAttr(element, 'key') || 'id';
+        // As many items as server rows, some still the ones read from the page.
+        const ssrInPlace = __FEATURE_SSR__ && ssrPlace !== null && data?.length === ssrAdoptedSweepSkip.size
+            && data.some((item) => item == null || item[keyProp] === undefined);
 
         // Track item elements for cleanup
         const itemElements = new Map();
+
+        // A template with data-render on the row's own element: the list keeps
+        // a hidden row's element, and `placeOf` is what stands in its place on
+        // the page, the row or its placeholder. Null when no row can hide.
+        const hidesRows = [...(isPolymorphic && compiledMetaByType ? compiledMetaByType.values() : [compiledMetadata])]
+            .some((metadata) => metadata?.renders?.some((binding) => binding.elementPath?.length === 0));
+        const placeOf = hidesRows ? (row) => row?._renderContexts?.find((rc) => rc.context._rowRoot)?.context.placeholder || row : null;
+        // Rows on the page and hidden ones.
+        const rowCount = () => (hidesRows ? context._length : element.children.length);
+        // Every row, in order: the page does not hold the hidden ones.
+        const allRows = () => {
+            if (!hidesRows) return element.children;
+            const rows = [];
+            for (const row of element._wfListSinkDispatcher?.rows.values() || []) rows[row._listIndex] = row;
+            return rows.filter(Boolean);
+        };
 
         // Remove <template> from DOM after extraction; it's no longer needed.
         // Template content is already cached; keeping it in children causes off-by-one
@@ -1476,7 +1489,7 @@ export const ListRendererMethods = {
             if (!isNestedList && element._forceTemplateRerender) {
                 queueMicrotask(() => {
                     if (element._forceTemplateRerender && element.isConnected) {
-                        self._processList({ element, path: listPath, componentId: instance?.id }, instance, false);
+                        self._processList({ element, path: listPath, componentId: instance?.id }, instance);
                     }
                 });
             }
@@ -1630,10 +1643,7 @@ export const ListRendererMethods = {
                 // on an object item anyway.
                 if (itemProxy !== null && typeof itemProxy === 'object' && v in itemProxy) return;
                 if (!instance?.state || !(v in instance.state)) return;
-                if (sm?.computed?.[v]) {
-                    sm._registerComponentDep('computed:' + v);
-                    return;
-                }
+                if (sm?.computed?.[v]) return;
                 // Skip if this var is only used in class bindings
                 // (refresh effect handles it)
                 if (element._classOnlyCompDeps?.has(v)) return;
@@ -1701,7 +1711,7 @@ export const ListRendererMethods = {
                     && !(d.lookup && originalComputeds && d.reads.some((v) => originalComputeds.has(v)))) return;
                 const code = self._normalizeStoreShorthands(d.code);
                 const vars = self._extractExpressionVars(code);
-                const row = self._buildClassMergedCtxLazy(itemProxy, instance?.state, instance, currentIndex, element.children.length, context);
+                const row = self._buildClassMergedCtxLazy(itemProxy, instance?.state, instance, currentIndex, rowCount(), context);
                 try {
                     self._getCompiledExpression(code, vars, 'lookup')(
                         ...vars.map((v) => v === 'external' ? self._getExternalFn(instance) : row[v]));
@@ -1754,43 +1764,52 @@ export const ListRendererMethods = {
                 if (!followed.has(chain) && inState(chain, itemProxy)) follow(chain)();
             }
             // Store fields the row names directly ($store.field): read each
-            // one here so the list's shared-deps effect follows it. The
-            // entity is looked up once per template and kept while it is
-            // still registered; a miss (not registered yet, or a plugin)
-            // takes the full resolver each time.
+            // one here so the list's shared-deps effect follows it, but for
+            // those the store class effect follows.
             const ext = effectMeta._extReads;
             if (ext && instance) {
+                const ofClasses = classStores(effectMeta);
                 for (let i = 0; i < ext.length; i++) {
-                    const e = ext[i];
-                    let t = e[2];
-                    if (!t || self.componentInstances.get(t.id) !== t) t = e[2] = self._externalFindTarget(e[0]) || null;
-                    if (!t) { self._resolveExternalValue(e[0], e[1], instance.id); continue; }
-                    let value = null;
-                    try { value = self._externalResolveTargetValue(t, e[1]); } catch (err) { /* read only for tracking */ }
-                    // A map or an array, or nothing yet: what is inside is
-                    // followed too, as it is in component state.
-                    if (e[5] && (value === null || value === undefined || typeof value === 'object')) {
-                        if (e[4]?.state !== t.state) {
-                            const path = e[1].replace(/^computed:/, '');
-                            e[4] = { key: `${t.id} ${path} ${e[3]}`, parts: path.split('.'), inner: e[3], state: t.state };
-                        }
-                        follow(e[4])();
-                    }
+                    if (!ofClasses?.reads.includes(ext[i])) readStore(ext[i], true);
                 }
             }
         };
+        // A store field an _extReads entry names: its value, and with `deep`
+        // the tracked value of what is inside a map or an array, or nothing
+        // yet, as it is followed in component state. The entity is looked up
+        // once per template and kept while it is still registered; a miss
+        // (not registered yet, or a plugin) takes the full resolver each time.
+        const readStore = (e, deep) => {
+            let t = e[2];
+            if (!t || self.componentInstances.get(t.id) !== t) t = e[2] = self._externalFindTarget(e[0]) || null;
+            if (!t) {
+                const held = self._resolveExternalValue(e[0], e[1], instance.id);
+                return [held, deep && held && typeof held === 'object' ? { entries: followEntries(sm, held, e[3]) } : undefined];
+            }
+            let value = null;
+            try { value = self._externalResolveTargetValue(t, e[1]); } catch (err) { /* read only for tracking */ }
+            if (!deep || (value !== null && value !== undefined && typeof value !== 'object')) return [value];
+            if (e[4]?.state !== t.state) {
+                const path = e[1].replace(/^computed:/, '');
+                e[4] = { key: `${t.id} ${path} ${e[3]}`, parts: path.split('.'), inner: e[3], state: t.state };
+            }
+            return [value, follow(e[4])()];
+        };
+        // A server row that waits for its store is painted by the list's own
+        // effect, classes and all.
+        const classStores = (metadata) => (__FEATURE_SSR__ && ssrRows ? null : storesOfClasses(self, metadata, sm));
 
-        // Computed/external templates (fast-touch classification bails: computed
-        // reads, component-state reads in non-class bindings, nested paths):
-        // instead of one effect per row, ONE stable per-list effect carries the
-        // shared deps and a rows-Map dispatcher carries the item leaves; both
-        // discovered at runtime by walking each row's deps under a tracking
-        // frame (sm.runInListFrame). DOM application is always UNTRACKED (the
-        // walk is the sole dep source); item-leaf writes dispatch the one row
-        // through the sink, shared-dep changes re-apply every live row.
+        // The list's dispatcher: a write to an item field repaints that item's
+        // row. A template whose every read is a flat item field registers those
+        // fields as they are, and a write repaints only the bindings that read
+        // the field. Any other template (computed reads, component state,
+        // nested paths) has its reads found by walking each row under a
+        // tracking frame (sm.runInListFrame): item fields go to the sink, and
+        // what the rows share goes to ONE stable effect per list, which
+        // repaints every live row.
         const ensureComputedDispatcher = (sampleProxy) => {
-            let d = element._wfListSinkDispatcher;
-            if (d) return d.computedRows ? d : null;
+            const existing = element._wfListSinkDispatcher;
+            if (existing) return existing;
             const rows = new Map();          // raw item -> row element
             const rawStamps = new Map();     // raw item -> Set<stamped prop> (cleanup)
             const _rowCtx = {
@@ -1818,9 +1837,6 @@ export const ListRendererMethods = {
             // upgrade every per-frame write re-pays the full per-write
             // onStateChange dispatch the sink's fall-through triggers.
             const _safe = compiledMetadata ? self._retireSafe(sm, instance) : false;
-            // The rendering component's beforeUpdate runs ahead of a row
-            // write, which reaches the DOM with the write.
-            const _before = !!(instance && instance.definition && typeof instance.definition.beforeUpdate === 'function');
             // Applies the one targeted DOM write; returns the written element,
             // or null when the leaf can't be handled (unresolvable/custom/multi
             // target) and the caller must fall through to the full-row apply.
@@ -1831,6 +1847,7 @@ export const ListRendererMethods = {
                     if (!el || el._isCustomEl === true) return null;
                     const v = rowProxy[key];
                     el.textContent = v == null ? '' : String(v);
+                    listBoundElements.add(el);
                     return el;
                 }
                 // style | attr: every target must resolve to ONE non-custom element.
@@ -1860,19 +1877,24 @@ export const ListRendererMethods = {
                 }
                 return el;
             };
-            // Full generic row application: renders first (structure), then the
-            // generic executor chain, then the class/style/attr fast paths.
-            // Runs untracked.
-            const applyRowFull = (rowEl, rowProxy) => {
+            // Repaint a row: renders first (they change its structure), then
+            // text, html, model and show, then class, style and attr. With a
+            // `key`, only the bindings that read that item field are repainted;
+            // a render that flips repaints the whole row, since the revealed
+            // subtree needs every binding at its current value.
+            const applyRow = (rowEl, rowProxy, key = null) => {
                 // Polymorphic rows carry their own compiled metadata; a row
                 // without any metadata has nothing to apply (parity with the
                 // effect path's `if (effectMeta)` gate).
                 const md = __FEATURE_SSR__ && ssrRows && rowEl._ssrLate ? self._ssrRowMetadata(rowEl, compiledMetadata)
                     : (isPolymorphic && rowEl._compiledMetadata) || compiledMetadata;
                 if (!md) return;
+                // A server row waiting for its store binds a filtered program.
+                if (__FEATURE_SSR__ && ssrRows && rowEl._ssrLate) key = null;
                 const idx = rowEl._listIndex | 0;
-                const dataLen = element.children.length;
-                if (md.renders?.length > 0 && rowEl._renderContexts) {
+                const dataLen = rowCount();
+                if (md.renders?.length > 0 && rowEl._renderContexts
+                    && (key === null || md.renders.some((r) => bindingReads(r, key)))) {
                     _rowCtx.componentState = instance?.state || {};
                     _rowCtx.componentInstance = instance;
                     _rowCtx.itemIndex = idx;
@@ -1883,17 +1905,21 @@ export const ListRendererMethods = {
                     if (changed) {
                         rowEl._cachedElementsArray = null;
                         rowEl._bindingElements = null;
+                        key = null;
                     }
                 }
-                self._bindWithCompiledMetadata(rowEl, rowProxy, md, context, idx, context);
+                self._bindWithCompiledMetadata(rowEl, rowProxy, md, context, idx, context, key);
+                if (key !== null) {
+                    // null when the row root carries style or attr bindings,
+                    // whose reads are not separable: always re-applied.
+                    const decorReads = self._extractDecorativeReadProps(md);
+                    if (decorReads !== null && !decorReads.has(key)) return;
+                }
                 const cs = sm.untrack(() => buildComponentState());
                 self._applyRowDecor(rowEl, rowProxy, md, idx, dataLen, cs, instance, context);
             };
             const dispatcher = {
                 rows,
-                spec: { emitters: [], rootProp: null },
-                stampProps: null,
-                computedRows: true,
                 rawStamps,
                 listEffect: null,
                 frame: null,
@@ -1903,12 +1929,10 @@ export const ListRendererMethods = {
                 // another list renders the same items the graph joins the two
                 // stamps while both are live, and replaces a disposed one.
                 tag: sm.listTag ? sm.listTag(element) : null,
-                stampLeaf: () => { /* runtime stamps only (frame.stamp) */ },
                 // Both slots live on the same node (dual-stamp): the pure-leaf
                 // fast path may have upgraded a stamped leaf to a suppressing
                 // direct writer. Clears pass this list's sink/owner so a list
                 // sharing the item keeps its own stamp.
-                clearLeaf: (proxy, prop) => { sm.clearDirectWriter(proxy, prop); sm.clearListSink(proxy, prop, dispatcher.sink); },
                 clearRowStamps: (raw) => {
                     const u = dispatcher.uniformStamps;
                     if (u) {
@@ -1978,7 +2002,6 @@ export const ListRendererMethods = {
                 if (!rowEl.isConnected && !rowEl._renderContexts) return;
                 const rowProxy = rowEl._itemData;
                 if (!rowProxy) return;
-                if (_before) self._beforeRowWrite(instance);
                 // Kind-pure leaf: one targeted DOM write, skip the full-row
                 // re-apply, and upgrade the leaf to a SUPPRESSING direct writer
                 // (dual-stamp: the sink stays for self-heal, so a stale writer
@@ -2012,14 +2035,14 @@ export const ListRendererMethods = {
                 // computeds), and a tracked apply would re-grow per-row stamp
                 // Sets through frame.stamp for nothing.
                 if (dispatcher.uniformStamps) {
-                    sm.untrack(() => applyRowFull(rowEl, rowProxy));
+                    sm.untrack(() => applyRow(rowEl, rowProxy, key));
                     return;
                 }
                 // Apply UNDER the frame: reads partition as they go (item leaves
                 // re-stamp, new shared deps link), which is dep-drift handling
                 // with the exact evaluation economy of the old per-row effect's
                 // tracked rebind: one evaluation per update, no separate walk.
-                sm.runInListFrame(dispatcher.listEffect, dispatcher.frame, () => applyRowFull(rowEl, rowProxy));
+                sm.runInListFrame(dispatcher.listEffect, dispatcher.frame, () => applyRow(rowEl, rowProxy));
             };
             dispatcher.sink._wfList = dispatcher.tag;
             // The ONE stable per-list effect. Its first run is empty (edges
@@ -2037,9 +2060,9 @@ export const ListRendererMethods = {
                     if (!rowEl.isConnected && !rowEl._renderContexts) continue;
                     const rowProxy = rowEl._itemData;
                     if (rowProxy == null) continue;
-                    sm.runInListFrame(dispatcher.listEffect, dispatcher.frame, () => applyRowFull(rowEl, rowProxy));
+                    sm.runInListFrame(dispatcher.listEffect, dispatcher.frame, () => applyRow(rowEl, rowProxy));
                 }
-            }, { stable: true, name: 'wf-list-shared-deps' });
+            }, { stable: true, name: 'wf-list-shared-deps', paints: true });
             dispatcher.dispose = () => {
                 try { dispatcher.listEffect(); } catch (e) { /* already disposed */ }
                 for (const raw of rawStamps.keys()) dispatcher.clearRowStamps(raw);
@@ -2071,391 +2094,15 @@ export const ListRendererMethods = {
             return true;
         };
 
-        // Register a row's sink-covered leaves on the per-list dispatcher at
-        // CREATION: pure text/style/attr leaves (exclusive, one element; may
-        // take a suppressing direct writer under the retire-safe gate),
-        // decorative shared leaves (class/style/attr via the evaluator fast
-        // paths), and show/html/model leaves (via the per-kind executors).
-        // Reuses the list's existing dispatcher when one is present, so
-        // single-added rows join the same routing as bulk-created ones. The
-        // onRemove/onBulkRemove/onItemUpdate dispatcher bookkeeping is generic
-        // over stampProps.
+        // Register a new row with the list's dispatcher, building the
+        // dispatcher on the first row.
         const registerRowLeafSinks = (itemEl, itemProxy) => {
             if (!sm.setListSink) return;
             if (!compiledMetadata && !isPolymorphic) return;
-            let dispatcher = element._wfListSinkDispatcher;
-            if (dispatcher && dispatcher.computedRows) {
-                registerComputedRow(itemEl, itemProxy);
-                return;
+            if (!isPolymorphic && compiledMetadata._reactiveGraphFastTouch === undefined) {
+                compiledMetadata._reactiveGraphFastTouch = self._computeReactiveGraphFastTouch(compiledMetadata, instance, itemProxy);
             }
-            // Polymorphic lists: per-row metadata through the computed
-            // dispatcher (applyRowFull/registerWalk resolve
-            // rowEl._compiledMetadata; the kind-pure fast path is skipped, as
-            // the list-level classifier caches don't describe any one row).
-            if (isPolymorphic) {
-                registerComputedRow(itemEl, itemProxy);
-                return;
-            }
-            if (!dispatcher) {
-                if (compiledMetadata._reactiveGraphFastTouch === undefined) {
-                    compiledMetadata._reactiveGraphFastTouch = self._computeReactiveGraphFastTouch(compiledMetadata, instance, itemProxy);
-                }
-                if (!compiledMetadata._reactiveGraphFastTouch) {
-                    // Computed/external template: runtime-discovered dependency
-                    // surface via the tracking frame + ONE stable per-list effect.
-                    registerComputedRow(itemEl, itemProxy);
-                    return;
-                }
-                // Retire-ELIGIBLE templates build the same general dispatcher
-                // here: a path census showed eligible templates rendered through
-                // the normal (non-bulk) path never reached the onDeferredEffects
-                // retire branch and fell to full per-row effects. The retire
-                // branch reuses this dispatcher when it runs first, and vice
-                // versa; whichever path sees the list first constructs it.
-                // Kind-pure leaves: text/style/attr fields bound to exactly one
-                // element and read by no other binding.
-                if (compiledMetadata._reactiveGraphPureLeaves === undefined) {
-                    compiledMetadata._reactiveGraphPureLeaves = self._computeReactiveGraphPureLeaves(compiledMetadata, itemProxy);
-                }
-                if (compiledMetadata._reactiveGraphPureText === undefined) {
-                    compiledMetadata._reactiveGraphPureText = self._computeReactiveGraphPureText(compiledMetadata);
-                }
-                const pureLeaves = compiledMetadata._reactiveGraphPureLeaves;
-                const pureText = compiledMetadata._reactiveGraphPureText;
-                // Sink-covered shared leaves: flat item props whose every reader
-                // is a kind the dispatcher applier owns: class/style/attr
-                // (decorative, via the evaluator fast paths) and show/html/model
-                // (via the per-kind executors under untrack). A field also read
-                // by a render, by ANY text binding, or by any root binding stays
-                // HEAVY and routes the template through the computed dispatcher:
-                // the sink's text spec covers only PURE text leaves (a text+class
-                // shared field stamped here would leave its text node permanently
-                // stale; list-text-class-shared-field.test.js pins this), renders
-                // can restructure the row, and row-root binding semantics
-                // (including root class drop-out) live in the full-rebind
-                // executor chain (list-class-binding-reactivity pins that a
-                // stamped root class misses drop-out).
-                if (compiledMetadata._decoStampProps === undefined) {
-                    let deco = null;
-                    let smh = null;
-                    let smhReads = null;
-                    let rndr = null;
-                    let renderReads = null;
-                    if (compiledMetadata._reactiveGraphFastTouch) {
-                        const heavy = new Set();
-                        const collectHeavy = (deps) => {
-                            if (!deps || deps.kind === 'skip') return;
-                            const reads = deps.reads || [];
-                            for (let i = 0; i < reads.length; i++) heavy.add(reads[i]);
-                            if (deps.paths) for (let i = 0; i < deps.paths.length; i++) heavy.add(deps.paths[i]);
-                        };
-                        for (const arr of [compiledMetadata.bindings]) {
-                            if (!arr) continue; for (const b of arr) collectHeavy(b._deps);
-                        }
-                        // ALL root-binding reads are heavy, INCLUDING the root
-                        // class: row-root class drop-out routes through the
-                        // full-rebind decor pass
-                        // (_applyRowDecor -> _applyClassBindingsToRow -> applyClass),
-                        // and a stamped root class would miss removals
-                        // (list-class-binding-reactivity pins this).
-                        if (compiledMetadata.rootBindings?._deps) {
-                            for (const d of compiledMetadata.rootBindings?._deps) collectHeavy(d);
-                        }
-                        const fastSet = new Set(compiledMetadata._reactiveGraphFastTouch);
-                        // Flat root-name read set for a group of binding arrays
-                        // (skips positionals/computed:/props:, strips negation,
-                        // roots dotted paths; nested reads cannot survive the
-                        // fast-touch classification anyway).
-                        const collectFlatReads = (arrays) => {
-                            let set = null;
-                            for (const arr of arrays) {
-                                if (!arr || !arr.length) continue;
-                                for (const b of arr) {
-                                    const d = b._deps;
-                                    if (!d || d.kind === 'skip') continue;
-                                    const all = d.paths ? (d.reads || []).concat(d.paths) : (d.reads || []);
-                                    for (let i = 0; i < all.length; i++) {
-                                        let p = all[i];
-                                        if (!p || typeof p !== 'string') continue;
-                                        if (p.startsWith('_') || p.startsWith('computed:') || p.startsWith('props:')) continue;
-                                        if (p.startsWith('!')) p = p.slice(1);
-                                        if (!p) continue;
-                                        const dot = p.indexOf('.');
-                                        if (dot !== -1) p = p.slice(0, dot);
-                                        (set || (set = new Set())).add(p);
-                                    }
-                                }
-                            }
-                            return set;
-                        };
-                        // Decorative (class/style/attr) leaves. Class-read
-                        // fields are deco-stampable because every class channel
-                        // applies through the applyClass kernel (diff-tracked,
-                        // drop-out correct), so the deco arm's class re-apply
-                        // removes dropped classes; the drop-out matrix in
-                        // list-applier-contracts.test.js pins this. Applier
-                        // coverage guard: only stamp when the evaluator fast
-                        // paths cover every decorative binding present.
-                        const decoReadsAll = self._extractDecorativeReadProps(compiledMetadata);
-                        if (decoReadsAll) {
-                            const covered =
-                                (!(compiledMetadata.styleBindings && compiledMetadata.styleBindings.length) || (compiledMetadata.styleEvaluators && compiledMetadata.styleEvaluators.length)) &&
-                                (!(compiledMetadata.attrBindings && compiledMetadata.attrBindings.length) || (compiledMetadata.attrEvaluators && compiledMetadata.attrEvaluators.length)) &&
-                                (!(compiledMetadata.classBindings && compiledMetadata.classBindings.length) || (compiledMetadata.classEvaluators && compiledMetadata.classEvaluators.length));
-                            if (covered) {
-                                for (const p of decoReadsAll) {
-                                    if (!heavy.has(p) && fastSet.has(p) && !(pureLeaves && pureLeaves.has(p))) {
-                                        (deco || (deco = [])).push(p);
-                                    }
-                                }
-                            }
-                        }
-                        const stampable = (readSet, out) => {
-                            if (!readSet) return out;
-                            for (const p of readSet) {
-                                if (!heavy.has(p) && fastSet.has(p) && !(pureLeaves && pureLeaves.has(p))) {
-                                    (out || (out = [])).push(p);
-                                }
-                            }
-                            return out;
-                        };
-                        // Show/html/model leaves (non-root: root reads are heavy
-                        // above). The executors need no compiled evaluators, so
-                        // there is no coverage guard.
-                        smhReads = collectFlatReads([compiledMetadata.shows, compiledMetadata.htmlBindings, compiledMetadata.models]);
-                        smh = stampable(smhReads, smh);
-                        // data-render leaves (non-root). On a condition flip the
-                        // applier's render arm re-applies the WHOLE row generically
-                        // (the revealed subtree needs every binding kind at current
-                        // values), so render coverage does not depend on the other
-                        // fields being sink-covered.
-                        renderReads = collectFlatReads([compiledMetadata.renders]);
-                        rndr = stampable(renderReads, rndr);
-                    }
-                    compiledMetadata._decoStampProps = deco;
-                    compiledMetadata._smhStampProps = smh;
-                    compiledMetadata._smhReads = smhReads;
-                    compiledMetadata._renderStampProps = rndr;
-                    compiledMetadata._renderReads = renderReads;
-                }
-                const decoProps = compiledMetadata._decoStampProps;
-                const smhProps = compiledMetadata._smhStampProps;
-                const smhReads = compiledMetadata._smhReads;
-                const renderProps = compiledMetadata._renderStampProps;
-                const renderReads = compiledMetadata._renderReads;
-                // Nothing sink-stampable at all (e.g. every text binding is an
-                // expression): the whole template is heavy, so route it through
-                // the computed dispatcher like any other heavy template (the
-                // per-row effect fallback this used to rely on is gone).
-                if ((!pureLeaves || pureLeaves.size === 0) && (!decoProps || decoProps.length === 0)
-                    && (!smhProps || smhProps.length === 0) && (!renderProps || renderProps.length === 0)) {
-                    registerComputedRow(itemEl, itemProxy);
-                    return;
-                }
-                const spec = getPureTextSpec(pureText || new Map()) || { emitters: [], rootProp: null };
-                // Kind-armed applier (mirrors the retire branch): targeted text,
-                // then show/html/model through the per-kind executors, then
-                // decorative re-apply through the evaluator fast paths; each arm
-                // skipped when the changed leaf feeds none of its bindings.
-                const classEvals = compiledMetadata.classEvaluators;
-                const styleEvals = compiledMetadata.styleEvaluators;
-                const attrEvals = compiledMetadata.attrEvaluators;
-                const hasClass = !!(classEvals && classEvals.length);
-                const hasStyle = !!(styleEvals && styleEvals.length);
-                const hasAttr = !!(attrEvals && attrEvals.length);
-                const hasDeco = hasClass || hasStyle || hasAttr;
-                const decoReads = hasDeco
-                    ? self._extractDecorativeReadProps(compiledMetadata) : null;
-                const hasSmh = !!(smhProps && smhProps.length);
-                const hasRenders = !!(renderProps && renderProps.length);
-                // Reusable executor ctx (per dispatcher; sink applies are
-                // synchronous, mirroring ListItemBinding's _reusableBindCtx).
-                const _armCtx = (hasSmh || hasRenders) ? {
-                    componentState: null, componentInstance: null, itemIndex: 0,
-                    listLength: 0, listContext: null, propsData: null
-                } : null;
-                const applyRow = (hasDeco || hasSmh || hasRenders)
-                    ? (rowEl, rawItem, key) => {
-                        const applyAll = key == null || key === '__ALL__';
-                        // data-render arm FIRST (it can restructure the row).
-                        // Skipped when the row carries no render contexts; the
-                        // effect path skips those rows the same way. On a flip,
-                        // re-apply the WHOLE row through the generic executor
-                        // chain (the revealed subtree needs every binding kind
-                        // at current values, the exact post-render sequence of
-                        // the per-row effect), then return: the arms below would
-                        // be redundant.
-                        if (hasRenders && (applyAll || renderReads.has(key)) && rowEl._renderContexts) {
-                            let structureChanged = false;
-                            sm.untrack(() => {
-                                const rowProxy = rowEl._itemData || rawItem;
-                                _armCtx.componentState = instance?.state || {};
-                                _armCtx.componentInstance = instance;
-                                _armCtx.itemIndex = rowEl._listIndex | 0;
-                                _armCtx.listLength = element.children.length;
-                                _armCtx.listContext = context;
-                                _armCtx.propsData = instance?._propsData;
-                                structureChanged = self._executeRenders(rowEl._renderContexts, rowProxy, _armCtx);
-                                if (structureChanged) {
-                                    // DOM structure changed: invalidate BOTH cached
-                                    // element arrays (consumers read either), then
-                                    // rebind generically so every binding applies
-                                    // (the full-rebind chain has no targeted filter
-                                    // (only the smh executors filter, and only
-                                    // inside their own scoped window).
-                                    rowEl._cachedElementsArray = null;
-                                    rowEl._bindingElements = null;
-                                    const idx = rowEl._listIndex | 0;
-                                    const dataLen = element.children.length;
-                                    self._bindWithCompiledMetadata(rowEl, rowProxy, compiledMetadata, context, idx, context);
-                                    const cs = buildComponentState();
-                                    self._applyRowDecor(rowEl, rowProxy, compiledMetadata, idx, dataLen, cs, instance, context);
-                                }
-                            });
-                            if (structureChanged) return;
-                        }
-                        applyRowTextUpdate(spec, self._rowElements(rowEl), rawItem, rowEl, key);
-                        if (hasSmh && (applyAll || smhReads.has(key))) {
-                            sm.untrack(() => {
-                                const els = self._rowElements(rowEl);
-                                if (!els) return;
-                                const rowProxy = rowEl._itemData || rawItem;
-                                _armCtx.componentState = instance?.state || {};
-                                _armCtx.componentInstance = instance;
-                                _armCtx.itemIndex = rowEl._listIndex | 0;
-                                _armCtx.listLength = element.children.length;
-                                _armCtx.listContext = context;
-                                _armCtx.propsData = instance?._propsData;
-                                // Targeted rebind of the row's html/model/show records
-                                // through the applier engine (FILTER_KEY). Keys here are
-                                // flat item props (fast-touch): a non-null key repaints
-                                // only records whose dep set includes it (html/show also
-                                // bypass for a computed-name reference; model does not),
-                                // so an unrelated innerHTML rewrite is skipped; applyAll
-                                // passes null to repaint every html/model/show record.
-                                self._runAppliersKeyed(els, rowProxy, compiledMetadata._appProgram, _armCtx, applyAll ? null : key);
-                            });
-                        }
-                        if (hasDeco && (applyAll || !decoReads || decoReads.has(key))) {
-                            sm.untrack(() => {
-                                const rowProxy = rowEl._itemData || rawItem;
-                                const idx = rowEl._listIndex | 0;
-                                const dataLen = element.children.length;
-                                const cs = buildComponentState();
-                                if (hasClass) self._applyClassBindingsToRow(rowEl, rowProxy, idx, dataLen, classEvals, cs, instance, context);
-                                if (hasStyle) self._applyStyleBindingsToRow(rowEl, rowProxy, idx, dataLen, styleEvals, cs, instance, context);
-                                if (hasAttr) self._applyAttrBindingsToRow(rowEl, rowProxy, idx, dataLen, attrEvals, cs, instance, context);
-                            });
-                        }
-                    }
-                    : undefined;
-                // Field -> stamp descriptor for kind dispatch. 'deco' marks a
-                // plain non-suppressing sink stamp (decorative or smh-covered
-                // leaf), never a direct writer.
-                const leafKinds = new Map();
-                if (pureLeaves) for (const [f, entry] of pureLeaves) leafKinds.set(f, entry);
-                if (decoProps) for (const f of decoProps) leafKinds.set(f, { kind: 'deco' });
-                if (smhProps) for (const f of smhProps) { if (!leafKinds.has(f)) leafKinds.set(f, { kind: 'deco' }); }
-                if (renderProps) for (const f of renderProps) { if (!leafKinds.has(f)) leafKinds.set(f, { kind: 'deco' }); }
-                // HEAVY residue: fast-touch fields the general dispatcher does
-                // NOT own (expression/shared text, root-binding reads). Such
-                // templates route through the COMPUTED dispatcher instead of
-                // keeping a per-row effect for the residue: every write to a
-                // heavy field takes the tracked full generic row apply (the old
-                // effect's rebind economy), kind-pure leaves keep the targeted
-                // fast path, and no per-row effect is ever created. The general
-                // dispatcher below is therefore only ever built FULLY covering.
-                if (compiledMetadata._reactiveGraphHeavyTouch === undefined) {
-                    compiledMetadata._reactiveGraphHeavyTouch =
-                        compiledMetadata._reactiveGraphFastTouch.filter(f => !leafKinds.has(f));
-                }
-                if (compiledMetadata._reactiveGraphHeavyTouch.length > 0) {
-                    registerComputedRow(itemEl, itemProxy);
-                    return;
-                }
-                dispatcher = createListSinkDispatcher(spec, applyRow, Array.from(leafKinds.keys()), (r) => self._rowElements(r));
-                // Liveness tag (see the computed dispatcher above).
-                dispatcher.tag = sm.listTag ? sm.listTag(element) : null;
-                dispatcher.leafKinds = leafKinds;
-                dispatcher.ownedProps = new Set(leafKinds.keys());
-                const _safe = self._retireSafe(sm, instance);
-                // A suppressing direct writer is stamped where the
-                // retire-safe gate allows. Kind-pure style/attr targets must all
-                // resolve to ONE non-custom element or the leaf falls back to
-                // the sink.
-                const resolveSingleTarget = (rowEl, els, targets) => {
-                    let el = null;
-                    for (let t = 0; t < targets.length; t++) {
-                        const tg = targets[t];
-                        let te;
-                        if (tg.isRoot) te = rowEl;
-                        else if (els && tg.elIndex !== undefined) te = els[tg.elIndex];
-                        else if (tg.elementPath && tg.elementPath.length) te = rowPathElement(rowEl, tg.elementPath);
-                        if (!te) return null;
-                        if (el === null) el = te;
-                        else if (el !== te) return null;
-                    }
-                    return el;
-                };
-                // Dual-stamp: a suppressed (directWriter) leaf ALSO carries the
-                // listSink. notifyNode consults the writer first (suppression
-                // intact); when the writer self-clears against a stale element
-                // it falls THROUGH to the sink, which applies against the live
-                // row from the rows-Map and re-stamps; the dispatcher-native
-                // self-heal that replaces the per-row effect's edge wake.
-                const baseSink = dispatcher.sink;
-                // As in the computed dispatcher: beforeUpdate runs ahead of
-                // the row's write.
-                const _hook = !!(instance && instance.definition && typeof instance.definition.beforeUpdate === 'function');
-                dispatcher.sink = (rawItem, key) => {
-                    if (_hook) {
-                        const live = dispatcher.rows.get(rawItem);
-                        if (live && live.isConnected) self._beforeRowWrite(instance);
-                    }
-                    baseSink(rawItem, key);
-                    if (_safe) {
-                        const entry = leafKinds.get(key);
-                        if (entry && entry.kind !== 'deco') {
-                            const rowEl = dispatcher.rows.get(rawItem);
-                            if (rowEl && rowEl.isConnected && rowEl._itemData) {
-                                dispatcher.stampLeaf(rowEl._itemData, rowEl, key);
-                            }
-                        }
-                    }
-                };
-                dispatcher.sink._wfList = dispatcher.tag;
-                dispatcher.stampLeaf = (proxy, rowEl, prop) => {
-                    const entry = leafKinds.get(prop);
-                    if (!entry) return;
-                    sm.setListSink(proxy, prop, dispatcher.sink);
-                    if (_safe && entry.kind !== 'deco') {
-                        if (entry.kind === 'text') {
-                            // One target by compiled path: a bulk-created row
-                            // of a plain text template carries no element
-                            // array yet, and the writer needs only this node.
-                            const tEl = self._rowElementAt(rowEl, entry.elIdx);
-                            if (tEl && tEl._isCustomEl !== true) { self._stampDirectText(sm, proxy, prop, tEl); return; }
-                        } else {
-                            const el = resolveSingleTarget(rowEl, self._rowElements(rowEl), entry.targets);
-                            if (el && el._isCustomEl !== true) {
-                                if (entry.kind === 'style') { self._stampDirectStyle(sm, proxy, prop, el, entry.cssProp); return; }
-                                self._stampDirectAttr(sm, proxy, prop, el, entry.attrName); return;
-                            }
-                        }
-                    }
-                };
-                dispatcher.clearLeaf = (proxy, prop) => {
-                    // Both slots live on the same node (dual-stamp). Passing
-                    // this list's sink keeps another list's stamp on a shared item.
-                    sm.clearDirectWriter(proxy, prop);
-                    sm.clearListSink(proxy, prop, dispatcher.sink);
-                };
-                element._wfListSinkDispatcher = dispatcher;
-            }
-            const raw = sm.toRaw(itemProxy);
-            dispatcher.rows.set(rowId(raw, itemEl), itemEl);
-            const props = dispatcher.stampProps;
-            if (props) for (let p = 0; p < props.length; p++) dispatcher.stampLeaf(itemProxy, itemEl, props[p]);
+            registerComputedRow(itemEl, itemProxy);
         };
 
 
@@ -2563,6 +2210,29 @@ export const ListRendererMethods = {
                     const other = typeof adoptKey === 'number' ? String(adoptKey)
                         : typeof adoptKey === 'string' && adoptKey.trim() !== '' && !isNaN(adoptKey) ? Number(adoptKey) : undefined;
                     if (other !== undefined && (adopted = element._ssrAdoptedByKey.get(other))) adoptKey = other;
+                }
+                // The server's row need not show the key its new item carries.
+                // The row at the item's position is that item's when its own
+                // data-key says so, or, with none, when the array was edited
+                // in place and not fetched again (ssrInPlace).
+                if (!adopted) {
+                    const at = this._ssrIndexKey(index);
+                    const row = element._ssrAdoptedByKey.get(at);
+                    const shown = row && this._getAttr(row, 'key');
+                    if (row && (shown == null ? ssrInPlace : shown === String(adoptKey))) {
+                        adopted = row;
+                        adoptKey = at;
+                    }
+                }
+                // A row the server left an element out of gets it from the
+                // template. One that still differs is drawn from the
+                // template, and leaves with the leftovers.
+                if (adopted && !this._hasAttr(adopted, 'component')) {
+                    const root = itemIsDocFrag ? itemTemplateContent.firstElementChild : itemTemplateContent;
+                    if (root && !this._ssrRowFits(adopted, root)) {
+                        adopted._cachedElementsArray = null;
+                        if (!this._ssrRowFits(adopted, root, true)) adopted = null;
+                    }
                 }
                 if (adopted) {
                     element._ssrAdoptedByKey.delete(adoptKey);
@@ -2687,33 +2357,12 @@ export const ListRendererMethods = {
             const itemKey = itemProxy && itemProxy[keyProp] !== undefined ? itemProxy[keyProp] : index;
             itemElements.set(itemKey, itemEl);
 
-            // For ROOT-level data-render with conditionValue=false, the conditional
-            // setup wanted to swap the element for a placeholder, but at that point
-            // the element is still detached (in a DocumentFragment) and the swap
-            // wouldn't survive bulk insertion. Substitute the placeholder here so
-            // the actual list parent receives the placeholder, not the element.
-            // Nested data-render handles itself fine because its parent IS attached.
-            let insertEl = itemEl;
-            if (itemEl._renderContexts) {
-                for (const rc of itemEl._renderContexts) {
-                    // Only root-level renders need substitution: binding.elementPath
-                    // is the empty array for the root element of a list item template.
-                    const isRootRender = rc?.binding?.elementPath
-                        && Array.isArray(rc.binding.elementPath)
-                        && rc.binding.elementPath.length === 0;
-                    if (isRootRender && rc.context?.placeholder && rc.context.isRendered === false) {
-                        insertEl = rc.context.placeholder;
-                        break;
-                    }
-                }
-            }
-
             // OPTIMIZATION: During bulk creation, defer effect creation to after DOM insertion
             // This moves effect creation outside the critical rendering path
             if (isBulkCreation) {
                 // Return element + data for deferred effect creation
                 return {
-                    element: insertEl,
+                    element: itemEl,
                     key: itemKey,
                     disposeEffect: null,
                     itemProxy
@@ -2726,7 +2375,7 @@ export const ListRendererMethods = {
             // exist; the dispatcher is the whole update mechanism.
             registerRowLeafSinks(itemEl, itemProxy);
             itemEl._wfDisposeEffect = null;
-            return { element: insertEl, disposeEffect: null };
+            return { element: itemEl, disposeEffect: null };
         };
 
         // The list's current length, kept on its context as the array is
@@ -2786,7 +2435,7 @@ export const ListRendererMethods = {
 
                     // Polymorphic lists: different items use different templates,
                     // so innerHTML fast path cannot be used
-                    if (isPolymorphic) return null;
+                    if (isPolymorphic || hidesRows) return null;
 
                     // Check if template has innerHTML parts for fast path
                     if (!compiledMetadata?.innerHTMLParts || !compiledMetadata?.textAccessors || hasImplicitComputedBindings) {
@@ -3018,29 +2667,19 @@ export const ListRendererMethods = {
 
                     return results;
                 },
-                // PERF: Batch insert via DocumentFragment for cloneNode fallback path
-                // Collapses N individual appendChild calls into one DOM insertion
-                onBulkInsert: (elements) => {
-                    const fragment = document.createDocumentFragment();
-                    for (let i = 0; i < elements.length; i++) {
-                        fragment.appendChild(elements[i]);
-                    }
-                    element.appendChild(fragment);
-
-                    // Initialize nested components after all items are in DOM
-                    for (let i = 0; i < elements.length; i++) {
-                        const el = elements[i];
-                        if (needsComponentInitSet.has(el)) initRowComponents(el);
-                    }
-                },
-                onInsert: (el, idx) => {
-                    if (!el) return;
+                placeOf,
+                onInsert: (row, idx, before) => {
+                    if (!row) return;
+                    const el = placeOf ? placeOf(row) : row;
                     if (__FEATURE_SSR__ && ssrPlace) {
                         const last = ssrPlace.last;
                         if (el.parentNode !== element || (last && !(last.compareDocumentPosition(el) & 4))) {
                             element.insertBefore(el, last ? last.nextSibling : element.firstChild);
                         }
                         ssrPlace.last = el;
+                    } else if (placeOf) {
+                        // An index counts the hidden rows too.
+                        element.insertBefore(el, before ? placeOf(before).nextSibling : element.firstChild);
                     } else if (idx >= element.children.length) {
                         element.appendChild(el);
                     } else {
@@ -3070,7 +2709,7 @@ export const ListRendererMethods = {
                     self._destroyNestedComponentsInItem(el);
                     // Release the removed row's dispatcher entry + stamped
                     // leaves so the detached element + item object are not pinned
-                    // by the rows Map. clearLeaf dispatches directWriter vs listSink.
+                    // by the rows Map.
                     //
                     // OWNERSHIP GUARD: reconcile runs same-key UPDATES before this
                     // removal sweep, and an update can re-home this row's item to
@@ -3081,23 +2720,17 @@ export const ListRendererMethods = {
                     // update just wrote and leave a LIVE row deaf. Only release
                     // when the item still maps to the row being removed.
                     const _d = element._wfListSinkDispatcher;
-                    if (_d && _d.stampLeaf && el._itemData != null) {
-                        const _proxy = el._itemData;
-                        const _raw = sm.toRaw(_proxy);
+                    if (_d && el._itemData != null) {
+                        const _raw = sm.toRaw(el._itemData);
                         const _id = rowId(_raw, el);
                         if (_d.rows.get(_id) === el) {
                             _d.rows.delete(_id);
-                            if (_d.computedRows) {
-                                // Runtime-discovered stamps: clear + unpin (rawStamps
-                                // holds the raw strongly for cleanup bookkeeping).
-                                _d.clearRowStamps(_raw);
-                            } else {
-                                const _props = _d.stampProps;
-                                if (_props) for (let p = 0; p < _props.length; p++) _d.clearLeaf(_proxy, _props[p]);
-                            }
+                            // Clear + unpin (rawStamps holds the raw strongly
+                            // for cleanup bookkeeping).
+                            _d.clearRowStamps(_raw);
                         }
                     }
-                    el.remove();
+                    (placeOf ? placeOf(el) : el).remove();
                     itemElements.delete(key);
                 },
                 // PERF: Bulk removal for removing many items at once
@@ -3113,22 +2746,21 @@ export const ListRendererMethods = {
                     // leaves so detached elements + item objects are not pinned
                     // by the rows Map. On a FULL clear the entire item-proxy
                     // subgraph is discarded, so the only thing that must happen is
-                    // dropping the rows Map's raw->element pins; a single
-                    // rows.clear() replaces the O(n) toRaw + delete + clearLeaf
+                    // dropping the rows Map's raw->element pins: a single
+                    // rows.clear(), with no O(n) toRaw + delete + clear
                     // loop. The per-leaf stamps live on the about-to-be-GC'd item
                     // proxies (and the directWriter self-guards on el.isConnected),
                     // so clearing them is wasted work on full clear. Partial
                     // removals still walk only the removed rows.
                     const _d = element._wfListSinkDispatcher;
-                    if (_d && _d.stampLeaf) {
+                    if (_d) {
                         if (isFullClear) {
                             _d.rows.clear();
-                            // Computed dispatchers must also unpin the raws their
-                            // stamp bookkeeping holds strongly (the sinks on the
-                            // discarded item subgraph GC with it).
-                            if (_d.computedRows) _d.rawStamps.clear();
+                            // Also unpin the raws the stamp bookkeeping holds
+                            // strongly (the sinks on the discarded item subgraph
+                            // GC with it).
+                            _d.rawStamps.clear();
                         } else {
-                            const _props = _d.stampProps;
                             for (let i = 0; i < elements.length; i++) {
                                 const _proxy = elements[i] && elements[i]._itemData;
                                 if (_proxy == null) continue;
@@ -3140,11 +2772,7 @@ export const ListRendererMethods = {
                                 // would deafen it.
                                 if (_d.rows.get(_id) !== elements[i]) continue;
                                 _d.rows.delete(_id);
-                                if (_d.computedRows) {
-                                    _d.clearRowStamps(_raw);
-                                } else if (_props) {
-                                    for (let p = 0; p < _props.length; p++) _d.clearLeaf(_proxy, _props[p]);
-                                }
+                                _d.clearRowStamps(_raw);
                             }
                         }
                     }
@@ -3210,18 +2838,15 @@ export const ListRendererMethods = {
                         // node still carries a directWriter that captures its (now
                         // detached) row element, so the rows + their <tr>/<td> DOM never
                         // GC after clear. `_cachedComponentState` spreads the rows proxy
-                        // via `{...instance.state}`; `_previousData` is an SSR-only diff
-                        // snapshot unused on the mapArray path. Dropping both lets the
-                        // emptied array (and its items, nodes, directWriters, DOM) collect.
+                        // via `{...instance.state}`. Dropping it lets the emptied array
+                        // (and its items, nodes, directWriters, DOM) collect.
                         _cachedComponentState = null;
                         _cachedStateVersion = -1;
-                        element._previousData = null;
-                        element._previousDataLength = 0;
                     } else {
                         // Partial removal: remove specific elements
                         // Batch DOM removals together (browser can optimize)
                         for (let i = 0; i < elements.length; i++) {
-                            elements[i].remove();
+                            (placeOf ? placeOf(elements[i]) : elements[i]).remove();
                         }
                         // Remove specific keys from map
                         for (let i = 0; i < items.length; i++) {
@@ -3229,8 +2854,13 @@ export const ListRendererMethods = {
                         }
                     }
                 },
-                onMove: (el, newIdx, oldIdx, refElement, skipDomMove) => {
-                    if (!el) return;
+                onMove: (row, newIdx, oldIdx, refElement, skipDomMove) => {
+                    if (!row) return;
+                    let el = row;
+                    if (placeOf) {
+                        el = placeOf(row);
+                        refElement = placeOf(refElement);
+                    }
                     // Only manipulate DOM if not skipped (element already in correct position)
                     if (!skipDomMove) {
                         // Atomic state-preserving move (focus/media/iframe/animation
@@ -3253,7 +2883,7 @@ export const ListRendererMethods = {
                     // _listIndex directly. This runs once per shifted row in the
                     // single-remove renumber, so it is the remove hot path; keep it
                     // to one write (_bindItemIndex was a redundant mirror, retired).
-                    el._listIndex = newIdx;
+                    row._listIndex = newIdx;
                 },
                 // Synchronous effect creation for immediate reactivity
                 // Effects must be created before scan() returns so they can respond to mutations
@@ -3302,7 +2932,7 @@ export const ListRendererMethods = {
                     // the create script. Bulk-created rows were inserted by this
                     // same effect run, so the parentNode guard is not needed.
                     const d = element._wfListSinkDispatcher;
-                    if (d && d.computedRows && d.owner && !isPolymorphic
+                    if (d && d.owner && !isPolymorphic
                         && compiledMetadata && compiledMetadata._reactiveGraphFastTouch && sm.setListOwner) {
                         const rows = d.rows, owner = d.owner;
                         for (; i < deferredItems.length; i++) {
@@ -3339,7 +2969,7 @@ export const ListRendererMethods = {
                     // the row text (the per-item effect's mRefresh re-track has no node
                     // for retired rows).
                     const _dispatcher = element._wfListSinkDispatcher;
-                    if (_dispatcher && _dispatcher.computedRows) {
+                    if (_dispatcher) {
                         // Runtime-discovered surface: move the rows entry, drop the
                         // old raw's stamps, and re-walk the NEW proxy's deps under
                         // the frame (stamping its leaves + linking any new shared
@@ -3352,24 +2982,6 @@ export const ListRendererMethods = {
                         }
                         _dispatcher.rows.set(rowId(newRaw, itemEl), itemEl);
                         _dispatcher.registerWalk(itemEl, newItemProxy);
-                    } else if (_dispatcher && _dispatcher.stampLeaf) {
-                        const spec = _dispatcher.spec;
-                        const props = _dispatcher.stampProps || spec.emitters.map(e => e.reads[0]);
-                        const newRaw = sm.toRaw(newItemProxy);
-                        const oldRaw = oldItemProxy != null ? sm.toRaw(oldItemProxy) : null;
-                        if (oldRaw !== newRaw) {
-                            _dispatcher.rows.delete(rowId(oldRaw, itemEl));
-                            if (oldRaw) for (let p = 0; p < props.length; p++) {
-                                _dispatcher.clearLeaf(oldItemProxy, props[p]);
-                            }
-                        }
-                        _dispatcher.rows.set(rowId(newRaw, itemEl), itemEl);
-                        for (let p = 0; p < props.length; p++) {
-                            _dispatcher.stampLeaf(newItemProxy, itemEl, props[p]);
-                        }
-                        // Text refresh; class (if any) is re-applied by the existing
-                        // onItemUpdate apply sequence below.
-                        applyRowTextUpdate(spec, self._rowElements(itemEl), newRaw, itemEl, null);
                     }
 
                     // No registry contexts to reindex here: per-item data-show/data-bind
@@ -3431,7 +3043,7 @@ export const ListRendererMethods = {
                     const rowMetadata = isPolymorphic ? itemEl._compiledMetadata : compiledMetadata;
                     if (rowMetadata) {
                         const componentState = buildComponentState();
-                        const listLength = element.children.length;
+                        const listLength = rowCount();
 
                         // Renders FIRST, through the ROW's own records (mirrors
                         // the per-row effect's rebind order). Without this an
@@ -3456,7 +3068,7 @@ export const ListRendererMethods = {
 
                         // Text + generic bindings, then the shared decor
                         // sequence (same composition as mapFn initial render and
-                        // the computed dispatcher's applyRowFull).
+                        // the dispatcher's applyRow).
                         self._bindWithCompiledMetadata(itemEl, newItemProxy,
                             __FEATURE_SSR__ && ssrRows && itemEl._ssrLate ? self._ssrRowMetadata(itemEl, compiledMetadata) : rowMetadata,
                             context, index, context);
@@ -3507,7 +3119,8 @@ export const ListRendererMethods = {
                         // by the engines the first paint uses, which take the
                         // component's state as one object.
                         const componentState = decor ? sm.untrack(() => buildComponentState()) : null;
-                        self._updateListContextClassBindings(element, newArray, context, instance, 0, componentState);
+                        self._updateListContextClassBindings(element, newArray, context, instance, 0, componentState,
+                            hidesRows ? allRows() : null);
                     }
                     // The rows are a select's options: show its value again.
                     if (isOptionHost) reapplySelectValue(element);
@@ -3528,20 +3141,15 @@ export const ListRendererMethods = {
         // reuses this element on a parent-item-identity change re-diff this list
         // against its preserved prev instead of tearing it down and rebuilding.
         element._refreshMapArray = disposeMapArray && disposeMapArray.__refresh;
-        element._mapArrayItemElements = itemElements;
 
-        // === COMPONENT REFRESH EFFECT ===
-        // Single effect that watches component-level deps (e.g., selectedId) and
-        // refreshes only the affected binding types on existing items.
-        // Per-item effects only register COMPUTED deps (via touchComponentLevel above).
-        // Simple state vars are handled here: O(2) key lookup for selection patterns,
-        // O(n) lightweight fallback for other patterns. Either way, avoids 1000 full
-        // per-item effect re-runs that each rebuild componentState + all bindings.
-        // A list with data-template-key follows what any of its templates reads,
-        // and paints each row's classes from the row's own template.
+        // What the rows' classes read of the component's state. A list with
+        // data-template-key follows what any of its templates reads, and
+        // paints each row's classes from the row's own template.
         const compDeps = new Set();
         const classEvals = [];
         const classChains = new Map(); // chain -> its value when last read
+        const storeReads = [];
+        const storeClasses = [];
         for (const metadata of (isPolymorphic && compiledMetaByType ? compiledMetaByType.values() : [compiledMetadata])) {
             if (!metadata) continue;
             if (metadata._componentDeps === undefined) {
@@ -3551,6 +3159,11 @@ export const ListRendererMethods = {
             if (metadata._componentDeps) for (const dep of metadata._componentDeps) compDeps.add(dep);
             if (metadata.classEvaluators) classEvals.push(...metadata.classEvaluators);
             self._computeDeps(metadata);
+            const stores = sm && instance && classStores(metadata);
+            if (stores) {
+                storeReads.push(...stores.reads);
+                for (const each of stores.classes) storeClasses.push(each[3]);
+            }
             for (const chain of rowChains(metadata, true)) {
                 if (!inState(chain, !isPolymorphic && data?.length > 0 ? data[0] : null)) continue;
                 // A selection (id === selected) is followed by its value alone.
@@ -3559,127 +3172,53 @@ export const ListRendererMethods = {
                 classChains.set(chain, null);
             }
         }
-        // Hoisted so wrappedDispose below can clean it up when the list is
-        // disposed mid-life (not just on component destroy). Otherwise each
-        // re-render leaks the previous refresh effect.
-        let disposeRefreshEffect = null;
-        if (compDeps.size > 0 && sm && instance) {
-            let isFirstRefresh = true;
-            const classUse = new Map(); // dep -> how the row's classes read it
-            disposeRefreshEffect = sm.createEffect(() => {
-                // Read component-level deps to register as dependencies of THIS effect
-                for (const dep of compDeps) {
-                    if (dep.startsWith('computed:')) {
-                        sm._registerComponentDep(dep);
-                    } else {
-                        try { const _ = instance.state[dep]; } catch (e) { /* ignore */ }
+        // Disposed with the list (wrappedDispose), not only with the component.
+        const disposeRefreshEffect = compDeps.size > 0 && sm && instance
+            ? self._watchComponentDeps({ allRows, sm, instance, context, compiledMetadata, itemElements, keyProp,
+                isPolymorphic, ssrRows, buildComponentState, follow, compDeps, classEvals, classChains })
+            : null;
+        // One effect for the store values only the row classes read, as
+        // _watchComponentDeps is for component state: a selection moves the
+        // classes of two rows, any other change those of every row. The
+        // classes are worked out here from the values just read.
+        const selects = storeReads.map((e) => classUseOf(storeClasses, e[6], keyProp) === 2);
+        let storeValues = null;
+        const disposeStoreClasses = storeReads.length ? sm.createEffect(() => {
+            const before = storeValues;
+            storeValues = storeReads.map((e, i) => readStore(e, !selects[i]));
+            // First run: the rows were painted when they were made.
+            if (before) sm.untrack(() => {
+                const context = {};
+                let rows = new Set();
+                storeReads.forEach((e, i) => {
+                    const [value, inside] = storeValues[i];
+                    const [old, oldInside] = before[i];
+                    context[e[6]] = value;
+                    if (value === old && inside === oldInside) return;
+                    // null is no key; a key no row has may (with ==) be one
+                    // of another type.
+                    for (const key of selects[i] ? [old, value] : [NO_ITEM]) {
+                        if (key != null) rows.add(itemElements.get(key));
                     }
-                }
-                let insideMoved = false;
-                for (const [chain, before] of classChains) {
-                    const inside = follow(chain)();
-                    if (inside === before) continue;
-                    classChains.set(chain, inside);
-                    insideMoved = true;
-                }
-
-                // Skip DOM work on first run (items are already rendered by mapArray)
-                // But DO capture initial dep values for old/new tracking
-                if (isFirstRefresh) {
-                    isFirstRefresh = false;
-                    if (!element._prevCompDepValues) element._prevCompDepValues = {};
-                    for (const dep of compDeps) {
-                        if (!dep.startsWith('computed:')) {
-                            element._prevCompDepValues[dep] = instance.state[dep];
-                        }
-                    }
-                    return;
-                }
-
-                // FAST PATH: For simple component state changes (like selectedId),
-                // only update the items whose class actually changes: O(2) not O(n).
-                // Track previous dep values to find old + new affected items.
-                const children = element.children;
-                const dataLen = children.length;
-
-                // Build current component state once (same cached builder the
-                // per-row effects and the dispatcher applier use).
-                const componentState = sm.untrack(() => buildComponentState());
-
-                if (classEvals.length) {
-                    // Refresh one row's classes through the shared row applier in
-                    // diff-and-remove mode; this channel owns drop-out for
-                    // component-dep-driven changes (deselect removes the class).
-                    // Merged-context evaluators get an EAGER per-row ctx
-                    // (componentState + positionals + item keys, item wins):
-                    // the applier's lazy-proxy ctx routes every read through the
-                    // reactive item proxy's traps, which measured +19% script
-                    // time on selection-heavy updates vs this plain-object build.
-                    let refreshNeedsMerged = false;
-                    for (const ev of classEvals) {
-                        if ((ev.evaluator && ev.evaluator._usesMergedContext) || (!ev.evaluator && ev.expression)) {
-                            refreshNeedsMerged = true;
-                            break;
-                        }
-                    }
-                    const refreshRowClass = (row, itemProxy, idx) => {
-                        let merged = null;
-                        if (refreshNeedsMerged) {
-                            merged = { ...componentState, _index: idx, _length: dataLen, _first: idx === 0, _last: idx === dataLen - 1 };
-                            if (itemProxy) {
-                                const keys = Object.keys(itemProxy);
-                                for (let k = 0; k < keys.length; k++) merged[keys[k]] = itemProxy[keys[k]];
-                            }
-                        }
-                        self._applyClassBindingsToRow(row, itemProxy, idx, dataLen,
-                            __FEATURE_SSR__ && ssrRows && row._ssrLate ? self._ssrRowMetadata(row, compiledMetadata).classEvaluators
-                                : isPolymorphic ? row._compiledMetadata?.classEvaluators || [] : classEvals,
-                            componentState, instance, context, merged);
-                    };
-
-                    // A selection (id === selected) moves the classes of two
-                    // rows, the ones whose keys are the old and new values,
-                    // and those are found by key. Any other change can move
-                    // the classes of every row.
-                    const itemElements = element._mapArrayItemElements;
-                    const prev = element._prevCompDepValues || (element._prevCompDepValues = {});
-                    const selected = new Set();
-                    let all = !itemElements || insideMoved;
-                    for (const dep of compDeps) {
-                        if (dep.startsWith('computed:')) continue;
-                        const newVal = componentState[dep];
-                        const oldVal = prev[dep];
-                        prev[dep] = newVal;
-                        let use = classUse.get(dep);
-                        if (use === undefined) classUse.set(dep, use = classUseOf(classEvals, dep, keyProp));
-                        if (use === 1) {
-                            if (newVal !== oldVal) all = true;
-                        } else if (use && newVal !== oldVal) {
-                            for (const key of [oldVal, newVal]) {
-                                if (key == null) continue;
-                                const row = itemElements && itemElements.get(key);
-                                if (row && row._itemData) selected.add(row);
-                                // No such key, or (with ==) one of another type.
-                                else all = true;
-                            }
-                        }
-                    }
-
-                    if (!all && selected.size) {
-                        for (const row of selected) refreshRowClass(row, row._itemData, row._listIndex ?? 0);
-                    } else {
-                        for (let i = 0; i < dataLen; i++) {
-                            const row = children[i];
-                            if (!row || row.tagName === 'TEMPLATE') continue;
-                            const itemProxy = row._itemData;
-                            if (itemProxy == null) continue; // 0, '' and false are rows
-                            refreshRowClass(row, itemProxy, row._listIndex ?? i);
-                        }
+                });
+                if (rows.has(undefined)) rows = allRows();
+                for (const row of rows) {
+                    // A <template> has no item.
+                    if (row._itemData == null) continue;
+                    const item = rowFields(row._itemData);
+                    const { classes = [] } = classStores(isPolymorphic ? row._compiledMetadata : compiledMetadata) || {};
+                    for (const [ev, names, run] of classes) {
+                        const target = ev.isRoot ? row : self._rowElements(row)?.[ev.index]
+                            || (ev.elementPath?.length && rowPathElement(row, ev.elementPath));
+                        if (!target) continue;
+                        for (const name of names) context[name] = item[name] !== undefined ? item[name] : instance.state?.[name];
+                        let value = '';
+                        try { value = run(context); } catch (e) { /* no class */ }
+                        applyClass(target, value);
                     }
                 }
             });
-
-        }
+        }, { paints: true }) : null;
 
         // Wrap element._disposeMapArray so it ALSO disposes:
         //   - any nested data-list mapArrays inside this list's subtree
@@ -3719,28 +3258,19 @@ export const ListRendererMethods = {
                     }
                 }
             }
-            if (disposeRefreshEffect) {
-                try { disposeRefreshEffect(); } catch (e) { /* ignore */ }
+            for (const dispose of [disposeRefreshEffect, disposeStoreClasses]) {
+                try { dispose?.(); } catch (e) { /* ignore */ }
             }
             for (const [key, inside] of followed) releaseChain(instance, key, inside);
             followed.clear();
-            // Computed-template dispatcher: dispose its stable shared-dep effect
-            // and drop the dispatcher so a re-render rebuilds against the fresh
-            // closure world (static dispatchers hold no effect and can persist).
+            // Dispose the dispatcher's shared-dep effect and drop it, so a
+            // re-render builds a new one. The owner records left on items are
+            // not walked (O(rows) on every teardown): the graph drops a record
+            // whose tag is released on the next write to its item.
             const _cd = element._wfListSinkDispatcher;
-            if (_cd && _cd.computedRows) {
+            if (_cd) {
                 try { _cd.dispose(); } catch (e) { /* ignore */ }
                 element._wfListSinkDispatcher = null;
-            } else if (_cd) {
-                // A static dispatcher persists for reuse. Its tag is released
-                // now and renewed when a re-render reuses it; the stamps it
-                // leaves on items are not walked here (O(rows) on every
-                // teardown): a sink whose tag is released is dropped by the
-                // graph on the next write to its leaf (notifyNode), so it
-                // cannot hide another list's stamp. Rows re-register when a
-                // re-render reuses the dispatcher.
-                _cd.rows.clear();
-                if (sm.releaseListTag) sm.releaseListTag(_cd.tag);
             }
             baseDisposeMapArray();
             if (registeredCleanup && instance && instance._mapArrayCleanups) {
@@ -3754,10 +3284,6 @@ export const ListRendererMethods = {
         // This allows events to bubble from items to the container
         self._ensureListEventDelegation(element, instance, listPath);
 
-        // Store previous data for compatibility
-        element._previousData = data;
-        element._previousDataLength = data?.length || 0;
-
         // Register cleanup on component destroy. Use the wrapped dispose so
         // component teardown also tears down nested data-lists + refresh
         // effects, not just the top-level mapArray.
@@ -3769,17 +3295,86 @@ export const ListRendererMethods = {
                 wrappedDispose();
                 element._mapArrayInitialized = false;
                 element._disposeMapArray = null;
-                element._mapArrayItemElements = null;
             };
             instance._mapArrayCleanups.push(registeredCleanup);
         }
     },
 
     /**
-     * Check if a list is involved in nesting (either as parent or child)
-     * @param {string} listPath - The list path to check
-     * @returns {boolean} - True if list has children OR is a child of another list
+     * One effect per list for the component state its row classes read, such
+     * as a selected id.
+     *
+     * A selection (id === selected) moves the classes of two rows, the ones
+     * whose keys are the old and new values, and those are found by key. Any
+     * other change can move the classes of every row.
+     * @returns {Function} dispose
+     * @private
      */
+    _watchComponentDeps({ allRows, sm, instance, context, compiledMetadata, itemElements, keyProp,
+        isPolymorphic, ssrRows, buildComponentState, follow, compDeps, classEvals, classChains }) {
+        const deps = [...compDeps].filter((dep) => !dep.startsWith('computed:'));
+        const uses = deps.map((dep) => classUseOf(classEvals, dep, keyProp));
+        // An evaluator over a merged context gets a plain object built per row
+        // (component state, positions, then the item's own fields): the row
+        // applier's own lazy context reads through the item proxy's traps, which
+        // costs noticeably more script time on a selection-heavy page.
+        const needsMerged = classEvals.some((ev) => (ev.evaluator ? ev.evaluator._usesMergedContext : ev.expression));
+        let previous = null;
+        return sm.createEffect(() => {
+            const values = deps.map((dep) => instance.state[dep]);
+            let all = false;
+            for (const [chain, before] of classChains) {
+                const inside = follow(chain)();
+                if (inside === before) continue;
+                classChains.set(chain, inside);
+                all = true;
+            }
+            const before = previous;
+            previous = values;
+            // First run: the rows were painted when they were made.
+            if (before === null || !classEvals.length) return;
+
+            const componentState = sm.untrack(buildComponentState);
+            const rows = allRows();
+            const { length } = rows;
+            const repaint = (row, index) => {
+                const item = row._itemData;
+                let merged = null;
+                if (needsMerged) {
+                    merged = { ...componentState, _index: index, _length: length, _first: index === 0, _last: index === length - 1 };
+                    for (const key of Object.keys(item)) merged[key] = item[key];
+                }
+                this._applyClassBindingsToRow(row, item, index, length,
+                    __FEATURE_SSR__ && ssrRows && row._ssrLate ? this._ssrRowMetadata(row, compiledMetadata).classEvaluators
+                        : isPolymorphic ? row._compiledMetadata?.classEvaluators || [] : classEvals,
+                    componentState, instance, context, merged);
+            };
+
+            const selected = new Set();
+            for (let i = 0; i < deps.length; i++) {
+                if (!uses[i] || values[i] === before[i]) continue;
+                if (uses[i] === 1) all = true;
+                else for (const key of [before[i], values[i]]) {
+                    if (key == null) continue;
+                    const row = itemElements.get(key);
+                    if (row && row._itemData) selected.add(row);
+                    // No such key, or (with ==) one of another type.
+                    else all = true;
+                }
+            }
+
+            if (!all && selected.size) {
+                for (const row of selected) repaint(row, row._listIndex ?? 0);
+                return;
+            }
+            for (let i = 0; i < length; i++) {
+                const row = rows[i];
+                // 0, '' and false are rows; a <template> has no item.
+                if (row && row._itemData != null) repaint(row, row._listIndex ?? i);
+            }
+        }, { paints: true });
+    },
+
     // Group lists by component ID for efficient processing
     _groupListsByComponent(listElements)
     {
@@ -3859,7 +3454,7 @@ export const ListRendererMethods = {
         // needsProxy: simple flat item props are read directly (bypassing the Proxy
         // GET trap); dotted / context / state / computed paths go through a shared
         // merged-context proxy.
-        const _isComplex = p => !p || /[.[]/.test(p) || p.startsWith('_') || p === '$item' || p === '$this' || (p in state) || (p in computed);
+        const _isComplex = p => !p || /[.[]/.test(p) || p.startsWith('_') || p === '$this' || (p in state) || (p in computed);
         const needsProxy = bindings.some(b => _isComplex(b.path)) || (rootBindPath != null && _isComplex(rootBindPath));
 
         let currentItem = null;
@@ -3869,7 +3464,7 @@ export const ListRendererMethods = {
             mergedContext = new Proxy({}, {
                 get(target, prop) {
                     // Whole-item reference, as BindingResolver reads it.
-                    if (prop === '$item' || prop === '$this') return currentItem;
+                    if (prop === '$this') return currentItem;
                     if (prop === '_index') return currentIndex;
                     if (prop === '_length') return listLength;
                     if (prop === '_first') return currentIndex === 0;
@@ -4063,9 +3658,9 @@ export const ListRendererMethods = {
 
         return new Proxy({}, {
             get(target, prop) {
-                // 0. Special $item reference - returns the item itself (for primitive lists)
-                if (prop === '$item') {
-                    return item;
+                // 0. The row's own value ($item, compiled to $this)
+                if (prop === '$this') {
+                    return rowValue(item, instance);
                 }
 
                 // 1. List context variables (highest priority in list context)
@@ -4111,7 +3706,7 @@ export const ListRendererMethods = {
             },
 
             has(target, prop) {
-                if (prop === '$item') return true;
+                if (prop === '$this') return true;
                 if (hasListContext && (prop === '_index' || prop === '_length' || prop === '_first' || prop === '_last')) {
                     return true;
                 }
@@ -4123,7 +3718,7 @@ export const ListRendererMethods = {
 
             ownKeys(target) {
                 const keys = new Set();
-                keys.add('$item');
+                keys.add('$this');
                 if (hasListContext) {
                     keys.add('_index');
                     keys.add('_length');
@@ -4276,13 +3871,19 @@ export const ListRendererMethods = {
             if (_rtForm === undefined) {
                 const e = evaluator.expression;
                 _rtForm = !!(e && (e.startsWith('computed:')
-                    || e.indexOf('external(') !== -1 || /\$[a-zA-Z]/.test(e)));
+                    || e.indexOf('external(') !== -1 || /\$(?!this\b)[a-zA-Z]/.test(e)));
                 evaluator._rtForm = _rtForm;
+                evaluator._readsRow = !!e && /\$this\b/.test(e);
             }
             if (_rtForm) {
-                this._processOptimizedClassBinding(targetEl, item, evaluator.expression, index, listContext);
+                const paint = () => this._processOptimizedClassBinding(targetEl, item, evaluator.expression, index, listContext);
+                // What it reads is followed already (storesOfClasses).
+                if (evaluator._followed) instance.stateManager.untrack(paint);
+                else paint();
                 continue;
             }
+            // Only an expression that names $item has it worked out.
+            if (evaluator._readsRow && mergedCtx) mergedCtx.$this = rowValue(item, instance);
             let classValue;
             try {
                 if (evaluator.evaluator) {
@@ -4419,7 +4020,7 @@ export const ListRendererMethods = {
                     }
                 }
                 if (componentState && prop in componentState) return componentState[prop];
-                return undefined;
+                return prop === '$this' ? rowValue(item, instance) : undefined;
             }
         });
     },
@@ -4481,7 +4082,7 @@ export const ListRendererMethods = {
             let _rtForm = evaluator._rtForm;
             if (_rtForm === undefined) {
                 const e = evaluator.expression;
-                _rtForm = !!(e && (e.indexOf('external(') !== -1 || /\$[a-zA-Z]/.test(e)));
+                _rtForm = !!(e && (e.indexOf('external(') !== -1 || /\$(?!this\b)[a-zA-Z]/.test(e)));
                 evaluator._rtForm = _rtForm;
             }
             if (_rtForm) {
@@ -4509,8 +4110,8 @@ export const ListRendererMethods = {
 
     /**
      * The ONE decorative (class/style/attr) row-apply sequence, shared by
-     * every full-row composition (mapFn initial render, the computed
-     * dispatcher's applyRowFull, onItemUpdate's same-key rebind, the render
+     * every full-row composition (mapFn initial render, the
+     * dispatcher's applyRow, onItemUpdate's same-key rebind, the render
      * arm's post-flip re-apply). The evaluator fast paths own each kind:
      * they cover indexed AND root targets, and fall back per-evaluator to
      * the generic processors for runtime-resolved expression forms.
@@ -4532,27 +4133,6 @@ export const ListRendererMethods = {
     },
 
     /**
-     * Whether the component instance has ANY registered computed properties.
-     * Used to fast-path past the binding-reactivity bypass logic for
-     * components that declare no computeds; every per-binding
-     * `computeds[name]` lookup would miss, so the bypass can be skipped
-     * entirely.
-     *
-     * Checked live (no cache) because caching breaks if a computed is
-     * registered AFTER the first list-binding evaluation queries the
-     * cache; the stale `false` would make all subsequent bypass checks
-     * silently skip computed-name bindings, producing partial updates
-     * (style updates but class/text don't).
-     * @private
-     */
-    _instanceHasComputeds(instance) {
-        const c = instance?.stateManager?.computed;
-        if (!c) return false;
-        for (const _k in c) return true;
-        return false;
-    },
-
-    /**
      * Fast-path attr binding using pre-compiled evaluators.
      */
     _applyAttrBindingsToRow(row, item, index, dataLen, attrEvaluators, componentState, instance, listContext, prebuiltMergedCtx) {
@@ -4571,7 +4151,7 @@ export const ListRendererMethods = {
             let _rtForm = evaluator._rtForm;
             if (_rtForm === undefined) {
                 const e = evaluator.expression;
-                _rtForm = !!(e && (e.indexOf('external(') !== -1 || /\$[a-zA-Z]/.test(e)));
+                _rtForm = !!(e && (e.indexOf('external(') !== -1 || /\$(?!this\b)[a-zA-Z]/.test(e)));
                 evaluator._rtForm = _rtForm;
             }
             if (_rtForm) {
@@ -4707,12 +4287,15 @@ export const ListRendererMethods = {
         metadata._depsComputed = true;
 
         const skip = { kind: 'skip', reads: [], paths: null };
+        // The row itself ($item) is not a field of it; `$item.name` reads `name`.
+        const fields = (vars) => vars.filter((v) => v !== '$this');
         const exprDeps = (b) => ({
             kind: 'expr',
             code: b.expression || b.path,
-            reads: b.expressionVars || (b.expression ? this._extractExpressionVars(b.expression) : []),
+            reads: fields(b.expressionVars || (b.expression ? this._extractExpressionVars(b.expression) : [])),
             paths: b.expressionPaths || (b.expression ? this._extractExpressionPaths(b.expression) : null),
-            lookup: hasLookup(b.expression || b.path)
+            lookup: lookupNames(b.expression || b.path,
+                b.expressionVars || (b.expression ? this._extractExpressionVars(b.expression) : []))
         });
         // A `computed:`-prefixed binding IS a computed reference: classify it
         // as 'computedName' (bare name) so the dependency walk evaluates it
@@ -4729,7 +4312,7 @@ export const ListRendererMethods = {
         const exprOrPath = (b) => (b.isExpression && b.expressionVars)
             ? exprDeps(b)
             : (b.isComputed ? computedNameDeps(b)
-                            : { kind: 'path', reads: [b.path], paths: null });
+                            : { kind: 'path', reads: [rowPath(b.path)], paths: null });
 
         for (const b of (metadata.bindings || [])) {
             if (b.isExpression) {
@@ -4739,7 +4322,7 @@ export const ListRendererMethods = {
             } else if (b.isPropsPath || b.isListContextVar) {
                 b._deps = skip;
             } else {
-                b._deps = { kind: 'path', reads: [b.path], paths: null };
+                b._deps = { kind: 'path', reads: [rowPath(b.path)], paths: null };
             }
         }
 
@@ -4775,8 +4358,8 @@ export const ListRendererMethods = {
         if (rbm) {
             const rootDeps = [];
             const rootExpr = (field, code) => rootDeps.push({ field, kind: 'expr', code,
-                reads: this._extractExpressionVars(code), paths: this._extractExpressionPaths(code),
-                lookup: hasLookup(code) });
+                reads: fields(this._extractExpressionVars(code)), paths: this._extractExpressionPaths(code),
+                lookup: lookupNames(code, this._extractExpressionVars(code)) });
             // Root bind/show: strip the computed: prefix into 'computedName'
             // (mirrors bindClassExpr below); prefixed forms previously stayed
             // 'path' with the prefix intact, which every walk consumer no-ops
@@ -4784,7 +4367,7 @@ export const ListRendererMethods = {
             if (rbm.bindPath) {
                 rootDeps.push(rbm.bindPath.startsWith('computed:')
                     ? { field: 'bindPath', kind: 'computedName', reads: [rbm.bindPath.slice(9)], paths: null }
-                    : { field: 'bindPath', kind: 'path', reads: [rbm.bindPath], paths: null });
+                    : { field: 'bindPath', kind: 'path', reads: [rowPath(rbm.bindPath)], paths: null });
             }
             if (rbm.showPath) {
                 const sp = rbm.showPath.charAt(0) === '!' ? rbm.showPath.slice(1) : rbm.showPath;
@@ -4804,14 +4387,13 @@ export const ListRendererMethods = {
         }
 
         // Store fields read by name, as [entity, path, cached target, inner,
-        // cached chain, condition] entries (one per distinct read):
-        // `$k.time` and `external('k', 'time')` in any row binding. No binding
-        // descriptor above reads them (`external` is just an identifier there).
-        // What is inside the field is followed for a condition: the other
-        // bindings are evaluated under the list's frame, which links it.
+        // cached chain, whether only classes read it, name (storesOfClasses)]
+        // entries (one per distinct read): `$k.time` and
+        // `external('k', 'time')` in any row binding. No binding descriptor
+        // above reads them (`external` is just an identifier there).
         let ext = null;
         const seen = new Set();
-        const addExt = (s, condition) => {
+        const addExt = (s, ofClasses = false) => {
             if (!s || typeof s !== 'string') return;
             if (s.indexOf('$') !== -1 && this._normalizeStoreShorthands) s = this._normalizeStoreShorthands(s);
             if (s.indexOf('external(') === -1) return;
@@ -4821,25 +4403,25 @@ export const ListRendererMethods = {
             let m;
             while ((m = re.exec(s)) !== null) {
                 const inner = m[5] && (m[6] || '');
-                const key = m[2] + ' ' + m[4] + (condition ? ' ' + inner : '');
+                const key = m[2] + ' ' + m[4] + ' ' + inner;
                 if (seen.has(key)) continue;
                 seen.add(key);
-                (ext || (ext = [])).push([m[2], m[4], null, inner, null, condition]);
+                (ext || (ext = [])).push([m[2], m[4], null, inner, null, ofClasses, '']);
             }
         };
-        for (const arr of [metadata.bindings, metadata.htmlBindings]) {
+        for (const arr of [metadata.bindings, metadata.htmlBindings, metadata.shows, metadata.renders]) {
             if (arr) for (const b of arr) addExt(b.path);
         }
-        for (const arr of [metadata.shows, metadata.renders]) {
-            if (arr) for (const b of arr) addExt(b.path, true);
-        }
-        for (const arr of [metadata.classBindings, metadata.styleBindings, metadata.attrBindings]) {
+        for (const arr of [metadata.styleBindings, metadata.attrBindings]) {
             if (arr) for (const b of arr) addExt(b.expression);
         }
         if (rbm) {
-            addExt(rbm.bindPath); addExt(rbm.showPath, true);
-            addExt(rbm.bindClassExpr); addExt(rbm.bindStyleExpr); addExt(rbm.bindAttrExpr);
+            addExt(rbm.bindPath); addExt(rbm.showPath);
+            addExt(rbm.bindStyleExpr); addExt(rbm.bindAttrExpr);
         }
+        // The classes come last: a read that is new here is theirs alone.
+        for (const b of metadata.classBindings || []) addExt(b.expression, true);
+        if (rbm) addExt(rbm.bindClassExpr, true);
         metadata._extReads = ext;
     },
 
@@ -4915,9 +4497,8 @@ export const ListRendererMethods = {
         // reads: component state, a store (cross-entity), or other item fields.
         // Fast-touch only forms flat item-prop edges, so it would drop those and
         // the binding would stop reacting (e.g. a class reading a store-backed
-        // computed). Note the component refresh effect does NOT cover computed
-        // class deps under ReactiveGraph (_registerComponentDep is a no-op), so the
-        // per-item effect's computed eval is load-bearing -> bail on any computed.
+        // computed). The component-state effect (_watchComponentDeps) does not
+        // follow computeds, so the row's own evaluation has to: bail on any.
         let computedNames = null;
         const _addC = (name) => { (computedNames || (computedNames = new Set())).add(name); };
         const _oc = instance?.stateManager?._originalComputedFunctions;
@@ -4987,7 +4568,7 @@ export const ListRendererMethods = {
      * NO other binding (class/style/attr/show/html/render/model/expr-text/root);
      * so a write to that field can update its one text node alone, leaving every
      * other binding untouched (they don't depend on it). Returns null if the
-     * template has no such field. Cached by the caller on metadata._reactiveGraphPureText.
+     * template has no such field.
      * @private
      */
     // Stamp a direct TEXT writer on a row field's graph node: subsequent writes to
@@ -4996,7 +4577,7 @@ export const ListRendererMethods = {
     // is built HERE (a DOM concern) and stamped through the generic facade
     // stampDirectWriter; the isConnected guard travels with it so a detached row's
     // stale writer self-clears and falls back to the effect wake. Gated by the
-    // caller to _reactiveGraphPureText fields (read by no computed/other binding).
+    // caller to pure-text fields (read by no computed/other binding).
     _stampDirectText(sm, itemProxy, key, el) {
         // Shared writer (module-level) + el stored on the node; no per-row closure.
         sm.stampDirectWriter(itemProxy, key, SHARED_TEXT_WRITER, el);
@@ -5027,40 +4608,6 @@ export const ListRendererMethods = {
     },
 
     /**
-     * Run a component's beforeUpdate ahead of a write to a field of a row it
-     * renders. A row's field reaches the DOM with the write, before the
-     * write is dispatched, so this is the last point at which the row still
-     * shows the old value. The component is remembered until the dispatch of
-     * the same write, which then leaves the hook alone; a second list over
-     * the same row finds it remembered too.
-     * @private
-     */
-    _beforeRowWrite(instance) {
-        let early = this._earlyBefore;
-        if (early !== null && early.has(instance)) return;
-        // Only while the component is up, as for any outside write
-        // (_runOutsideUpdateHooks).
-        if (!instance.element || !instance._initReady || instance._retiring) return;
-        if (early === null) early = this._earlyBefore = new Set();
-        // The write and its dispatch run in one turn, so anything left
-        // after the turn belongs to no write.
-        if (early.size === 0) queueMicrotask(() => early.clear());
-        early.add(instance);
-        this._callBeforeUpdateHook(instance);
-    },
-
-    /**
-     * Call beforeUpdate from a dispatch, unless it has run ahead of a row
-     * write for the same write.
-     * @private
-     */
-    _beforeUpdateOnce(instance) {
-        const early = this._earlyBefore;
-        if (early !== null && early.delete(instance)) return;
-        this._callBeforeUpdateHook(instance);
-    },
-
-    /**
      * Retire-safety gate for ALL direct-writer kinds (text/style/attr), for
      * the RENDERING component. A direct writer suppresses the graph observer
      * wake and, when the owning entity is quiet, the per-write onStateChange
@@ -5071,7 +4618,7 @@ export const ListRendererMethods = {
      *   - no watchers and no imperative subscriptions (both ride the
      *     onStateChange dispatch);
      *   - no autoSave persistence (also rides the dispatch).
-     * The template-static gates (_reactiveGraphPureText / _fastTouch) cannot see
+     * The template-static gates (_reactiveGraphPureLeaves / _fastTouch) cannot see
      * any of these; they only prove no OTHER TEMPLATE BINDING reads the field.
      * Callers use _retireSafe, which caches the verdict per INSTANCE.
      * @private
@@ -5089,14 +4636,14 @@ export const ListRendererMethods = {
         // after the list mounted go through _markDispatchBusy instead.
         if (!instance) return true;
         if (instance._wfDispatchBusy) return false;
-        const def = instance.definition;
-        // onUpdate / beforeUpdate on the component.
-        if (def && (typeof def.onUpdate === 'function' || typeof def.beforeUpdate === 'function')) return false;
-        // wildflower.hook('component:beforeUpdate' | 'component:afterUpdate').
+        // The component's own onUpdate / beforeUpdate need no dispatch: a
+        // direct writer announces its repaint. The 'component:*' listeners
+        // do: onStateChange is per write, and the update pair's `changes`
+        // come from the dispatch.
         const hooks = this._hooks;
         if (hooks) {
-            const b = hooks.get('component:beforeUpdate'), a = hooks.get('component:afterUpdate');
-            if ((b && b.length > 0) || (a && a.length > 0)) return false;
+            const s = hooks.get('component:onStateChange'), b = hooks.get('component:beforeUpdate'), a = hooks.get('component:afterUpdate');
+            if ((s && s.length > 0) || (b && b.length > 0) || (a && a.length > 0)) return false;
         }
         // Child components: their props are refreshed from this dispatch.
         if (instance.children && instance.children.length > 0) return false;
@@ -5474,7 +5021,6 @@ export const ListRendererMethods = {
         // Store maps on element
         element._polyTemplatesByType = templatesByType;
         element._polyDefaultTemplate = defaultTemplate;
-        element._polyTemplateKeyProp = templateKeyProp;
         element._polyCurrentType = null;
         element._polyInsertBeforeRef = insertionRef;
         element._polyGeneratedNodes = [];
@@ -5705,22 +5251,6 @@ export const ListRendererMethods = {
 
         this._detectAndRegisterListRelationships(instance.element);
 
-        // Find ALL list elements including those in templates for proper discovery
-        // First find all templates
-        const templates = instance.element.querySelectorAll('template');
-        const listsInTemplates = [];
-
-        // Search inside template content for nested lists. Guard .content: a
-        // 'template'-named element inside foreign content (<svg>) is an inert
-        // SVG element with NO content fragment — reading through it crashed
-        // the whole component init (the "t.content is undefined" class). Skip
-        // it; the list-mount path diagnoses the cause in dev builds.
-        templates.forEach(template => {
-            if (!template.content) return;
-            const nestedLists = template.content.querySelectorAll(this._attrSelector('list'));
-            nestedLists.forEach(list => listsInTemplates.push(list));
-        });
-
         // Find all visible lists
         const visibleListsNodeList = instance.element.querySelectorAll(this._attrSelector('list'));
 
@@ -5734,10 +5264,7 @@ export const ListRendererMethods = {
                 return closestComponentEl === instance.element;
             });
 
-        // Separate visible lists from template lists for different handling
         const visibleLists = allLists.filter(el => !el.closest('template'));
-        // Use the lists we found inside templates
-        const templateLists = listsInTemplates;
 
         // Create contexts for visible lists
         visibleLists.forEach(listElement =>
@@ -5799,20 +5326,6 @@ export const ListRendererMethods = {
                 listElement._listContext = context;
                 context.element = listElement;
             }
-        });
-
-        // Pre-create contexts for lists in templates (nested lists)
-        // These will be placeholder contexts that get populated during rendering
-        templateLists.forEach(listElement =>
-        {
-            const listPath = this._getAttr(listElement, 'list');
-            if (!listPath) return;
-
-            // For lists in templates, we don't have data yet, but we can prepare the structure
-            // The actual data and parent relationships will be set during parent item rendering
-            // Mark this as a template list that needs special handling
-            listElement._isTemplateList = true;
-            listElement._componentInstance = instance;
         });
     },
 
@@ -5902,20 +5415,8 @@ export const ListRendererMethods = {
                             ? fullContextPath
                             : fullContextPath.replace(/\[(\d+)]/g, '.$1');
 
-                        // Check if there's a pending optimization (append, swap, or sparse-update)
-                        const pendingOp = instance?.stateManager?._arrayOperations?.get(dotNotationPath);
-                        const hasOptimization = pendingOp && (
-                            pendingOp.type === 'append' ||
-                            pendingOp.type === 'swap' ||
-                            pendingOp.type === 'sparse-update'
-                        );
-
-                        if (!hasOptimization) {
-                            // No optimization available, do full update
-                            const freshData = instance.stateManager.getValue(dotNotationPath);
-                            context.updateData(Array.isArray(freshData) ? freshData : []);
-                        }
-                        // Either way, mark context as affected so it gets processed
+                        const freshData = instance.stateManager.getValue(dotNotationPath);
+                        context.updateData(Array.isArray(freshData) ? freshData : []);
                         contextsAffected = true;
                         affectedContexts.add(context);
                     }
@@ -5937,20 +5438,18 @@ export const ListRendererMethods = {
         }
 
         // Schedule updates for affected contexts
-        if (contextsAffected && !this._batchMode)
+        if (__FEATURE_SSR__ && contextsAffected && !this._batchMode)
         {
             affectedContexts.forEach(context =>
             {
                 this._contextsToUpdate.add(context);
             });
 
-            // Schedule render
-            this._scheduleRender();
+            this._scheduleServerListSweep();
         }
         // Batch mode: an adopted list that mapArray does not own yet has no
-        // effect to run, and the batch's proxy snapshot may not record the
-        // write. Enrol the component so _applyBatchToLists processes its
-        // lists, as _ssrNoteItemWrite does for an item write.
+        // effect to run. Enrol the component so _applyBatchToServerLists
+        // processes its lists, as _ssrNoteItemWrite does for an item write.
         else if (__FEATURE_SSR__ && contextsAffected)
         {
             for (const context of affectedContexts) {

@@ -136,10 +136,12 @@ export const ComponentRegistryMethods = {
         // to avoid shadowing user state properties named 'name'
         this.componentDefinitions.set(name, definition);
 
-        // The registered components that want to hear of changes from
-        // outside them. While there are none, a write does not look for
-        // readers further off than its own (_handleEntityStateChange).
-        if (hearsOutside(definition)) this._updateHookDefs++;
+        // The registered components with an update hook. While there are
+        // none, a repaint does not look for hooks to run (_watchPaints).
+        if (hearsOutside(definition)) {
+            this._updateHookDefs++;
+            this._watchPaints();
+        }
 
         if (this._hasInitialized)
         {
@@ -175,7 +177,10 @@ export const ComponentRegistryMethods = {
         // another definition under it: only the one this call found is
         // taken out and counted.
         if (this.componentDefinitions.get(name) === definition) {
-            if (hearsOutside(definition)) this._updateHookDefs--;
+            if (hearsOutside(definition)) {
+                this._updateHookDefs--;
+                this._watchPaints();
+            }
             this.componentDefinitions.delete(name);
         }
         return true;

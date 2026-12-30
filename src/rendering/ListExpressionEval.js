@@ -10,9 +10,9 @@
  */
 
 import { getCSPSafeEvaluatorWithArgs } from '../core/CSPExpressionEvaluator.js';
-import { _EXPR_FOOTGUN_RE } from '../core/ExpressionEvaluator.js';
+import { _EXPR_FOOTGUN_RE, nameRow } from '../core/ExpressionEvaluator.js';
 import { applyAttrObj, applyStyleObj } from '../core/BindingWriters.js';
-import { wfError, WF_ERRORS, COMPUTED_EVAL, rowFields } from '../core/wfUtils.js';
+import { wfError, WF_ERRORS, COMPUTED_EVAL, rowFields, rowValue } from '../core/wfUtils.js';
 
 // WF-214 dedupe: one warning per (component name, computed name) per page life.
 // Dev-only storage; the emitting block below is __DEV__-gated, so production
@@ -99,50 +99,12 @@ const _LIFECYCLE = new Set(['init', 'beforeInit', 'destroy', 'beforeDestroy', 'o
     'onError', 'tick', 'onStoreUpdate', 'onPropsChange']);
 const _escapeName = (n) => n.replace(/[$]/g, '\\$');
 
-// WF-517 (dev-only): data-render on a row's ROOT element. Hiding swaps the
-// row for a placeholder the list's bookkeeping does not follow: the row does
-// not come back (or comes back stale), and removing or reordering it while
-// hidden leaves the placeholder behind or shows the row twice. Not currently supported;
-// data-render on an element INSIDE the row is. One warning per (component,
-// list); nested lists' templates are checked through their parent template.
-const _wf517Warned = new Set();
-function _warnRowRootRender(listEl, instance) {
-    // Read through the prefix-mode helpers: a plain data-render the mode
-    // leaves to another library is not this list's.
-    const wf = window.wildflower;
-    if (!wf) return;
-    const listPath = wf._getAttr(listEl, 'list') || '';
-    for (const tpl of listEl.querySelectorAll(':scope > template')) {
-        const content = tpl.content;
-        if (!content) continue;
-        const roots = content.children;
-        for (let i = 0; i < roots.length; i++) {
-            const cond = wf._getAttr(roots[i], 'render');
-            if (cond === null) continue;
-            const key = ((instance && instance.name) || '?') + ':' + listPath;
-            if (_wf517Warned.has(key)) continue;
-            _wf517Warned.add(key);
-            wfError(WF_ERRORS.ROW_ROOT_RENDER, {
-                warn: true,
-                context: `component "${instance && instance.name}": list "${listPath}" has data-render="${cond}" on its row root <${roots[i].localName}>`,
-                suggestion: `To hide whole rows, put data-show="${cond}" on the row, or bind the list to a computed that filters the array. data-render works on an element inside the row.`
-            });
-        }
-        // Lists nested in this template arrive in rows without their own
-        // <template> (it is extracted with the parent's), so check them here.
-        for (const nested of content.querySelectorAll(wf._attrSelector('list'))) {
-            _warnRowRootRender(nested, instance);
-        }
-    }
-}
-
 // Also dev-only, in the same pass: WF-516, a row binding that names a
 // component METHOD (bare or called). Bindings read state and computeds, never
 // methods; outside lists WF-509 says so, inside rows it rendered nothing
 // silently. A name that is state, a computed, or a field of the list's first
 // item is not a mistake and is skipped; string literals are ignored.
 export function warnItemComputedCalls(listEl, instance, data) {
-    _warnRowRootRender(listEl, instance);
     const sm = instance && instance.stateManager;
     const origs = sm && sm._originalComputedFunctions;
     const itemLevel = [];
@@ -293,6 +255,7 @@ export const ListExpressionMethods = {
 
         // An unquoted hyphenated class key ({ is-big: up }) gets its quotes.
         expression = this._quoteHyphenKeys(expression);
+        if (isListItem) expression = nameRow(this, expression);
 
         // Normalize $store.path shorthand to external() calls early,
         // so all downstream external() detection and handling works correctly
@@ -440,6 +403,7 @@ export const ListExpressionMethods = {
         // { data-item-id: id } → { 'data-item-id': id },
         // { background-color: c } → { 'background-color': c }.
         expression = this._quoteHyphenKeys(expression);
+        if (context) expression = nameRow(this, expression);
 
         // Normalize $store.path shorthand to external() calls early
         if (expression.includes('$') && this._normalizeStoreShorthands) {
@@ -589,21 +553,6 @@ export const ListExpressionMethods = {
         // If fn.length > 0, call with (item, index) instead of enhanced context
         // This matches JS array method conventions (map, forEach, filter)
         const isItemLevelComputed = originalFn.length > 0;
-
-        // Only truly item-level computeds (fn.length > 0) belong in
-        // _itemLevelComputedProperties. Zero-arg computeds referenced
-        // inside list templates are still component-level (same value
-        // for every row) and must remain in the component-level flush
-        // queue so cross-store cascades re-evaluate them. Marking them
-        // item-level would cause _flushComputedEvaluationQueue to
-        // permanently skip them, stranding stale cached values whenever
-        // an upstream store mutates (e.g. ui.currentTeamId nav).
-        if (isItemLevelComputed && instance?.stateManager) {
-            if (!instance.stateManager._itemLevelComputedProperties) {
-                instance.stateManager._itemLevelComputedProperties = new Set();
-            }
-            instance.stateManager._itemLevelComputedProperties.add(computedName);
-        }
 
         if (isItemLevelComputed) {
             // Item-level computed: call with (item, index) as arguments
@@ -877,11 +826,11 @@ export const ListExpressionMethods = {
      * @param {Array} data - The current list data
      * @param {Object} context - The list context
      */
-    _updateListContextClassBindings(listElement, data, context, instance, startIndex = 0, componentState = null) {
+    _updateListContextClassBindings(listElement, data, context, instance, startIndex = 0, componentState = null, rows = null) {
         if (!listElement) return;
 
         const listLength = data?.length ?? 0;
-        const items = this._getListItems(listElement);
+        const items = rows || this._getListItems(listElement);
 
         // OPTIMIZATION: Hoist helper outside loop (listElement is constant for all items)
         const listSel = this._attrSelector('list');
@@ -912,7 +861,9 @@ export const ListExpressionMethods = {
         const itemCount = items.length;
         for (let index = startIndex; index < itemCount; index++) {
             const itemEl = items[index];
-            const item = itemEl._itemData || {};
+            if (!itemEl) continue;
+            // A plain value's 0, '' or false is a row like any other.
+            const item = itemEl._itemData ?? {};
 
             // Use compiled metadata for class bindings since the source
             // attributes may have been stripped during compile. Such rows
@@ -1016,7 +967,12 @@ export const ListExpressionMethods = {
             sweepCtx.itemIndex = index;
             if (itemMetadata) this._positionReaders(itemMetadata, instance);   // stamps the program's records
             this._runAppliersIndexed(cachedElements, item, itemMetadata?._appProgram, sweepCtx, computed);
-            this._runRenderContextsIndexed(itemEl._renderContexts, item, sweepCtx, computed);
+            if (this._runRenderContextsIndexed(itemEl._renderContexts, item, sweepCtx, computed) && itemMetadata) {
+                // What came back is a copy of the template: bind the row.
+                this._bindWithCompiledMetadata(itemEl, item, itemMetadata, context, index, context);
+                this._applyRowDecor(itemEl, item, itemMetadata, index, listLength,
+                    componentState || { ...(instance?.state || {}) }, instance, context);
+            }
         }
     },
     /**
@@ -1191,7 +1147,7 @@ export const ListExpressionMethods = {
      */
     _applyCompiledClassBinding(element, item, expression, itemIndex, context = null) {
         // An unquoted hyphenated class key ({ is-big: up }) gets its quotes.
-        expression = this._quoteHyphenKeys(expression);
+        expression = nameRow(this, this._quoteHyphenKeys(expression));
 
         // Normalize $store.path shorthand to external() calls early
         if (expression.includes('$') && this._normalizeStoreShorthands) {
@@ -1346,7 +1302,7 @@ export const ListExpressionMethods = {
                                 args[i] = self._evaluateComputedInListContext(component, v, item, listContext._index, listContext);
                             } catch (e) { args[i] = undefined; }
                         }
-                        else args[i] = componentState ? componentState[v] : undefined;
+                        else args[i] = v === '$this' ? rowValue(item, component) : componentState ? componentState[v] : undefined;
                     }
                     return fn(...args);
                 };

@@ -65,6 +65,25 @@ describe.skipIf(isMinifiedBuild())('a method called on a store in a binding', ()
         expect((await mount('<b data-bind="$S.ids.includes(id)"></b>', true)).length).toBe(1)
     })
 
+    for (const [what, markup] of [
+        ['text', '<b data-bind="$S.total(id)"></b>'],
+        ['a class', `<b data-bind-class="{ on: $S.total(id) }"></b>`],
+        ['a style', `<b data-bind-style="{ order: $S.total(id) }"></b>`],
+        ['an attribute', `<b data-bind-attr="{ title: $S.total(id) }"></b>`],
+        ['a condition', '<b data-show="$S.total(id)"></b>']
+    ]) {
+        it.skipIf(!hasFeature('lists'))(`names a method of the store in ${what} of a row`, async () => {
+            const said = await mount(markup, true)
+            expect(said.length).toBe(1)
+            expect(said[0]).toContain('total()')
+        })
+    }
+
+    it.skipIf(!hasFeature('lists'))("says nothing about a method of the row's own value", async () => {
+        expect(await mount(`<b data-bind="$item.id.toFixed(1)"></b><b data-bind-class="{ on: $this.id.toString() === '2' }"></b>`, true)).toEqual([])
+        expect(host.querySelector('b').textContent).toBe('2.0')
+    })
+
     it('says nothing about what works', async () => {
         const said = await mount([
             '$S.picked[id]', '($S.ids).includes(id)', '$S.count', '$S.count + 1', '$S.ids.length > 0', '$S.price(3)', '$S.tools.double(id)'

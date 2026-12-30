@@ -65,6 +65,20 @@ describe('A form submit writes where typing writes', () => {
     expect(wildflower.getStore(name).email).toBe('autofilled')
   })
 
+  it('to a child component, for a control in one inside the form', async () => {
+    const c = uname('c'); const kid = uname('kid')
+    let form, child, submitted
+    wildflower.component(kid, { state: { name: 'card holder' }, init() { child = this } })
+    wildflower.component(c, { state: { name: 'Ann' }, init() { form = this }, save() { submitted = this.name } })
+    await mount(`<div data-component="${c}"><form data-action="save">
+      <input data-model="name"><div data-component="${kid}"><input class="kid" data-model="name"></div>
+    </form></div>`)
+    container.querySelector('.kid').value = 'filled in'
+    await fillAndSubmit('Bea')
+
+    expect([submitted, form.name, child.name]).toEqual(['Bea', 'Bea', 'filled in'])
+  })
+
   itLists('to the row, for a control in a component that has not registered yet', async () => {
     const c = uname('c')
     wildflower.component(c, { state: { items: [{ name: 'a' }] } })

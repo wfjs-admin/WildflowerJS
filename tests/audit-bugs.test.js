@@ -106,8 +106,6 @@ describeIfSSR('BUG-1: SSR _activateListsInComponent uses element.id', () => {
     // the lookup uses componentElement.id (undefined) instead of
     // componentElement.dataset.componentId
     expect(listEl._lastDataFingerprint).toBeDefined()
-    expect(listEl._previousData).toBeDefined()
-    expect(listEl._previousData).toHaveLength(3)
   })
 })
 

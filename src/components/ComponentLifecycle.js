@@ -6,9 +6,9 @@
 
 import { createStateManager } from '../state/createStateManager.js';
 import { componentArrived } from '../state/StoreManager.js';
-import { microtask } from '../state/reactive-graph/core.js';
+import { microtask, setPaintObserver } from '../state/reactive-graph/core.js';
 import { RAW_TARGET, getContextMethod } from '../state/ContextProxy.js';
-import { objectUtils, pathResolver, wfError, WF_ERRORS, COMPUTED_EVAL, wfYield, stubReplayedEvents } from '../core/wfUtils.js';
+import { wfError, WF_ERRORS, COMPUTED_EVAL, wfYield, stubReplayedEvents } from '../core/wfUtils.js';
 import { boundActionsCache } from '../core/DomMetadata.js';
 
 // Late registration (wildflower.component() after the page-load scan) can
@@ -35,7 +35,6 @@ const LATE_INIT_CHUNK_MS = 8;
 // Named constants (replaces magic numbers)
 const READY_POLL_INTERVAL_MS = 10;     // Polling interval for waitForReady()
 const READY_TIMEOUT_MS = 10000;        // Wall-clock timeout for waitForReady() (NOT poll count)
-const STALE_DEPENDENCY_MS = 30000;     // Deferred dependencies older than this are dropped (cross-component/store dep resolution)
 
 // Methods the framework drives directly via instance.context.X(). These bypass
 // the action-before-init queue in _wrapMethod; queueing init() itself would
@@ -100,6 +99,8 @@ export function warnLifecycleActionNames(rootEl, componentName, wf) {
     }
 }
 
+const isPluralName = name => /s$/.test(name) && !/(ss|us|is|os)$/i.test(name);
+
 /**
  * Methods to be mixed into WildflowerJS.prototype
  */
@@ -114,10 +115,7 @@ export const ComponentLifecycleMethods = {
             /(enabled|active|ready|visible|selected|checked|valid|loading)$/i.test(propertyName)) {
             return false;
         }
-        if (/s$/.test(propertyName) && !/(ss|us|is|os)$/i.test(propertyName)) {
-            return [];
-        }
-        return null;
+        return isPluralName(propertyName) ? [] : null;
     },
 
     /**
@@ -243,35 +241,9 @@ export const ComponentLifecycleMethods = {
         this._setupComputedProperties(definition, context, stateManager, componentName, instanceId);
 
         // Call beforeInit hook (after methods bound, before bindings processed)
-        this._callBeforeInitHook(instance, componentName);
+        this._callBeforeInitHook(instance);
 
-        // Setup watchers, slots, bindings, actions
-        this._setupWatchers(instance);
-        this._processSlots(instance);
-        // Register item templates if configurable templates feature is included
-        if (this._registerItemTemplates) {
-            this._registerItemTemplates(instance, element);
-        }
-        // Process slot templates (data-use-template with data-with outside of lists)
-        if (this._processSlotTemplates) {
-            this._processSlotTemplates(instance);
-        }
-        // Process polymorphic templates (data-template-key) BEFORE bindings
-        // because template insertion adds the DOM that bindings need to find
-        if (__FEATURE_LISTS__ && this._processPolymorphicTemplates) {
-            this._processPolymorphicTemplates(instance);
-        }
-        this._processComponentBindings(instance);
-        this._bindComponentActions(instance);
-        // Set up entity pools (data-pool): handles declarative pools block + population
-        if (__FEATURE_POOLS__ && this._setupPools) {
-            this._setupPools(instance);
-        }
-
-        // Process custom directives (only when plugin system is available)
-        if (this._processCustomDirectivesInSubtree) {
-            this._processCustomDirectivesInSubtree(element, instance);
-        }
+        this._setupSingleInstanceFeatures(instance);
 
         // Defer init hook to separate macrotask for TBT optimization
         // This allows browser to paint/handle input between framework work and user code
@@ -291,21 +263,14 @@ export const ComponentLifecycleMethods = {
             detail: { instance, context: instance.context }
         }));
 
-        // Process portals (teleport content to target locations)
-        // Only if portal system is included (not in lite build)
-        if (__FEATURE_PORTALS__ && this._processPortals) {
-            this._processPortals(instance);
-        }
-
         // Setup list contexts and schedule render
         if (__FEATURE_LISTS__) {
             this._setupListContexts(instance);
         }
-        this._scheduleInitialRender(instanceId);
+        this._scheduleInitialRender();
 
-        // SSR: Complete integration and schedule activation for late-registered SSR components
+        // SSR: schedule activation for late-registered SSR components
         if (__FEATURE_SSR__ && isSSR) {
-            this._completeSingleSSRIntegration(instance);
             setTimeout(() => {
                 this.ssrManager.activateComponent(element);
             }, 0);
@@ -518,18 +483,6 @@ export const ComponentLifecycleMethods = {
                 // They can't be evaluated at component level - only via _evaluateComputedInListContext
                 const isItemLevel = fn.length > 0;
 
-                // Recorded here, beside the registry itself, because the
-                // store-change path in EntitySystem walks EVERY list row calling
-                // _refreshListItemComputedBindings, and every mutation inside that
-                // walk is already gated on this same fn.length > 0 test. Without
-                // this flag the walk still pays ~5-6 querySelectorAll per row on
-                // every store write to repaint nothing: measured ~191ns x row
-                // count, so a 1,000-row list charged ~191us to a keystroke on an
-                // unrelated field. Set at setup (definition.computed is static and
-                // this runs once) rather than lazily, so the gate has no ordering
-                // hazard to observe.
-                if (isItemLevel) stateManager._hasItemComputeds = true;
-
                 enhancedComputedProps[name] = function() {
                     try {
                         if (isItemLevel) {
@@ -642,9 +595,6 @@ export const ComponentLifecycleMethods = {
             context,
             listItem,  // List item data for components rendered inside lists (null if not in a list)
             _listItemCell: null,  // The cell a tracked read of listItem reads; made on the first read
-            _isInitialSetup: true,
-            _htmlContextsReady: new Set(),
-            _hasRendered: false,
             _itemTemplates: new Map(),  // Configurable Component Templates - stores parent-defined templates
             _inferredTypes: inferredTypes,  // Types inferred from initial state values
             _types: types,                  // Combined types (explicit overrides inferred)
@@ -652,27 +602,19 @@ export const ComponentLifecycleMethods = {
             // written when a list first renders rows. Declared here so that write
             // does not add a property: a new property changes the instance's
             // shape, and the engine discards code it optimized against the old one.
-            _wfRetireSafe: undefined
+            _wfRetireSafe: undefined,
+            // Set from a repaint until the next frame, so the update hooks run
+            // once for the frame (_paintStart); declared for the same reason.
+            _wfPainting: false,
+            // The frame's writes to this component's own state, for the
+            // 'component:*' update pair (_paintStart).
+            _wfFrameChanges: null,
+            // Whether init() wrote to state (_markReady).
+            _wfWroteInInit: false,
+            // Whether the component's own markup has been bound
+            // (_setupSingleInstanceFeatures).
+            _wfBound: false
         };
-    },
-    /**
-     * Register component in the context registry system
-     * @private
-     */
-    _registerComponentInContextSystem(instance, parentInstance, parentId, element, componentName) {
-        this._componentsToUpdate.add(instance.id);
-
-        if (!this._contextSystemInitialized) return;
-
-        // Component contexts are no longer created; emit() bubbles via the DOM
-        // ancestry (not a maintained context tree), and the public `this.context`
-        // API is independent of the CM Context object. Only the deferred-dependency
-        // drain remains here.
-
-        // Process deferred dependencies
-        if (this._deferredDependencies && this._deferredDependencies.length > 0) {
-            this._processDeferredDependencies();
-        }
     },
     /**
      * Setup parent/child hierarchy tracking
@@ -698,18 +640,19 @@ export const ComponentLifecycleMethods = {
      * Call the beforeInit lifecycle hook (before bindings are processed)
      * @private
      */
-    _callBeforeInitHook(instance, componentName) {
-        if (typeof instance.context.beforeInit !== 'function') return;
+    _callBeforeInitHook(instance) { this._runHook(instance, 'beforeInit'); },
 
+    /**
+     * Run one of the entity's own lifecycle hooks, when it defines it. An
+     * error goes to the entity's onError, named after the hook.
+     * @private
+     */
+    _runHook(instance, name) {
+        if (typeof instance.context[name] !== 'function') return;
         try {
-            instance.context.beforeInit();
+            instance.context[name]();
         } catch (error) {
-            this._handleError(
-                `Error in ${componentName}.beforeInit`,
-                error,
-                instance,
-                { lifecycle: 'beforeInit' }
-            );
+            this._handleError(`Error in ${instance.name}.${name}`, error, instance, { lifecycle: name });
         }
     },
     /**
@@ -907,7 +850,7 @@ export const ComponentLifecycleMethods = {
         // dispatched in the same task as mount, or while waiting for a
         // subscribed store. _wrapMethod queues those calls; we replay them
         // here so they observe the post-init state the user expected.
-        instance._initReady = true;
+        this._markReady(instance);
         if (this.componentInstances.has(instance.id)) this._checkSetupComputedErrors(instance);
         if (instance._pendingActions && instance._pendingActions.length > 0) {
             const queued = instance._pendingActions;
@@ -955,7 +898,7 @@ export const ComponentLifecycleMethods = {
         // Refresh render effect to include deferred bindings from init/portals.
         // Portal content is teleported outside the component tree, so the init-time
         // effect scan misses it. Non-portal DOM created in init() is also missed
-        // because _processBindingElements runs before the deferred init().
+        // because _collectInitialBindingMeta runs before the deferred init().
         const portalMeta = instance._deferredEffectMeta;
         instance._deferredEffectMeta = null;
         // This is the only consumer. Portals teleported from here on
@@ -989,158 +932,108 @@ export const ComponentLifecycleMethods = {
      * Like Vue, no parameters - use watchers for specific property changes
      * @private
      */
-    _callBeforeUpdateHook(instance) {
-        if (typeof instance.context.beforeUpdate !== 'function') return;
-
-        try {
-            instance.context.beforeUpdate();
-        } catch (error) {
-            this._handleError(
-                `Error in ${instance.name}.beforeUpdate`,
-                error,
-                instance,
-                { lifecycle: 'beforeUpdate' }
-            );
-        }
-    },
+    _callBeforeUpdateHook(instance) { this._runHook(instance, 'beforeUpdate'); },
     /**
-     * Call the onUpdate lifecycle hook (after DOM updates)
-     * Like Vue, no parameters - use watchers for specific property changes
+     * init() has run, or there is none: actions run at once from here on,
+     * and so do the update hooks. What init() wrote is the first update.
      * @private
      */
-    _callOnUpdateHook(instance, changeInfo = null) {
-        // Trigger component's onUpdate callback
-        if (typeof instance.context.onUpdate === 'function') {
-            try {
-                if (changeInfo) {
-                    instance.context.onUpdate(changeInfo.path, changeInfo.newValue, changeInfo.oldValue);
-                } else {
-                    instance.context.onUpdate();
-                }
-            } catch (error) {
-                this._handleError(
-                    `Error in ${instance.name}.onUpdate`,
-                    error,
-                    instance,
-                    { lifecycle: 'onUpdate' }
-                );
-            }
-        }
-
-        // Trigger plugin afterUpdate hook (only if plugin system is loaded)
-        if (this._triggerHook) {
-            if (changeInfo) {
-                this._triggerHook('component:afterUpdate', instance, changeInfo);
-            } else if (instance._lastChangeInfo) {
-                this._triggerHook('component:afterUpdate', instance, instance._lastChangeInfo);
-                instance._lastChangeInfo = null;  // Use null instead of delete to preserve V8 hidden class
-            }
-        }
+    _markReady(instance) {
+        instance._initReady = true;
+        if (instance._wfWroteInInit) this._paintStart(instance.id, true);
     },
     /**
-     * Schedule onUpdate hook to be called after async render completes
+     * Whether a 'component:beforeUpdate' or 'component:afterUpdate'
+     * listener is registered.
      * @private
      */
-    _scheduleOnUpdateHook(instance) {
-        const hasOnUpdate = typeof instance.context.onUpdate === 'function';
-        // Check for lifecycle hooks (the hook system ships in every build)
-        const hasPluginHooks = this._hooks &&
-            this._hooks.has('component:afterUpdate') &&
-            this._hooks.get('component:afterUpdate').length > 0;
-
-        // Skip if no callbacks needed. Release _lastChangeInfo first: with no
-        // consumer it would otherwise retain its `oldValue` (e.g. a cleared
-        // list's entire old array, and through each item's graph nodes its
-        // directWriter closures + detached row elements) until the next change.
-        if (!hasOnUpdate && !hasPluginHooks) { instance._lastChangeInfo = null; return; }
-
-        // Use requestAnimationFrame to ensure DOM has been updated
-        requestAnimationFrame(() => {
-            this._callOnUpdateHook(instance, instance._lastChangeInfo);
-            instance._lastChangeInfo = null; // consumed, release oldValue
-        });
+    _hasUpdateListeners() {
+        const h = this._hooks;
+        if (!h) return false;
+        const b = h.get('component:beforeUpdate'), a = h.get('component:afterUpdate');
+        return (b !== undefined && b.length > 0) || (a !== undefined && a.length > 0);
     },
     /**
-     * Run a component's update hooks for a change that did not come from its
-     * own state: a store or component it reads was written, or a prop
-     * changed. Called before the component's bindings follow the change, so
-     * beforeUpdate sees the DOM as it was; onUpdate runs in the next frame.
-     *
-     * The component's own two methods only. A 'component:beforeUpdate' or
-     * 'component:afterUpdate' listener is told about writes to the
-     * component's own state, with the path that changed there.
-     *
-     * Returns true when the component defines either hook, so a caller that
-     * can reach one component twice for one write runs them once.
+     * Have the graph announce repaints (_paintStart) while a registered
+     * component defines an update hook or a listener hears one, and not
+     * otherwise, so a page with neither pays nothing at each row write.
+     * Called whenever either may have changed.
      * @private
      */
-    _runOutsideUpdateHooks(instance) {
-        // The definition is read first: a store write reaches every reader,
-        // and most define neither hook.
+    _watchPaints() {
+        setPaintObserver(this._updateHookDefs !== 0 || this._hasUpdateListeners()
+            ? (id, rerun) => this._paintStart(id, rerun) : null);
+    },
+    /**
+     * A component's DOM is about to change: an effect that paints it is
+     * about to re-run, or a row sink or direct writer is about to write. The
+     * first time in a frame, beforeUpdate runs now, while the DOM still shows
+     * the old values, and onUpdate is scheduled for the next frame, after
+     * every change of the frame. So the hooks run once per frame in which
+     * the component repaints, whatever wrote the state.
+     * @private
+     */
+    _paintStart(id, rerun) {
+        const listeners = this._hasUpdateListeners();
+        if (this._updateHookDefs === 0 && !listeners) return;
+        const instance = this.componentInstances.get(id);
+        if (instance === undefined || instance._wfPainting === true) return;
+        // An effect's first run is a mount, not an update.
+        if (!rerun) return;
         const def = instance.definition;
-        if (!def) return false;
-        const hasOnUpdate = typeof def.onUpdate === 'function';
-        if (!hasOnUpdate && typeof def.beforeUpdate !== 'function') return false;
-        // A store has no element. A component whose init() has not run yet
-        // has not shown anything, and one whose teardown has begun is
-        // leaving: neither is told of an update.
-        if (!instance.element || !instance._initReady || instance._retiring) return false;
-        // A row write may have run the hook already (_beforeRowWrite).
-        if (__FEATURE_LISTS__) this._beforeUpdateOnce(instance);
-        else this._callBeforeUpdateHook(instance);
-        if (hasOnUpdate) requestAnimationFrame(() => {
-            // Destroyed or taken out of the page since the write: nothing
-            // of its DOM is left to act on.
-            if (this.componentInstances.has(instance.id) && instance.element.isConnected) {
-                this._callOnUpdateHook(instance);
+        if (!def) return;
+        const own = typeof def.beforeUpdate === 'function' || typeof def.onUpdate === 'function';
+        if (!own && !listeners) return;
+        // Not before init() has run (the first render is not an update),
+        // and not once teardown has begun.
+        if (!instance.element || !instance._initReady || instance._retiring) return;
+        instance._wfPainting = true;
+        // What the listeners are given: the frame's first write to the
+        // component's own state (path, newValue, oldValue; null when the
+        // frame has none, a repaint from a store or a prop), and `changes`,
+        // every such write of the frame, complete by afterUpdate.
+        let info = null;
+        if (listeners) {
+            const changes = instance._wfFrameChanges || (instance._wfFrameChanges = []);
+            const first = changes[0];
+            info = first ? { path: first.path, newValue: first.newValue, oldValue: first.oldValue, changes }
+                : { path: null, newValue: undefined, oldValue: undefined, changes };
+            this._triggerHook('component:beforeUpdate', instance, info);
+        }
+        this._callBeforeUpdateHook(instance);
+        requestAnimationFrame(() => {
+            instance._wfPainting = false;
+            instance._wfFrameChanges = null;
+            if (!this.componentInstances.has(id) || !instance.element.isConnected) return;
+            if (typeof def.onUpdate === 'function') this._runHook(instance, 'onUpdate');
+            if (info !== null) {
+                // A frame whose first write came after beforeUpdate ran.
+                const first = info.changes[0];
+                if (info.path === null && first) { info.path = first.path; info.newValue = first.newValue; info.oldValue = first.oldValue; }
+                this._triggerHook('component:afterUpdate', instance, info);
             }
         });
-        return true;
     },
     /**
      * Call the beforeDestroy lifecycle hook (before cleanup starts)
      * @private
      */
-    _callBeforeDestroyHook(instance) {
-        if (typeof instance.context.beforeDestroy !== 'function') return;
-
-        try {
-            instance.context.beforeDestroy();
-        } catch (error) {
-            this._handleError(
-                `Error in ${instance.name}.beforeDestroy`,
-                error,
-                instance,
-                { lifecycle: 'beforeDestroy' }
-            );
-        }
-    },
+    _callBeforeDestroyHook(instance) { this._runHook(instance, 'beforeDestroy'); },
     /**
-     * Schedule initial render for component
+     * Mount the lists of components mounted on their own, together, in the
+     * next task.
      * @private
      */
-    _scheduleInitialRender(instanceId) {
-        this._initialRenderQueue.add(instanceId);
-
-        this._componentsToUpdate.add(instanceId);
-
-        if (!this._initialRenderScheduled) {
-            this._initialRenderScheduled = true;
-            setTimeout(() => {
-                this._initialRenderScheduled = false;
-                this._performInitialRender();
-                // If new components were added during render, schedule another pass
-                if (this._initialRenderQueue && this._initialRenderQueue.size > 0 && !this._initialRenderScheduled) {
-                    this._initialRenderScheduled = true;
-                    setTimeout(() => {
-                        this._initialRenderScheduled = false;
-                        if (this._initialRenderQueue.size > 0) {
-                            this._performInitialRender();
-                        }
-                    }, 0);
-                }
-            }, 0);
-        }
+    _scheduleInitialRender() {
+        if (!__FEATURE_LISTS__ || this._initialRenderScheduled) return;
+        this._initialRenderScheduled = true;
+        // One pass mounts every list found since the last. A component that
+        // arrives while it runs schedules the next.
+        setTimeout(() => {
+            this._initialRenderScheduled = false;
+            this._mountLists(this.domElements.lists);
+            if (__FEATURE_SSR__) this._sweepServerLists();
+        }, 0);
     },
     /**
      * Complete component initialization and process deferred reactive updates
@@ -1151,10 +1044,8 @@ export const ComponentLifecycleMethods = {
         // Remove from initializing set
         this._initializingComponentIds.delete(instanceId);
 
-        // Clear initial setup flag for HTML flash fix
         const instance = this.componentInstances.get(instanceId);
         if (instance) {
-            instance._isInitialSetup = false;
             // State and computeds are in place: adopt children whose
             // definitions registered before this one (see _adoptPendingChildren).
             this._adoptPendingChildren(instance);
@@ -1174,49 +1065,9 @@ export const ComponentLifecycleMethods = {
             this._deferredReactiveUpdates.delete(instanceId);
         }
 
-        // Mounted: a subscription to a computed now takes its baseline when
-        // it is made (see EntityHandle._wireComputedNotifiers).
+        // Mounted: from here on, a subscription to a computed takes its
+        // baseline when it is made (see EntityHandle._wireComputedNotifiers).
         if (instance) instance.stateManager._wireComputedNotifiers();
-    },
-    _performInitialRender()
-    {
-        this._initialRenderScheduled = false;
-
-        if (!this._initialRenderQueue || this._initialRenderQueue.size === 0) {
-            return;
-        }
-
-        // CRITICAL: Snapshot the queue before processing
-        // New components may be added during render (e.g., components inside list items)
-        // We must not lose those - they need their own render pass
-        const queueSnapshot = new Set(this._initialRenderQueue);
-
-        // Mount lists discovered since the last pass (dynamically scanned
-        // components' lists mount here, not in _render's sweep)
-        if (__FEATURE_LISTS__) {
-            this._mountLists(this.domElements.lists);
-        }
-
-        // Render all queued components
-        this._render();
-
-        // Process any deferred dependencies after initial component setup
-        if (this._contextSystemInitialized && this._deferredDependencies && this._deferredDependencies.length > 0)
-        {
-            this._processDeferredDependencies();
-        }
-
-        // Remove only the components we processed from the queue
-        // New components added during render remain in the queue
-        queueSnapshot.forEach(id => this._initialRenderQueue.delete(id));
-
-        // If new components were added during render, schedule another pass
-        if (this._initialRenderQueue.size > 0) {
-            this._initialRenderScheduled = true;
-            setTimeout(() => {
-                this._performInitialRender();
-            }, 0);
-        }
     },
 // BASE ENTITY CONTEXT CREATION
     /**
@@ -1231,9 +1082,10 @@ export const ComponentLifecycleMethods = {
      */
     _createBaseEntityContext(entityId, state, stateManager, options = {}) {
         const framework = this;
-        const entityType = options.type || 'entity';
 
-        const baseContext = {
+        // update() is added by patchSelfReferences, which every caller runs
+        // once it has the proxy that update() returns.
+        return {
             // Direct references
             id: entityId,
             state,
@@ -1250,18 +1102,6 @@ export const ComponentLifecycleMethods = {
                     return stateManager.evaluateComputed(prop);
                 }
             }),
-
-            // State modification
-            update: function(pathOrObj, value) {
-                if (typeof pathOrObj === 'object') {
-                    Object.entries(pathOrObj).forEach(([key, val]) => {
-                        stateManager.setValue(key, val);
-                    });
-                } else {
-                    stateManager.setValue(pathOrObj, value);
-                }
-                return baseContext;
-            },
 
             // Subscription API for watching state changes
             subscribe: function(path, callback, subscribeOptions = {}) {
@@ -1323,9 +1163,8 @@ export const ComponentLifecycleMethods = {
                     // PENDING STORE DEPENDENCY: if we're in a computed evaluation
                     // and the store doesn't exist yet, register so the computed
                     // re-evaluates when the store is created.
-                    framework._externalRegisterPending(entityNameOrId, entityId, this.stateManager);
+                    framework._externalRegisterPending(entityNameOrId, entityId, stateManager);
 
-                    if (__DEV__) framework._log('debug', `Entity not found: ${entityNameOrId}, returning fallback value`);
                     // For 1-arg calls, return null; for 2-arg calls check if it's a computed path
                     return (path && path.startsWith('computed:')) ? 0 : null;
                 }
@@ -1335,10 +1174,10 @@ export const ComponentLifecycleMethods = {
                     framework._registerEntityDependent(targetEntity.id, entityId);
                 }
 
-                // Register external dependency for list item reactivity.
-                // NOTE: registered for EVERY arity here; the component-context
-                // override registers only on the 2-arg GET. Preserved as-is.
-                if (framework._registerExternalDependency) {
+                // Register external dependency for list item reactivity. A
+                // component depends on what it reads; a store or a plugin on
+                // whatever it reaches, a write or the whole entity included.
+                if (arguments.length === 2 || options.type !== 'component') {
                     framework._registerExternalDependency(entityId, targetEntity.id, path);
                 }
 
@@ -1351,18 +1190,7 @@ export const ComponentLifecycleMethods = {
                 // GET VALUE case
                 if (arguments.length === 2) {
                     try {
-                        const resolvedValue = framework._externalResolveTargetValue(targetEntity, path);
-
-                        // Late-binding re-eval: defer so _processDeferredDependencies
-                        // re-evaluates this component once the external target appears.
-                        // (Ongoing external reactivity is graph-edge driven; the
-                        // dependents graph is gone.)
-                        if (framework._contextSystemInitialized) {
-                            framework._addDeferredDependency(entityId, targetEntity.id, path, 'external');
-                        }
-
-                        return resolvedValue;
-
+                        return framework._externalResolveTargetValue(targetEntity, path);
                     } catch (error) {
                         return path.startsWith('computed:') ? 0 : null;
                     }
@@ -1374,8 +1202,6 @@ export const ComponentLifecycleMethods = {
                 }
             }
         };
-
-        return baseContext;
     },
 // COMPONENT CONTEXT CREATION
     /**
@@ -1442,85 +1268,6 @@ export const ComponentLifecycleMethods = {
             // NOTE: computed, update, subscribe are inherited from baseContext
 
             /**
-             * Access state from another component (component-specific version with extra edge cases)
-             * @param {string} componentNameOrId - Name or ID of the target component
-             * @param {string} path - State property path to access (dot notation)
-             * @param {any} [value] - Optional value to set (if provided, sets instead of gets)
-             * @return {any} - The value from the target component's state
-             */
-
-            external: function (componentNameOrId, path, value)
-            {
-                // Find the target component (shared lookup chain)
-                const targetComponent = self._externalFindTarget(componentNameOrId);
-
-                // Try to resolve as a plugin if not found yet (only when plugin feature is enabled)
-                if (__FEATURE_PLUGINS__) {
-                    if (!targetComponent) {
-                        const pluginHit = self._externalPluginGet(componentNameOrId, path, arguments.length, instanceId);
-                        if (pluginHit) return pluginHit.value;
-                    }
-                }
-
-                if (!targetComponent)
-                {
-                    // PENDING STORE DEPENDENCY: if we're in a computed evaluation
-                    // and the store doesn't exist yet, register so the computed
-                    // re-evaluates when the store is created.
-                    self._externalRegisterPending(componentNameOrId, instanceId, stateManager);
-
-                    if (__DEV__) self._log('debug', `Component not found: ${componentNameOrId}, returning fallback value`);
-                    // For 1-arg calls, return null; for 2-arg calls check if it's a computed path
-                    return (path && path.startsWith('computed:')) ? 0 : null;
-                }
-
-                // Register entity dependency for stores (virtual components)
-                if (targetComponent.isVirtual) {
-                    self._registerEntityDependent(targetComponent.id, instanceId);
-                }
-
-                // GET ENTITY case - return the entity's context when only name is provided
-                // This allows: const store = this.external('storeName');
-                if (arguments.length === 1) {
-                    return targetComponent.context || targetComponent;
-                }
-
-                // GET VALUE case
-                if (arguments.length === 2)
-                {
-                    try
-                    {
-                        const resolved = self._externalResolveTargetValue(targetComponent, path);
-
-                        // Register external dependency for list item reactivity.
-                        // NOTE: registered only on the 2-arg GET here; the
-                        // base-entity external() registers for every arity.
-                        // Preserved as-is.
-                        if (self._registerExternalDependency) {
-                            self._registerExternalDependency(instanceId, targetComponent.id, path);
-                        }
-
-                        // Late-binding re-eval: defer so the component re-evaluates
-                        // once the external target appears (the dependents graph was
-                        // removed; ongoing reactivity is graph-edge driven).
-                        self._addDeferredDependency(instanceId, targetComponent.id, path, 'external');
-
-                        return resolved;
-
-                    } catch (error)
-                    {
-                        return path.startsWith('computed:') ? 0 : null;
-                    }
-                }
-
-                // SET VALUE case
-                if (arguments.length === 3)
-                {
-                    return self._externalSetTargetValue(targetComponent, path, value);
-                }
-            },
-
-            /**
              * Rebind action handlers for dynamically added content.
              * Call this after updating innerHTML with new data-action elements.
              * Already-bound elements are skipped, so this is safe to call multiple times.
@@ -1541,207 +1288,71 @@ export const ComponentLifecycleMethods = {
                 return wf.storeManager.getStore(name);
             },
 
+            // store('path')                 reads the default store
+            // store('a.b', value)           writes it, unless 'a.b' names a store
+            // store('name', 'path')         reads a named store, or a method bound to it
+            // store('name', 'path', value)  writes a named store
             store: function(storeNameOrPath, pathOrValue, value) {
-
-                // Case 1: Single argument - get from default store
-                if (arguments.length === 1) {
-
-                    const appStore = wf.storeManager.getStoreComponentByName('app-store');
-                    if (!appStore) {
-                        if (wf._initPhase !== 'ready') {
-                            // Still try to defer dependency even if store not found
-                            wf._addDeferredDependency(instanceId, 'app-store', storeNameOrPath, 'store-L4046');
-                            return wf._getStoreFallbackValue(storeNameOrPath.split('.').pop());
-                        }
-                        wf._log('error', "Default app-store not found");
-                        return undefined;
-                    } else {
-
-
-                        // Check readiness...
-                        if (appStore.state._internal && !appStore.state._internal.ready) {
-                            wf._log('warn', `App store accessed before ready: ${storeNameOrPath}`);
-
-                            // STILL REGISTER DEPENDENCY even if store not ready
-                            try {
-                                // Try normal external call first
-                                return this.external(appStore.id, storeNameOrPath);
-                            } catch (e) {
-                                // If external() fails, manually defer the dependency
-                                wf._addDeferredDependency(instanceId, appStore.id, storeNameOrPath, 'store-L4082');
-                            }
-
-                            return wf._getStoreFallbackValue(storeNameOrPath.split('.').pop());
-                        } else {
-                            return this.external(appStore.id, storeNameOrPath);
-                        }
-
-                    }
+                const count = arguments.length;
+                if (count < 1 || count > 3) {
+                    wf._log('error', 'Invalid arguments to store() method');
+                    return undefined;
                 }
 
-                // Case 2: Two arguments - could be property access, method call, or set operation
-                if (arguments.length === 2) {
-                    // Check if first arg is a known store name before falling back to dot-path heuristic
-                    const knownStore = (wf._namedStores && wf._namedStores.has(storeNameOrPath)) ||
-                        wf.storeManager.getStoreComponentByName(`store-${storeNameOrPath}`) ||
-                        wf.storeManager.getStoreComponentByName(storeNameOrPath);
+                const byName = name => wf.storeManager.getStoreComponentByName(name);
+                let target = count > 1 ? byName(`store-${storeNameOrPath}`) || byName(storeNameOrPath) : null;
+                const usesDefault = count === 1 || (count === 2 && !target && storeNameOrPath.includes('.'));
+                if (usesDefault) target = byName('app-store');
 
-                    // Setting value in default store: store('path.prop', value)
-                    if (storeNameOrPath.includes('.') && !knownStore) {
-                        const appStore = wf.storeManager.getStoreComponentByName('app-store');
-                        if (!appStore) {
-                            if (wf._initPhase !== 'ready') {
-                                wf._queueStoreUpdate('app-store', storeNameOrPath, pathOrValue);
-                                return this;
-                            }
-                            wf._log('error', "Default app-store not found");
-                            return this;
-                        }
+                const storeName = usesDefault ? 'app-store' : storeNameOrPath;
+                const path = usesDefault ? storeNameOrPath : pathOrValue;
+                const isWrite = count === 3 || (usesDefault && count === 2);
+                const notReady = target && target.state._internal && !target.state._internal.ready;
 
-                        if (appStore.state._internal && !appStore.state._internal.ready) {
-                            wf._log('warn', `Cannot set app-store property before ready: ${storeNameOrPath}`);
-                            wf._queueStoreUpdate('app-store', storeNameOrPath, pathOrValue);
-                            return this;
-                        }
-
-                        appStore.stateManager.setValue(storeNameOrPath, pathOrValue);
-                        return this;
-                    }
-
-                    // Find the requested store
-                    let storeComponent = null;
-                    if (wf._namedStores && wf._namedStores.has(storeNameOrPath)) {
-                        storeComponent = wf._namedStores.get(storeNameOrPath);
-                    } else {
-                        storeComponent = wf.storeManager.getStoreComponentByName(`store-${storeNameOrPath}`) ||
-                            wf.storeManager.getStoreComponentByName(storeNameOrPath);
-                    }
-
-                    if (!storeComponent) {
-                        if (wf._initPhase !== 'ready') {
-                            // Defer dependency registration
-                            wf._addDeferredDependency(instanceId, `store-${storeNameOrPath}`, pathOrValue, 'store');
-
-                            // Return appropriate fallback
-                            if (typeof pathOrValue === 'string' && !pathOrValue.includes('.')) {
-                                return async function() {
-                                    wf._log('warn', `Dummy method called during initialization: ${pathOrValue}`);
-                                    return Promise.resolve([]);
-                                };
-                            }
-                            if (typeof pathOrValue === 'string') {
-                                const propertyName = pathOrValue.split('.').pop();
-                                if (/s$/.test(propertyName) && !/(ss|us|is|os)$/i.test(propertyName)) {
-                                    return [];
-                                }
-                            }
-                            return null;
-                        }
-                        wf._log('error', `Store "${storeNameOrPath}" not found`);
-                        return undefined;
-                    }
-
-                    // ENHANCED: Always try to register dependency even if store not ready
-                    if (storeComponent.state._internal && !storeComponent.state._internal.ready) {
-                        // Try to register dependency anyway
-                        try {
-                            if (typeof pathOrValue === 'string' && pathOrValue.startsWith('computed:')) {
-                                const computedName = pathOrValue.slice(9);
-                                if (storeComponent.stateManager &&
-                                    storeComponent.stateManager.computed &&
-                                    storeComponent.stateManager.computed[computedName]) {
-                                    const result = storeComponent.stateManager.evaluateComputed(computedName);
-                                    // Try to register dependency
-                                    this.external(storeComponent.id, pathOrValue);
-                                    return result;
-                                }
-                                return null;
-                            }
-
-                            // Try normal external call
-                            return this.external(storeComponent.id, pathOrValue);
-                        } catch (e) {
-                            // Defer dependency registration
-                            wf._addDeferredDependency(instanceId, storeComponent.id, pathOrValue, 'store');
-                        }
-
-                        // Return fallback values
-                        if (typeof pathOrValue === 'string' && !pathOrValue.includes('.')) {
-                            return async function() {
-                                wf._log('warn', `Method called before store ready: ${pathOrValue}`);
-                                return Promise.resolve([]);
-                            };
-                        }
-                        if (typeof pathOrValue === 'string') {
-                            const propertyName = pathOrValue.split('.').pop();
-                            if (/s$/.test(propertyName) && !/(ss|us|is|os)$/i.test(propertyName)) {
-                                return [];
-                            }
-                        }
-                        return null;
-                    }
-
-                    // Handle computed properties
-                    if (typeof pathOrValue === 'string' && pathOrValue.startsWith('computed:')) {
-                        const computedName = pathOrValue.slice(9);
-                        if (storeComponent.stateManager &&
-                            storeComponent.stateManager.computed &&
-                            storeComponent.stateManager.computed[computedName]) {
-                            try {
-                                return storeComponent.stateManager.evaluateComputed(computedName);
-                            } catch (error) {
-                                return null;
-                            }
-                        } else {
-                            return null;
-                        }
-                    }
-
-                    // Property access with dots: store('products', 'items.0.name')
-                    if (pathOrValue.includes('.')) {
-                        return this.external(storeComponent.id, pathOrValue);
-                    }
-
-                    // Method access: store('products', 'fetchProducts')
-                    if (typeof storeComponent.context[pathOrValue] === 'function') {
-                        return storeComponent.context[pathOrValue].bind(storeComponent.context);
-                    }
-
-                    // Simple property access: store('products', 'items')
-                    return this.external(storeComponent.id, pathOrValue);
+                if (!target && wf._initPhase === 'ready') {
+                    wf._log('error', `Store "${storeName}" not found`);
+                    return isWrite ? this : undefined;
                 }
 
-                // Case 3: Three arguments - set value in named store
-                if (arguments.length === 3) {
-                    let storeComponent = null;
-                    if (wf._namedStores && wf._namedStores.has(storeNameOrPath)) {
-                        storeComponent = wf._namedStores.get(storeNameOrPath);
+                if (isWrite) {
+                    const next = count === 3 ? value : pathOrValue;
+                    if (target && !notReady) {
+                        target.stateManager.setValue(path, next);
                     } else {
-                        storeComponent = wf.storeManager.getStoreComponentByName(`store-${storeNameOrPath}`) ||
-                            wf.storeManager.getStoreComponentByName(storeNameOrPath);
+                        if (target) wf._log('warn', `Cannot set store property before ready: ${storeName}.${path}`);
+                        wf._queueStoreUpdate(storeName, path, next);
                     }
-
-                    if (!storeComponent) {
-                        if (wf._initPhase !== 'ready') {
-                            wf._queueStoreUpdate(storeNameOrPath, pathOrValue, value);
-                            return this;
-                        }
-                        wf._log('error', `Store "${storeNameOrPath}" not found for setting ${pathOrValue}`);
-                        return this;
-                    }
-
-                    if (storeComponent.state._internal && !storeComponent.state._internal.ready) {
-                        wf._log('warn', `Cannot set store property before ready: ${storeNameOrPath}.${pathOrValue}`);
-                        wf._queueStoreUpdate(storeNameOrPath, pathOrValue, value);
-                        return this;
-                    }
-
-                    storeComponent.stateManager.setValue(pathOrValue, value);
                     return this;
                 }
 
-                wf._log('error', 'Invalid arguments to store() method');
-                return undefined;
+                if (!target) {
+                    // The page is still starting: answer with something of the
+                    // likely kind until the store is there.
+                    if (usesDefault) return wf._getStoreFallbackValue(path.split('.').pop());
+                    if (typeof path !== 'string') return null;
+                    if (path.includes('.')) return isPluralName(path.split('.').pop()) ? [] : null;
+                    return async () => {
+                        wf._log('warn', `Dummy method called during initialization: ${path}`);
+                        return [];
+                    };
+                }
+
+                if (notReady) {
+                    if (usesDefault) wf._log('warn', `App store accessed before ready: ${path}`);
+                    else if (typeof path !== 'string') return null;
+                }
+
+                if (!usesDefault) {
+                    if (path.startsWith('computed:')) {
+                        const name = path.slice(9);
+                        if (!target.stateManager.computed[name]) return null;
+                        // external() also follows the store until it is ready.
+                        return notReady ? this.external(target.id, path) : target.stateManager.evaluateComputed(name);
+                    }
+                    const member = !notReady && !path.includes('.') && target.context[path];
+                    if (typeof member === 'function') return member.bind(target.context);
+                }
+                return this.external(target.id, path);
             },
 
 
@@ -1788,24 +1399,6 @@ export const ComponentLifecycleMethods = {
 
             // Component relationships
             parent: parentInstance ? parentInstance.context : null,
-
-            // Data management
-            update: (path, value) =>
-            {
-                if (typeof path === 'object')
-                {
-                    // Handle update({prop: value}) syntax
-                    Object.entries(path).forEach(([key, val]) =>
-                    {
-                        stateManager.setValue(key, val);
-                    });
-                } else
-                {
-                    // Handle update('prop', value) syntax
-                    stateManager.setValue(path, value);
-                }
-                return context; // For chaining
-            },
 
             // Storage helpers
             saveToStorage: () =>
@@ -2469,42 +2062,13 @@ export const ComponentLifecycleMethods = {
     },
 
     /**
-     * Handle list-specific state changes and return whether list handling took over.
+     * The end of a write to a component's own state. Effects paint its
+     * bindings; its portals' conditions are re-evaluated here.
      * @param {Object} instance - Component instance
-     * @param {string} path - State path that changed
-     * @param {any} newValue - New value
-     * @param {any} oldValue - Previous value
-     * @returns {boolean} true if list system is handling the update
      * @private
      */
-    _handleComponentListStateChange(instance, path, newValue, oldValue) {
-        if (!__FEATURE_LISTS__) return false;
-        const instanceId = instance.id;
-
-        // Check if this change affects lists
-        const listAffected = this._handleListStateChange(instanceId, path, newValue, oldValue);
-
-        return listAffected;
-    },
-
-    /**
-     * Schedule rendering for a component state change.
-     * Uses synchronous render for large arrays, async for small updates.
-     * @param {Object} instance - Component instance
-     * @param {any} newValue - New value (used to determine render mode)
-     * @param {boolean} listAffected - Whether the change affected a list
-     * @returns {boolean} true if rendering was handled, false to skip
-     * @private
-     */
-    _scheduleComponentRender(instance, newValue, listAffected) {
-        // Skip rendering if this is handled by list system
-        if (listAffected && this._batchMode) {
-            return false;
-        }
-
-        if (this._batchMode) {
-            return false; // Exit early, rendering will occur when batch completes
-        }
+    _afterComponentWrite(instance) {
+        if (this._batchMode) return;
 
         // Update portal visibility if conditionally rendered.
         // Only if portal system is included (not in lite build) AND this
@@ -2517,138 +2081,6 @@ export const ComponentLifecycleMethods = {
         if (__FEATURE_PORTALS__ && this._updatePortalVisibility && instance._hasPortals) {
             this._updatePortalVisibility(instance);
         }
-
-        // One path for every size. The former large-array branch ran
-        // _render() synchronously "to avoid the rAF delay": the render is a
-        // microtask now and _render is bookkeeping (effects mutate the DOM),
-        // and _handleListStateChange had already scheduled that same render
-        // for the list path, so a large replacement rendered twice and paid
-        // it inside the click.
-        this._scheduleRender();
-        this._scheduleOnUpdateHook(instance);
-
-        return true;
-    },
-
-    /**
-     * Add a deferred dependency if not already present (deduplication)
-     * @private
-     */
-    _addDeferredDependency(sourceId, targetId, path, source) {
-        if (!this._deferredDependencies) {
-            this._deferredDependencies = [];
-        }
-        // Check for duplicate
-        const isDuplicate = this._deferredDependencies.some(d =>
-            d.sourceId === sourceId &&
-            d.targetId === targetId &&
-            d.path === path
-        );
-        if (!isDuplicate) {
-            this._deferredDependencies.push({
-                sourceId,
-                targetId,
-                path,
-                timestamp: Date.now(),
-                _source: source
-            });
-        }
-    },
-    /**
-     * Process any deferred dependencies that couldn't be registered earlier
-     * @private
-     */
-    _processDeferredDependencies() {
-        if (!this._deferredDependencies || this._deferredDependencies.length === 0) return;
-
-        // Prevent recursive processing
-        if (this._processingDeferredDependencies) return;
-        this._processingDeferredDependencies = true;
-
-        const now = Date.now();
-        const stillDeferred = [];
-        const forceReEvaluation = new Set(); // Components that need computed re-evaluation
-
-        this._deferredDependencies.forEach(dep => {
-            // Skip very old dependencies - drop silently
-            if (now - dep.timestamp > STALE_DEPENDENCY_MS) {
-                return;
-            }
-
-            const sourceComponent = this.componentInstances.get(dep.sourceId);
-            let targetComponent = this.componentInstances.get(dep.targetId);
-
-            // Try to find target by name if not found by ID
-            if (!targetComponent && typeof dep.targetId === 'string') {
-                if (dep.targetId === 'app-store') {
-                    targetComponent = this.storeManager.getStoreComponentByName('app-store');
-                } else if (dep.targetId.startsWith('store-')) {
-                    targetComponent = this.storeManager.getStoreComponentByName(dep.targetId);
-                }
-            }
-
-            // Check if both components still exist
-            if (!sourceComponent || !targetComponent) {
-                // For store-not-found, keep trying but not forever (30 second limit already applied above)
-                if (dep.reason === 'store-not-found' && targetComponent === undefined) {
-                    // Store might get created later, keep in queue (timeout still applies)
-                    stillDeferred.push(dep);
-                }
-                // For all other cases, drop the dependency
-                return;
-            }
-
-            // For store-not-ready dependencies, check if store is now ready
-            if (dep.reason === 'store-not-ready' && targetComponent.state._internal) {
-                if (!targetComponent.state._internal.ready) {
-                    stillDeferred.push(dep); // Store still not ready
-                    return;
-                }
-                // Store is now ready, force re-evaluation
-                forceReEvaluation.add(dep.sourceId);
-            }
-
-            // Both components exist (resolved above). Component contexts are no
-            // longer registered and there is no dependents graph to register into,
-            // so keep the dependency queued; ongoing reactivity is graph-edge driven
-            // (the store-ready path above already forced re-evaluation when needed).
-            stillDeferred.push(dep);
-        });
-
-        // Update the deferred dependencies list
-        this._deferredDependencies = stillDeferred;
-
-        // Force re-evaluation of computed properties for components that got new dependencies
-        forceReEvaluation.forEach(componentId => {
-            const component = this.componentInstances.get(componentId);
-            if (component && component.stateManager) {
-                // Invalidate every computed, the store becoming ready counting as a
-                // real input change (an async computed with a request running
-                // relaunches); the loop below re-evaluates them all
-                const sm = component.stateManager;
-                for (const name of sm.getComputedPropertyNames()) sm._invalidateCachedComputed(name, true);
-
-                // Re-evaluate all computed properties
-                Object.keys(component.stateManager.computed || {}).forEach(propName => {
-                    try {
-                        const oldValue = component.stateManager._cachedComputedValue
-                            ? component.stateManager._cachedComputedValue(propName)
-                            : undefined;
-                        const newValue = component.stateManager.evaluateComputed(propName);
-
-                        // Trigger state change notification if value changed
-                        if (!objectUtils.isEqual(oldValue, newValue)) {
-                            component.stateManager.onStateChange(`computed:${propName}`, newValue, oldValue);
-                        }
-                    } catch (error) {
-                        if (__DEV__) console.error(`Error re-evaluating ${propName}:`, error);
-                    }
-                });
-            }
-        });
-
-        // Clear recursive guard
-        this._processingDeferredDependencies = false;
     },
 
     // COMPONENT DESTRUCTION
@@ -2709,7 +2141,7 @@ export const ComponentLifecycleMethods = {
 
         // From here the component is leaving. A store it reads, written
         // from one of its own destroy hooks, does not run its update hooks
-        // (_runOutsideUpdateHooks).
+        // (_paintStart).
         instance._retiring = true;
 
         // Trigger plugin beforeDestroy hook (only if plugin system is loaded)
@@ -2795,9 +2227,7 @@ export const ComponentLifecycleMethods = {
         }
 
         // Clean up slot templates (subscriptions and rendered elements)
-        if (instance._slotContexts || instance._slotCleanups) {
-            this._cleanupSlotTemplates(instance);
-        }
+        if (instance._slotContexts) this._cleanupSlotTemplates(instance);
 
         // Dispose render effect if component uses effect-based rendering
         if (instance._renderEffect) {
@@ -2840,11 +2270,6 @@ export const ComponentLifecycleMethods = {
         // Remove from component hierarchy
         this._removeFromComponentHierarchy(componentId);
 
-        // Clean up from update tracking to prevent stale update warnings
-        if (this._componentsToUpdate) {
-            this._componentsToUpdate.delete(componentId);
-        }
-
         // Clean up from unified entity dependents (stores, plugins, etc.)
         if (this._entityDependents) {
             this._entityDependents.forEach((dependents) => {
@@ -2879,13 +2304,6 @@ export const ComponentLifecycleMethods = {
             this._trackingProxyCache.forEach((perStore) => {
                 perStore.delete(componentId);
             });
-        }
-
-        // Clean up deferred dependencies referencing this component
-        if (this._deferredDependencies && this._deferredDependencies.length > 0) {
-            this._deferredDependencies = this._deferredDependencies.filter(dep =>
-                dep.sourceId !== componentId && dep.targetId !== componentId
-            );
         }
 
         // Clean up Configurable Component Templates
@@ -3115,7 +2533,6 @@ export const ComponentLifecycleMethods = {
      *   - eventHandlersCleared: Number of event handlers cleaned up
      *   - bindingsRemoved: Number of binding references removed
      *   - orphanedContextsRemoved: Number of orphaned contexts cleaned (if context system active)
-     *   - deferredDependenciesCleared: Number of stale deferred dependencies removed
      *
      * @example
      * // Manual garbage collection
@@ -3229,23 +2646,6 @@ export const ComponentLifecycleMethods = {
         // GC with their owning element / instance / effect.
         stats.orphanedContextsRemoved = 0;
 
-        // Clean up deferred dependencies for components that no longer exist
-        // Keep only if: source is active AND (target is active OR target is a store reference)
-        if (this._deferredDependencies && this._deferredDependencies.length > 0) {
-            const initialDeferredCount = this._deferredDependencies.length;
-            this._deferredDependencies = this._deferredDependencies.filter(dep => {
-                // Source must be an active component
-                if (!activeComponentIds.has(dep.sourceId)) {
-                    return false;
-                }
-                // Target can be active component OR a store reference (starts with 'store-' or is 'app-store')
-                const isStoreTarget = typeof dep.targetId === 'string' &&
-                    (dep.targetId.startsWith('store-') || dep.targetId === 'app-store');
-                return activeComponentIds.has(dep.targetId) || isStoreTarget;
-            });
-            stats.deferredDependenciesCleared = initialDeferredCount - this._deferredDependencies.length;
-        }
-
         return stats;
     },
     // COMPLETE FRAMEWORK DESTRUCTION
@@ -3291,6 +2691,7 @@ export const ComponentLifecycleMethods = {
         if (this._mutationObserver) {
             this._mutationObserver.disconnect();
             this._mutationObserver = null;
+            if (__FEATURE_SSR__) this._watchesText = false;
         }
         if (this._domReadyMutationHandler) {
             document.removeEventListener('DOMContentLoaded', this._domReadyMutationHandler);
@@ -3350,6 +2751,7 @@ export const ComponentLifecycleMethods = {
         this._customDirectives.clear();
         this._directiveContexts = new WeakMap();
         this._hooks.clear();
+        this._watchPaints();
 
         // Clear plugin + DI state (only when the plugin feature is enabled).
         if (__FEATURE_PLUGINS__) {
@@ -3372,9 +2774,6 @@ export const ComponentLifecycleMethods = {
                 this._pluginAccessorKeys.clear();
             }
         }
-
-        // Clear deferred dependencies
-        this._deferredDependencies = [];
 
         // Clear external dependencies
         if (this._externalDependencies) {

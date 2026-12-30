@@ -11,7 +11,7 @@ import {
     actionBoundElements, modelBoundElements,
     portalMetaCache, listItemContextCache, portalListItemContextCache,
     bindingContextCache, classBindingContextCache, styleBindingContextCache,
-    portalHandlersCache, boundActionsCache
+    portalHandlersCache, boundActionsCache, slotOfControl
 } from '../core/DomMetadata.js';
 
 /**
@@ -85,11 +85,11 @@ export const PortalSystemMethods = {
      */
     _processPortals(instance)
     {
-        const { element, id: componentId } = instance;
+        const { element } = instance;
 
         // Find all portal elements within this component (either prefix)
         const portalElements = element.querySelectorAll(this._attrSelector('portal'));
-        // Cache the discovery result so _scheduleComponentRender can skip the
+        // Cache the discovery result so _afterComponentWrite can skip the
         // per-state-change querySelectorAll inside _updatePortalVisibility for
         // components that have no portals, where that query is a large share
         // of the work of a state change. Flag is true only when portals
@@ -97,11 +97,6 @@ export const PortalSystemMethods = {
         // and can be elided entirely.
         instance._hasPortals = portalElements.length > 0;
         if (portalElements.length === 0) return;
-
-        // Initialize portal tracking for this component
-        if (!this._activePortals.has(componentId)) {
-            this._activePortals.set(componentId, []);
-        }
 
         portalElements.forEach(portalElement => {
             // Skip if this portal belongs to a nested component
@@ -128,16 +123,11 @@ export const PortalSystemMethods = {
     _processPortalsInSubtree(root, instance)
     {
         if (!root || !instance || !root.querySelectorAll) return;
-        const { element, id: componentId } = instance;
+        const { element } = instance;
         const found = [];
         const portalSelector = this._attrSelector('portal');
         if (root.matches && root.matches(portalSelector)) found.push(root);
         root.querySelectorAll(portalSelector).forEach(el => found.push(el));
-        if (found.length === 0) return;
-
-        if (!this._activePortals.has(componentId)) {
-            this._activePortals.set(componentId, []);
-        }
         for (const portalElement of found) {
             if (this._getComponentElement(portalElement) !== element) continue;
             if (portalElement.closest('template')) continue;
@@ -169,25 +159,30 @@ export const PortalSystemMethods = {
                 portals[write++] = record;
                 continue;
             }
-            record.content.forEach(child => {
-                const allEls = child.querySelectorAll
-                    ? [child, ...child.querySelectorAll('*')]
-                    : [child];
-                for (const el of allEls) {
-                    const handlers = portalHandlersCache.get(el);
-                    if (handlers && handlers.length > 0) {
-                        for (const { eventType, handler } of handlers) {
-                            el.removeEventListener(eventType, handler);
-                        }
-                        portalHandlersCache.delete(el);
-                    }
-                }
-                child.removeAttribute('data-portaled-from');
-                if (child.parentNode) child.remove();
-            });
+            this._removePortaledContent(record);
             source.removeAttribute('data-portal-active');
         }
         portals.length = write;
+    },
+
+    /**
+     * Take a portal's content out of the page for good. The listeners added
+     * by _bindPortaledAction / _bindPortaledModel go with it, so the
+     * component they close over can be collected.
+     * @private
+     */
+    _removePortaledContent(record)
+    {
+        for (const child of record.content) {
+            for (const el of [child, ...child.querySelectorAll('*')]) {
+                for (const { eventType, handler } of portalHandlersCache.get(el) || []) {
+                    el.removeEventListener(eventType, handler);
+                }
+                portalHandlersCache.delete(el);
+            }
+            child.removeAttribute('data-portaled-from');
+            child.remove();
+        }
     },
 
     /**
@@ -210,12 +205,6 @@ export const PortalSystemMethods = {
         // been marked _hasPortals=false at init. Flip it now so the state-
         // change path stops eliding _updatePortalVisibility.
         instance._hasPortals = true;
-
-        // Initialize portal tracking for this component
-        const componentId = instance.id;
-        if (!this._activePortals.has(componentId)) {
-            this._activePortals.set(componentId, []);
-        }
 
         portalElements.forEach(portalElement => {
             // Skip if already processed
@@ -270,26 +259,9 @@ export const PortalSystemMethods = {
             return;
         }
 
-        // Check for data-show condition
-        if (pm.show) {
-            const shouldShow = this._evaluateConditionWithListContext(pm.show, instance, listItemContext);
-            if (!shouldShow) {
-                // Don't teleport content if condition is false
-                // Set up a watcher for when it becomes true
-                this._setupPortalConditionWatcher(portalElement, instance, 'show');
-                return;
-            }
-        }
-
-        // Check for data-render condition
-        if (pm.render) {
-            const shouldRender = this._evaluateConditionWithListContext(pm.render, instance, listItemContext);
-            if (!shouldRender) {
-                // Don't teleport content if condition is false
-                this._setupPortalConditionWatcher(portalElement, instance, 'render');
-                return;
-            }
-        }
+        // One whose data-show or data-render is off stays where it is until
+        // a state change turns it on (_updatePortalVisibility).
+        if (!this._evaluatePortalConditions(portalElement, instance, listItemContext)) return;
 
         // Teleport the content
         this._teleportPortalContent(portalElement, targetElement, instance, listItemContext);
@@ -436,9 +408,9 @@ export const PortalSystemMethods = {
             portalListItemContextCache.set(contentElement, listItemContext);
         }
 
-        // Process data-bind elements (text bindings)
-        const bindingElements = contentElement.querySelectorAll(this._attrSelector('bind'));
-        bindingElements.forEach(bindingElement => {
+        // Process the text bindings (data-bind) of the children, then of the
+        // content element itself
+        [...contentElement.querySelectorAll(this._attrSelector('bind')), contentElement].forEach(bindingElement => {
             const bindPath = this._getAttr(bindingElement, 'bind');
             if (!bindPath) return;
 
@@ -467,7 +439,6 @@ export const PortalSystemMethods = {
                 );
                 if (bindingContext) {
                     bindingContext._parentIndex = listItemContext.index;
-                    bindingContext._portalListItemContext = listItemContext;
                     (instance._portalBindingRecords || (instance._portalBindingRecords = [])).push(bindingContext);
                 }
             }
@@ -497,59 +468,12 @@ export const PortalSystemMethods = {
             }
         });
 
-        // Also check the content element itself if it has data-bind (either prefix)
-        const selfBindPath = contentElement.dataset ? this._getAttr(contentElement, 'bind') : null;
-        if (selfBindPath) {
-            const bindPath = selfBindPath;
-            if (!bindingContextCache.has(contentElement)) {
-                // List-item: plain record with the row's list context as parent.
-                // Component-level: no record (deferred effect meta drives it).
-                // CRITICAL: Pass index for row-scoped resolution.
-                let bindingContext = null;
-                if (listItemContext && listItemContext.listContext) {
-                    bindingContext = this._contextRecords.createPortalBindingRecord(
-                        bindPath,
-                        instance,
-                        contentElement,
-                        listItemContext.listContext,
-                        listItemContext.index  // parent + index for row-scoped resolution
-                    );
-                    if (bindingContext) {
-                        bindingContext._parentIndex = listItemContext.index;
-                        bindingContext._portalListItemContext = listItemContext;
-                        (instance._portalBindingRecords || (instance._portalBindingRecords = [])).push(bindingContext);
-                    }
-                }
-                bindingContextCache.set(contentElement, bindingContext || true);
-                // Build deferred effect metadata (component-level portals only),
-                // independent of the binding context (the effect drives reactivity).
-                if (!listItemContext && !instance._deferredEffectConsumed) {
-                    if (!instance._deferredEffectMeta) instance._deferredEffectMeta = [];
-                    const entry = {
-                        element: contentElement,
-                        type: 'bind',
-                        path: bindPath,
-                        isInput: contentElement.tagName === 'INPUT' || contentElement.tagName === 'TEXTAREA' || contentElement.tagName === 'SELECT',
-                        isExpression: this.isExpression(bindPath) || bindPath.includes('$')
-                    };
-                    if (contentElement.tagName.includes('-')) entry.isWebComponent = true;
-                    instance._deferredEffectMeta.push(entry);
-                }
-            }
-        }
-
         // Only build deferred effect metadata for component-level portals (not list-item
         // portals), and only until the post-init consumer has run (see above).
         const metaFlag = !listItemContext && !instance._deferredEffectConsumed;
 
         // Process data-bind-html elements (children + self)
-        this._processPortalBindingType(contentElement, instance, 'bind-html', bindingContextCache, (el, ctx, path) => {
-            ctx._isHTMLBinding = true;
-            if (instance._htmlContextsReady) {
-                const propertyName = path.startsWith('computed:') ? path.slice(9) : path;
-                instance._htmlContextsReady.add(propertyName);
-            }
-        }, metaFlag ? 'html' : null);
+        this._processPortalBindingType(contentElement, instance, 'bind-html', bindingContextCache, () => {}, metaFlag ? 'html' : null);
 
         // Process data-bind-class elements (children + self)
         this._processPortalBindingType(contentElement, instance, 'bind-class', classBindingContextCache, (el, ctx) => {
@@ -590,12 +514,10 @@ export const PortalSystemMethods = {
                 // Build deferred effect metadata (component-level portals only)
                 if (metaType) {
                     if (!instance._deferredEffectMeta) instance._deferredEffectMeta = [];
-                    const entry = {
+                    instance._deferredEffectMeta.push({
                         element: el, type: metaType, path,
                         isExpression: this.isExpression(path) || path.includes('$')
-                    };
-                    if (metaType === 'class') entry.prevClasses = null;
-                    instance._deferredEffectMeta.push(entry);
+                    });
                 }
             }
         }
@@ -786,40 +708,8 @@ export const PortalSystemMethods = {
                 return;
             }
 
-            // Create action context if context system is available
-            let actionContext;
-            if (this._contextSystemInitialized) {
-                actionContext = this._contextRecords.createActionContext(
-                    methodName,
-                    instance,
-                    actionEl,
-                    methodName,
-                    eventType
-                );
-                // Store parsed action args on the context
-                if (actionContext && actionArgs && actionArgs.length > 0) {
-                    actionContext.data.actionArgs = actionArgs;
-                }
-            }
-
-            // Create handler function
-            const handler = (event) => {
-                // Use context-based handling if available
-                if (this._contextSystemInitialized && actionContext) {
-                    this._handleActionWithContext(actionContext, event);
-                    return;
-                }
-
-                // Direct call fallback
-                try {
-                    instance.context[methodName].call(instance.context, event, actionEl);
-                } catch (error) {
-                    this._handleError(`Error in portaled action ${methodName}`, error, instance, {
-                        lifecycle: 'action',
-                        action: methodName
-                    });
-                }
-            };
+            const actionContext = this._contextRecords.createActionContext(methodName, instance, actionEl, eventType, actionArgs);
+            const handler = (event) => this._handleActionWithContext(actionContext, event);
 
             // Add event listener
             actionEl.addEventListener(eventType, handler);
@@ -845,7 +735,8 @@ export const PortalSystemMethods = {
     _bindPortaledModel(modelEl, instance)
     {
         const modelPath = this._getAttr(modelEl, 'model');
-        if (!modelPath) return;
+        // A slot's control shows and writes the slot's object
+        if (!modelPath || slotOfControl.has(modelEl)) return;
 
         // The event a control in place writes on: change for a checkbox, a
         // radio, a select, and a control marked data-model-lazy; input for
@@ -893,18 +784,6 @@ export const PortalSystemMethods = {
 
         // Mark as bound
         modelBoundElements.add(modelEl);
-    },
-    /**
-     * Set up watcher for conditional portal rendering
-     * @param {HTMLElement} portalElement - The portal element
-     * @param {Object} instance - The component instance
-     * @param {string} conditionType - 'show' or 'render'
-     * @private
-     */
-    _setupPortalConditionWatcher(_portalElement, _instance, _conditionType)
-    {
-        // No-op: condition is re-evaluated when state changes
-        // and _updatePortalVisibility is called
     },
     /**
      * Update portal visibility when conditions change
@@ -1008,36 +887,7 @@ export const PortalSystemMethods = {
      */
     _cleanupComponentPortals(componentId)
     {
-        const portals = this._activePortals.get(componentId);
-        if (!portals || portals.length === 0) return;
-
-        portals.forEach(portalRecord => {
-            // Remove all portaled content from the DOM.
-            // Before detaching, strip event listeners we added in
-            // _bindPortaledAction / _bindPortaledModel so the handler
-            // closures (which capture `instance`) are eligible for GC
-            // immediately, not on a subsequent WeakMap cleanup cycle.
-            portalRecord.content.forEach(child => {
-                // child is a root; action/model elements may be inside it
-                const allEls = child.querySelectorAll
-                    ? [child, ...child.querySelectorAll('*')]
-                    : [child];
-                for (const el of allEls) {
-                    const handlers = portalHandlersCache.get(el);
-                    if (handlers && handlers.length > 0) {
-                        for (const { eventType, handler } of handlers) {
-                            el.removeEventListener(eventType, handler);
-                        }
-                        portalHandlersCache.delete(el);
-                    }
-                }
-                if (child.parentNode) {
-                    child.remove();
-                }
-            });
-        });
-
-        // Clear the portal records
+        for (const record of this._activePortals.get(componentId) || []) this._removePortaledContent(record);
         this._activePortals.delete(componentId);
     }
 };

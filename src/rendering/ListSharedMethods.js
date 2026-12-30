@@ -9,7 +9,7 @@
  */
 
 import { ssrAdoptedElements } from '../core/DomMetadata.js';
-import { BULK_UNSERVED_ATTR, rowFields } from '../core/wfUtils.js';
+import { BULK_UNSERVED_ATTR, rowFields, rowValue } from '../core/wfUtils.js';
 import { ListContextMethods } from '../core/FrameworkInit.js';
 
 /**
@@ -38,12 +38,13 @@ export const ListSharedMethods = {
     _resolveCompiledBinding(binding, item, scope) {
         const { componentState, componentInstance, itemIndex, listLength, listContext, propsData } = scope;
 
-        // 0. Whole-item reference: data-bind="$this" / "$item" renders the item value
-        //    itself: the scalar in a primitive list, or the object. Resolve before any
-        //    path/`in`-based lookup, which would treat "$this" as a missing key and throw
-        //    on a primitive item (`'$this' in 'red'`).
-        if (binding.path === '$this' || binding.path === '$item') {
-            return item;
+        // 0. Whole-item reference: data-bind="$item" ($this once compiled, see
+        //    nameRow) renders the item value itself: the scalar in a primitive list,
+        //    or the object. Resolve before any path/`in`-based lookup, which would
+        //    treat "$this" as a missing key and throw on a primitive item
+        //    (`'$this' in 'red'`).
+        if (binding.path === '$this') {
+            return rowValue(item, componentInstance);
         }
 
         // 1. Handle .length property
@@ -88,6 +89,7 @@ export const ListSharedMethods = {
                     args[v] = this._getExternalFn(componentInstance);
                 } else {
                     switch (varName) {
+                        case '$this': args[v] = rowValue(item, componentInstance); break;
                         case '_index': args[v] = itemIndex; break;
                         case '_length': args[v] = listLength; break;
                         case '_first': args[v] = itemIndex === 0; break;
@@ -273,10 +275,6 @@ export const ListSharedMethods = {
             if (path && !this._conditionVerdict(path, instance, cur)) return true;
         }
         return false;
-    },
-    _getComponentId(element) {
-        const componentElement = this._getComponentElement(element);
-        return componentElement ? componentElement.dataset.componentId : null;
     },
     /**
      * Find the nearest ancestor element that is a list item (has _listIndex property).

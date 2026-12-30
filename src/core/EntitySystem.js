@@ -220,10 +220,6 @@ export const EntitySystemMethods = {
      */
     _externalSetTargetValue(targetEntity, path, value) {
         targetEntity.stateManager.setValue(path, value);
-        if (this._componentsToUpdate) {
-            this._componentsToUpdate.add(targetEntity.id);
-        }
-        this._scheduleRender();
         return value;
     },
     /**
@@ -307,12 +303,6 @@ export const EntitySystemMethods = {
         const instance = this.componentInstances.get(entityId);
         if (instance) instance._hasNotifyTargets = true;
         if (__FEATURE_LISTS__) this._markDispatchBusy(instance);
-        // Track whether this entity has any DOM component dependents.
-        // Stores without DOM dependents can skip onStateChange in SET traps.
-        const depInstance = this.componentInstances.get(componentId);
-        if (instance?.stateManager && depInstance && !depInstance.isVirtual) {
-            instance.stateManager._hasDOMDependents = true;
-        }
     },
     /**
      * Get all component IDs that depend on a given entity
@@ -575,10 +565,13 @@ export const EntitySystemMethods = {
             if (!changed) return;
         }
 
+        // A changed prop is an update whether or not the child's markup shows
+        // it, as a write to its own state is: a chart draws in onUpdate.
+        this._paintStart(childInstance.id, true);
+
         // Props changed - invalidate props-dependent computeds so they
         // recalculate (props access is untracked). Core props reactivity,
         // not list-specific — ships in every tier incl. nano.
-        const hooksRan = this._runOutsideUpdateHooks(childInstance);
         this._updatePropsBindingsForComponent(childInstance);
 
         // If the child lacks an effect (e.g., batch didn't flush), create one now.
@@ -592,6 +585,10 @@ export const EntitySystemMethods = {
         if (childEffect && !childEffect.disposed) {
             childEffect.dirty = true;
             childInstance.stateManager._runEffect(childEffect);
+        }
+        // So do its slots: data-with="props.user"
+        if (childInstance._slotContexts) {
+            for (const slot of childInstance._slotContexts.values()) childInstance.stateManager._runEffect(slot.draw._effect);
         }
 
         // A list over a prop reads the plain props object, which no effect
@@ -609,7 +606,7 @@ export const EntitySystemMethods = {
                 // A mounted list re-reads its source through its own node;
                 // one not yet mounted takes the ordinary list path.
                 if (listEl._mapArrayInitialized && listEl._refreshMapArray) listEl._refreshMapArray();
-                else this._processList({ element: listEl, path: listPath, componentId: childInstance.id }, childInstance, true);
+                else this._processList({ element: listEl, path: listPath, componentId: childInstance.id }, childInstance);
             }
         }
 
@@ -622,7 +619,6 @@ export const EntitySystemMethods = {
                 if (__DEV__) console.error(`[WF] Error in onPropsChange for ${childInstance.name}:`, error);
             }
         }
-        return hooksRan;
     },
 
     /**
@@ -712,20 +708,12 @@ export const EntitySystemMethods = {
             return;
         }
 
-        // === SHARED: Add to update queue ===
-        this._componentsToUpdate.add(entityId);
-
         // === SHARED: Notify all dependent entities ===
         // This ensures stores/plugins notify their dependent components
         const dependents = this._getEntityDependents(entityId);
-        // The dependents whose update hooks this write has run.
-        let hooked = null;
         dependents.forEach(componentId => {
             const dependentInstance = this.componentInstances.get(componentId);
-            if (!dependentInstance || !dependentInstance.stateManager) {
-                this._componentsToUpdate.add(componentId);
-                return;
-            }
+            if (!dependentInstance || !dependentInstance.stateManager) return;
 
             // Virtual store fast exit: the lean eval path re-evaluates lazily,
             // so a dependent virtual store needs no eager work here.
@@ -735,15 +723,20 @@ export const EntitySystemMethods = {
                 return;
             }
 
-            this._componentsToUpdate.add(componentId);
-
             // Update props first if this component receives props from the
             // changed entity ($store.path props). A component takes the full
             // follow-up, as a child does on a parent change: a new value
             // repaints its bindings, computeds and props lists.
-            let hooksRan = false;
             if (dependentInstance.isVirtual) this._updateComponentProps(dependentInstance);
-            else hooksRan = this._refreshChildProps(dependentInstance, { parentPath: path, newValue, oldValue, viaEntity: entityId });
+            else {
+                this._refreshChildProps(dependentInstance, { parentPath: path, newValue, oldValue, viaEntity: entityId });
+                // A push to the array a prop names is an update too, though
+                // the prop is the same array.
+                const written = `$${(instance.name || '').replace('store-', '')}.${path}.`;
+                for (const prop in dependentInstance._propPaths) {
+                    if (written.startsWith(dependentInstance._propPaths[prop].path + '.')) this._paintStart(componentId, true);
+                }
+            }
 
             // A store change can move this dependent's COMPUTEDS, and its
             // children may receive those computeds as props (the passthrough
@@ -766,13 +759,6 @@ export const EntitySystemMethods = {
             // back to blanket invalidation (see _entityPathAffectsDependent).
             const pathRelevant = this._entityPathAffectsDependent(dependentInstance, entityId, path);
 
-            // The dependent's bindings follow this write in the coming
-            // flush, so its DOM still shows the old value here: the point
-            // its beforeUpdate is for.
-            if (hooksRan || (pathRelevant && this._runOutsideUpdateHooks(dependentInstance))) {
-                (hooked || (hooked = new Set())).add(componentId);
-            }
-
             // ReactiveGraph wakes exactly the affected computeds via the graph
             // edges a computed's store reads form, so no eager dependent sweep
             // is needed on a store change.
@@ -785,70 +771,15 @@ export const EntitySystemMethods = {
             // Re-evaluate this dependent's portals on a relevant store change.
             // A portal's data-show / data-render can read a computed that reads
             // the changed store (e.g. a modal gated by
-            // `isEditing = stores.x.editingCard !== null`). The own-state render
-            // path (_scheduleComponentRender) re-evaluates portals, but a
-            // store-driven (subscribe) change reaches a dependent only through
-            // this loop, so without this the portal never re-evaluates on a pure
-            // store change and a modal won't hide when its condition flips to
-            // false (it had no own-state write to trigger a render). Gated on
-            // _hasPortals so portal-free components pay nothing.
+            // `isEditing = stores.x.editingCard !== null`). A write to the
+            // component's own state re-evaluates them in _afterComponentWrite;
+            // a store's change reaches a dependent only through this loop.
+            // Gated on _hasPortals so portal-free components pay nothing.
             if (__FEATURE_PORTALS__ && pathRelevant && this._updatePortalVisibility
                 && dependentInstance._hasPortals && dependentInstance.element) {
                 this._updatePortalVisibility(dependentInstance);
             }
-
-            // Refresh item-level computed bindings in lists
-            // Per-item effects handle this for effect-backed components.
-            // Gated on _hasItemComputeds (set beside the computed registry in
-            // _setupComputedProperties): this walk visits every row and issues
-            // ~5-6 querySelectorAll per row, but every mutation it can make is
-            // already conditioned on the same parameterized-computed test, so a
-            // component without one repaints nothing and pays O(rows) DOM
-            // queries per store write. Same shape as the _hasPortals gate above.
-            if (__FEATURE_LISTS__ && dependentInstance.element && this._refreshListItemComputedBindings
-                && !dependentInstance._renderEffect
-                && dependentInstance.stateManager?._hasItemComputeds) {
-                const listElements = dependentInstance.element.querySelectorAll(this._attrSelector('list'));
-                listElements.forEach(listEl => {
-                    if (listEl._listContext) {
-                        const listContext = listEl._listContext;
-                        const items = listContext.data || [];
-                        const listItems = listEl.querySelectorAll(':scope > *:not(template)');
-                        listItems.forEach((itemEl, idx) => {
-                            if (idx < items.length) {
-                                const item = items[idx];
-                                this._refreshListItemComputedBindings(itemEl, item, idx, listContext, dependentInstance);
-                            }
-                        });
-                    }
-                });
-            }
         });
-
-        // Components that read this entity through another one: a store
-        // whose computed reads it, and whatever reads that store in turn.
-        // The sweep above does nothing for them, and the graph brings their
-        // bindings up to date in the coming flush, so their update hooks
-        // run here, each component once for this write. Every reader found
-        // this way is told, whether or not the value it shows moved, as a
-        // direct reader is. Skipped when no component defines a hook.
-        if (this._updateHookDefs !== 0 && dependents.size !== 0) {
-            const seen = new Set(dependents);
-            seen.add(entityId);
-            const pending = Array.from(dependents);
-            while (pending.length !== 0) {
-                const beyond = this._entityDependents.get(pending.pop());
-                if (beyond) beyond.forEach((readerId) => {
-                    if (seen.has(readerId)) return;
-                    seen.add(readerId);
-                    pending.push(readerId);
-                    const reader = this.componentInstances.get(readerId);
-                    if (reader && this._runOutsideUpdateHooks(reader)) {
-                        (hooked || (hooked = new Set())).add(readerId);
-                    }
-                });
-            }
-        }
 
         // === STORE-ONLY: Notify path subscribers (subscribe: {} feature) ===
         // Call onStoreUpdate() on components that declared subscribe: { storeName: ['path'] }
@@ -911,74 +842,12 @@ export const EntitySystemMethods = {
         const externalDependents = this._externalDependencies && this._externalDependencies.get(entityId);
         if (externalDependents) {
             externalDependents.forEach(componentId => {
-                // Skip if already in update queue from entity dependents
-                if (!this._componentsToUpdate.has(componentId)) {
-                    this._componentsToUpdate.add(componentId);
-                }
-
-                // Force re-render of the component's lists that use external()
                 const dependentInstance = this.componentInstances.get(componentId);
                 if (dependentInstance && dependentInstance.element) {
-                    // A reader whose update hooks the sweep above ran has
-                    // had them; one that reads itself has them from its own
-                    // write.
-                    if (componentId !== entityId && !(hooked && hooked.has(componentId))) {
-                        this._runOutsideUpdateHooks(dependentInstance);
-                    }
-                    // Effect-backed components: effects re-run automatically when external() deps change.
-                    // Without lists the walk below finds nothing to refresh.
-                    if (__FEATURE_LISTS__ && !dependentInstance._renderEffect) {
-                        // Find all list contexts in this component
-                        const listElements = dependentInstance.element.querySelectorAll(this._attrSelector('list'));
-                        listElements.forEach(listEl => {
-                            const listPath = this._getAttr(listEl, 'list');
-
-                            // Check if this list uses external() or $store.path syntax
-                            const usesExternalStore = listPath && (
-                                listPath.includes('external(') ||
-                                listPath.includes('$')
-                            );
-
-                            if (__FEATURE_LISTS__ && usesExternalStore && this._processList) {
-                                // CRITICAL FIX: For external store lists, trigger FULL re-render
-                                // not just binding refresh. This handles add/remove operations.
-                                this._processList(
-                                    {
-                                        element: listEl,
-                                        path: listPath,
-                                        componentId: dependentInstance.id
-                                    },
-                                    dependentInstance,
-                                    true // forceUpdate to ensure re-render
-                                );
-                            } else if (listEl._listContext) {
-                                // For non-external lists, just refresh bindings on existing items
-                                const listContext = listEl._listContext;
-                                const items = listContext.data || [];
-
-                                const listItems = listEl.querySelectorAll(':scope > *:not(template)');
-                                listItems.forEach((itemEl, idx) => {
-                                    if (idx < items.length) {
-                                        const item = items[idx];
-                                        this._refreshListItemExternalBindings(itemEl, item, idx, listContext);
-                                    }
-                                });
-                            }
-                        });
-
-                        // Also refresh STANDALONE elements (not in lists) with external() bindings.
-                        // Cluster-defined (shares list-item binding executors); on the effect
-                        // path external() refresh rides the render effect, so this legacy
-                        // !_renderEffect helper is inert in nano.
-                        if (__FEATURE_LISTS__) {
-                            this._refreshStandaloneExternalBindings(dependentInstance);
-                        }
-                    } else if (__FEATURE_SSR__) {
-                        // Effect-backed component: effects cover mapArray-managed
-                        // lists; a server list over this source that mapArray
-                        // does not own yet has no other update channel.
-                        this._ssrFollowShared(dependentInstance);
-                    }
+                    // Effects bring the component's bindings and lists up to
+                    // date. A server list over this source that mapArray does
+                    // not own yet has no other update channel.
+                    if (__FEATURE_SSR__) this._ssrFollowShared(dependentInstance);
                 }
             });
         }
@@ -995,24 +864,24 @@ export const EntitySystemMethods = {
                 });
             }
 
-            // Trigger beforeUpdate lifecycle hook
-            instance._lastChangeInfo = changeInfo;
-            if (this._triggerHook) this._triggerHook('component:beforeUpdate', instance, changeInfo);
-            // A row write may have run the hook already (_beforeRowWrite).
-            if (__FEATURE_LISTS__) this._beforeUpdateOnce(instance);
-            else this._callBeforeUpdateHook(instance);
-
-            // Handle DOM updates (bindings, contexts, path tracking)
-            this._handleComponentDOMUpdates(instance, path, newValue, oldValue);
+            // Each write to the component's own state, as it lands.
+            if (this._triggerHook) this._triggerHook('component:onStateChange', instance, changeInfo);
+            // The frame's writes, for the 'component:*' update pair.
+            if (this._hasUpdateListeners()) (instance._wfFrameChanges || (instance._wfFrameChanges = [])).push(changeInfo);
+            // A write to the component's own state counts as an update
+            // whether or not the page shows it: onUpdate is documented as
+            // running after each state change. Once per frame (_paintStart).
+            // One made in init() counts when init() has run (_markReady).
+            if (!instance._initReady) instance._wfWroteInInit = true;
+            this._paintStart(entityId, true);
 
             // Set current updating instance for context in rendering
             this._currentUpdatingInstance = instance;
 
             try {
-                // Handle list state changes: skip when component has no lists
-                const listAffected = instance._listContexts?.size > 0
-                    ? this._handleComponentListStateChange(instance, path, newValue, oldValue)
-                    : false;
+                if (__FEATURE_LISTS__ && instance._listContexts?.size > 0) {
+                    this._handleListStateChange(entityId, path, newValue, oldValue);
+                }
 
                 // Execute watchers
                 this._executeWatchers(instance, path, newValue, oldValue);
@@ -1022,55 +891,12 @@ export const EntitySystemMethods = {
                     this._updateContextsForStateChange(entityId, path);
                 }
 
-                // Schedule rendering (handles sync vs async, batch mode, etc.)
-                this._scheduleComponentRender(instance, newValue, listAffected);
+                this._afterComponentWrite(instance);
             } finally {
                 // Clear current updating instance
                 this._currentUpdatingInstance = null;
             }
-        } else {
-            // === STORE/PLUGIN: Simple render scheduling ===
-            // Schedule render ONLY if DOM-attached components need updating.
-            // Headless stores (no subscribing components with DOM elements) skip this entirely.
-            // This avoids ~200K RAF scheduling calls in cross-store computed benchmarks.
-            let hasDOMUpdates = false;
-            for (const compId of this._componentsToUpdate) {
-                const comp = this.componentInstances.get(compId);
-                if (comp && comp.element) {
-                    hasDOMUpdates = true;
-                    break;
-                }
-            }
-            if (hasDOMUpdates) {
-                this._scheduleRender();
-            }
         }
-    },
-    /**
-     * Handle DOM updates for a component when state changes.
-     * Updates binding contexts, tracks changed paths, and queues contexts for render.
-     * @param {Object} instance - Component instance
-     * @param {string} path - The state path that changed
-     * @param {*} newValue - New value
-     * @param {*} oldValue - Previous value
-     * @private
-     */
-    _handleComponentDOMUpdates(instance, path, newValue, oldValue) {
-        const instanceId = instance.id;
-
-        // Track HTML binding components that need updates
-        const componentHasHTMLBindings = (this.domElements.htmlBindings || []).some(binding =>
-            binding.componentId === instanceId
-        );
-
-        if (componentHasHTMLBindings) {
-            this._ensureSet('_batchChangedComponents');
-            this._batchChangedComponents.add(instanceId);
-        }
-
-        // Binding contexts need no update here: the render effect and the
-        // per-item effects handle every binding. (The array-operation checks
-        // that stood here only decided between returning and reaching the end.)
     },
     /**
      * Bind methods from a definition to a context object.
@@ -1296,6 +1122,11 @@ export const EntitySystemMethods = {
                     return;
                 }
 
+                // A path the component named in subscribe: {} counts as an
+                // update, as its own state does, whether or not the page
+                // shows it. Once per frame (_paintStart).
+                this._paintStart(componentInstance.id, true);
+
                 // Call onStoreUpdate if the component has it defined
                 if (typeof componentInstance.definition?.onStoreUpdate === 'function') {
                     try {
@@ -1417,39 +1248,27 @@ export const EntitySystemMethods = {
      */
     _executeWatchers(instance, path, newValue, oldValue)
     {
+        const handlers = instance._watcherHandlers;
+        if (!handlers) return;
 
-        if (!instance._watcherHandlers)
-        {
-            return;
-        }
-
-        // Check for exact path match
-        if (instance._watcherHandlers.has(path))
-        {
-
-            try
-            {
-                instance._watcherHandlers.get(path)(newValue, oldValue, path);
-            } catch (error)
-            {
-                this._handleError(`Error in watcher for ${path}`, error, instance);
+        // `above`: the watcher is on an object the change is inside of.
+        const fire = (at, next, previous, changedPath, label = `watcher for ${at}`, above = false) => {
+            const handler = handlers.get(at);
+            if (!handler) return;
+            try {
+                if (above) next = previous = instance.stateManager.getValue(at);
+                handler(next, previous, changedPath);
+            } catch (error) {
+                this._handleError(`Error in ${label}`, error, instance);
             }
-        }
+        };
+
+        fire(path, newValue, oldValue, path);
 
         // Computed changes notify as "computed:name"; also check watchers registered under bare name
-        if (path.startsWith('computed:'))
-        {
+        if (path.startsWith('computed:')) {
             const barePath = path.slice(9);
-            if (instance._watcherHandlers.has(barePath))
-            {
-                try
-                {
-                    instance._watcherHandlers.get(barePath)(newValue, oldValue, barePath);
-                } catch (error)
-                {
-                    this._handleError(`Error in watcher for ${barePath}`, error, instance);
-                }
-            }
+            fire(barePath, newValue, oldValue, barePath);
         }
 
         // Notify parent path watchers
@@ -1457,23 +1276,9 @@ export const EntitySystemMethods = {
         // NOTE: Parent watchers receive (currentValue, currentValue, changedPath) because the
         // parent object is the same mutable reference; no deep copy of the previous state exists.
         // Use the third argument (changedPath) to identify what changed.
-        const pathParts = path.split('.');
-        while (pathParts.length > 1)
-        {
-            pathParts.pop();
-            const parentPath = pathParts.join('.');
-
-            if (instance._watcherHandlers.has(parentPath))
-            {
-                try
-                {
-                    const parentValue = instance.stateManager.getValue(parentPath);
-                    instance._watcherHandlers.get(parentPath)(parentValue, parentValue, path);
-                } catch (error)
-                {
-                    this._handleError(`Error in parent path watcher for ${parentPath}`, error, instance);
-                }
-            }
+        for (let at = path.lastIndexOf('.'); at !== -1; at = at === 0 ? -1 : path.lastIndexOf('.', at - 1)) {
+            const parentPath = path.slice(0, at);
+            fire(parentPath, null, null, path, `parent path watcher for ${parentPath}`, true);
         }
 
         // A write inside an array entry ('tasks.0.completed') reaches the
@@ -1481,31 +1286,12 @@ export const EntitySystemMethods = {
         // above the write does, once each.
 
         // Check for wildcard watchers
-        if (instance._watcherHandlers.has('*'))
-        {
-            try
-            {
-                instance._watcherHandlers.get('*')(newValue, oldValue, path);
-            } catch (error)
-            {
-                this._handleError(`Error in wildcard watcher`, error, instance);
-            }
-        }
+        fire('*', newValue, oldValue, path, 'wildcard watcher');
 
         // Watchers below a replaced object: obj = {...} with a watcher on obj.a
-        const below = changedBelow(instance._watcherHandlers.keys(), path, newValue, oldValue);
-        if (below)
-        {
-            for (const [childPath, childNew, childOld] of below)
-            {
-                try
-                {
-                    instance._watcherHandlers.get(childPath)(childNew, childOld, childPath);
-                } catch (error)
-                {
-                    this._handleError(`Error in watcher for ${childPath}`, error, instance);
-                }
-            }
+        const below = changedBelow(handlers.keys(), path, newValue, oldValue);
+        if (below) {
+            for (const [childPath, childNew, childOld] of below) fire(childPath, childNew, childOld, childPath);
         }
     },
     /**
@@ -1520,7 +1306,6 @@ export const EntitySystemMethods = {
         // populate as a side effect of every batch-mode write. No
         // upfront state snapshot is needed.
         this._batchMode = true;
-        this._suppressRender = true;
 
         // Mark the scheduler boundary so a later cancelBatch() drops only the
         // effects this batch schedules, not unrelated work already queued before
@@ -1571,61 +1356,18 @@ export const EntitySystemMethods = {
      * @returns {WildflowerJS} - For method chaining
      * @public
      */
-
-
     applyBatch()
     {
         // Turn off batch mode
         this._batchMode = false;
-        this._suppressRender = false;
 
         // Close the scheduler discard scope opened in startBatch (apply keeps the
         // scheduled renders; only cancelBatch discards them).
         endBatchScope();
 
-        this._batchChangedComponents = this._batchChangedComponents || new Set();
-        this._batchChangedPaths = this._batchChangedPaths || new Set();
-
-        this._applyBatchToLists();
-
-        if (this._batchChangedComponents.size > 0)
-        {
-            this._scheduleRender();
-        }
+        if (__FEATURE_SSR__) this._applyBatchToServerLists();
 
         return this;
-    },
-
-
-    _applyBatchToLists()
-    {
-        if (!__FEATURE_LISTS__) return;
-        if (!this._batchChangedComponents || !this._batchChangedPaths) return;
-
-        // Find affected list components
-        const listsToUpdate = this.domElements.lists.filter(list =>
-            list && this._batchChangedComponents.has(list.componentId)
-        );
-
-        if (listsToUpdate.length === 0)
-        {
-            return;
-        }
-
-        // Group by component
-        const listsByComponent = this._groupListsByComponent(listsToUpdate);
-
-        // Process each component
-        for (const [componentId, componentLists] of listsByComponent)
-        {
-            const instance = this.componentInstances.get(componentId);
-            if (!instance) continue;
-
-            const listsCount = componentLists.length;
-            for (let i = 0; i < listsCount; i++) {
-                this._processList(componentLists[i], instance, /* forceUpdate */ true);
-            }
-        }
     },
     /**
      * Cancel a batch without applying changes
@@ -1636,16 +1378,14 @@ export const EntitySystemMethods = {
     {
         // Turn off batch mode
         this._batchMode = false;
-        this._suppressRender = false;
 
         // Note: cancelBatch does NOT roll back the writes themselves;
         // mutations made during the batch persist in instance.state.
         // It only skips the post-batch render scheduling.
 
-        // The framework's _suppressRender flag doesn't reach ReactiveGraph's
-        // scheduler, which already marked + queued this batch's render effects
-        // eagerly on write. Drop them so cancel actually skips the render (state
-        // still persists). The queue is global and discardScheduled is scoped to
+        // The graph's scheduler queued this batch's effects as the writes were
+        // made. Drop them so cancel actually skips the render (state still
+        // persists). The queue is global and discardScheduled is scoped to
         // the boundary set at startBatch, so this must run EXACTLY ONCE: a
         // per-instance call would reset the boundary on the first pass and then
         // globally clear (dropping unrelated pre-batch renders) on the next.

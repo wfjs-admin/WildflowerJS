@@ -476,12 +476,6 @@ export const PropsSystemMethods = {
             const m = PROP_STORE_SHORTHAND_RE.exec(valuePath);
             if (m)
             {
-                // Keep the child in the late-binding re-evaluation set, same as
-                // the in-scope branches below.
-                if (this._contextSystemInitialized)
-                {
-                    this._addDeferredDependency(childInstanceId, parentInstance.id, valuePath, 'props');
-                }
                 const target = this._externalFindTarget ? this._externalFindTarget(m[1]) : null;
                 if (target)
                 {
@@ -510,8 +504,7 @@ export const PropsSystemMethods = {
                 }
                 // Target doesn't exist yet (or is a plugin): the parent's
                 // external() covers plugin lookup and pending-entity
-                // registration; the deferred 'props' dependency above re-inits
-                // this child once the target appears.
+                // registration.
                 const parentCtx = parentInstance.context;
                 if (parentCtx && typeof parentCtx.external === 'function')
                 {
@@ -567,15 +560,6 @@ export const PropsSystemMethods = {
                         resolvedValue = parentInstance.definition[valuePath].bind(parentContext || parentInstance);
                     }
                 }
-            }
-
-            // Late-binding re-evaluation: if the contexts don't exist yet, defer so
-            // _processDeferredDependencies forces this child to re-evaluate once they
-            // resolve. (Ongoing props reactivity rides ReactiveGraph's _runEffect prop-nudge;
-            // the CM dependents graph was removed.)
-            if (this._contextSystemInitialized)
-            {
-                this._addDeferredDependency(childInstanceId, parentInstance.id, valuePath, 'props');
             }
 
             // If not resolved from state/computed/methods, and the value

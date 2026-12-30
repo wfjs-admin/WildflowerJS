@@ -399,13 +399,6 @@ describe('Binding Context', () => {
     // Reattach the same element
     container.appendChild(targetElement)
 
-    // Force a render cycle
-    if (!wildflower._componentsToUpdate) {
-      wildflower._componentsToUpdate = new Set()
-    }
-    wildflower._componentsToUpdate.add(componentId)
-    wildflower._scheduleRender()
-
     // Allow render to complete
     await waitForUpdate(20)
 

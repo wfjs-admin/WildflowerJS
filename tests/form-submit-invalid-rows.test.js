@@ -49,6 +49,21 @@ describe('failed form validation in a list row', () => {
         })
     }
 
+    it('L07 a failed submit in a row moves focus to that row\'s field, also when the handler writes to the row', async () => {
+        const c = 'fsl' + (++n)
+        wildflower.component(c, {
+            state: { rows: rows() },
+            save() {},
+            failed(e, el, d) { this.rows[d.index].note = 'fix this' }
+        })
+        host.innerHTML = `<div data-component="${c}"><div class="L" data-list="rows"><template><div><b class="note" data-bind="note"></b>${FORM}</div></template></div></div>`
+        wildflower.scan()
+        await settle(150)
+        await submit(host.querySelectorAll('.f')[7])
+        expect(document.activeElement).toBe(host.querySelectorAll('.in')[7])
+        expect(host.querySelectorAll('.note')[7].textContent).toBe('fix this')
+    })
+
     it('L02 a child component in a row: its own handler, once', async () => {
         const calls = []
         const kid = 'fslkid' + (++n)

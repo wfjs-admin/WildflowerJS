@@ -139,6 +139,19 @@ export function rowFields(item) {
 }
 
 /**
+ * What $item is in a row's expression: the value, or the object as the
+ * component reads it (`$item === picked` compares two reads of one object).
+ * A row can hold a proxy made before the component first read the object, so
+ * the component's own is looked up from the raw one. The row of an empty
+ * entry has null.
+ */
+export function rowValue(item, instance) {
+    if (item === NO_ITEM) return null;
+    const sm = instance && instance.stateManager;
+    return sm && sm.reactive ? sm.reactive(sm.toRaw(item)) : item;
+}
+
+/**
  * What a list files a row under: its item (raw), so a write to the item finds
  * the row. Several rows can show one plain value or be empty, and nothing
  * writes to those, so such a row is filed under its element.
@@ -150,8 +163,9 @@ export function rowId(raw, rowEl) {
 // The framework's own in-place text writes to nodes in the page since the
 // document observer last ran. Each makes a characterData record, as another
 // library's morph does; the observer takes a batch with no more such records
-// than this count for the framework's own.
-export const ownTextWrites = { n: 0 };
+// than this count for the framework's own. Counted only once the observer
+// watches text (_watchText).
+export const ownTextWrites = { n: 0, counted: false };
 
 export function __wf_txt(el, s) {
     // Fast path: a single text-node child (the common bound-element shape after
@@ -164,7 +178,7 @@ export function __wf_txt(el, s) {
     if (fc !== null && fc.nodeType === 3 && fc.nextSibling === null) {
         if (fc.data !== s) {
             fc.data = s;
-            if (fc.isConnected) ownTextWrites.n++;
+            if (__FEATURE_SSR__ && ownTextWrites.counted && fc.isConnected) ownTextWrites.n++;
         }
     } else if (el.textContent !== s) {
         el.textContent = s;
@@ -464,6 +478,7 @@ const WF_ERRORS_DEV_ONLY = {
     // Shares WF-501 with BINDING_EVAL_ERROR (docs entry covers both shapes);
     // distinct here so the dev-mode message matches the specific case.
     MODEL_STORE_SHORTHAND: { code: 'WF-501', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: '$store.path cannot be used in data-model (store paths are read-only)' }) },
+    MODEL_ROW_VALUE: { code: 'WF-501', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'data-model cannot write to $item itself, only to a field of it' }) },
     CLASS_BINDING_ERROR: { code: 'WF-502', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error evaluating class binding' }) },
     HTML_BINDING_ERROR: { code: 'WF-503', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Failed to create HTML binding context' }) },
     CONDITIONAL_UPDATE_ERROR: { code: 'WF-504', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'Error updating conditional context' }) },
@@ -481,7 +496,6 @@ const WF_ERRORS_DEV_ONLY = {
     MODIFIER_FALSY_VALUE: { code: 'WF-514', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A presence-only modifier carries a falsy-looking value; presence alone turns it on' }) },
     LATE_INIT_CHUNKED: { code: 'WF-515', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A component registered after the page-load scan matched more elements than fit its synchronous budget; the rest are initializing in chunks' }) },
     ROW_BINDING_METHOD: { code: 'WF-516', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A list-row binding names a component method; bindings read state and computeds, so it renders nothing' }) },
-    ROW_ROOT_RENDER: { code: 'WF-517', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'data-render on a list row\'s root element is not currently supported: a list tracks each row by that element, and data-render removes it' }) },
     COMPONENT_IS_CONTAINER: { code: 'WF-518', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A component element cannot also be a list or pool container' }) },
     ROW_LIST_PATH: { code: 'WF-519', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A dotted data-list path inside a list row reads the component when the component declares its first segment, and the row item otherwise' }) },
     ROOT_BLOCK_CONFLICT: { code: 'WF-520', ...((typeof __DEV__ !== 'undefined' && __DEV__) && { message: 'A component\'s tag and its root: block set the same attribute, style property or directive; the tag\'s value is used' }) },

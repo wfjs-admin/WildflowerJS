@@ -8,7 +8,7 @@
 
 import { createStateManager } from '../state/createStateManager.js';
 import { createContextProxy, patchSelfReferences, warnCollisions } from '../state/ContextProxy.js';
-import { validateEntityDefinition, warnDefinitionCollisions, wfError, WF_ERRORS, pathResolver } from '../core/wfUtils.js';
+import { validateEntityDefinition, warnDefinitionCollisions, wfError, WF_ERRORS, pathResolver, objectUtils } from '../core/wfUtils.js';
 
 // Non-function definition keys the plugin factory actually consumes
 // (validateEntityDefinition allowlist — note plugins DO have a 'methods'
@@ -19,6 +19,12 @@ const PLUGIN_CONTRACT_KEYS = ['name', 'version', 'install', 'uses', 'methods', '
 // Used to detect a plugin whose functions were declared bare (same shape as
 // components/stores) rather than nested under `methods:`.
 const PLUGIN_NON_METHOD_KEYS = new Set(['name', 'version', 'install', 'setup', 'uses', 'state', 'computed', 'watch', 'tick']);
+
+// A plugin's definition as the entity method binder takes it: without the
+// plugin's own keys, and with its `methods:` block merged in.
+function methodSource({ name, version, install, setup, uses, methods, ...rest }) {
+    return { ...rest, ...methods };
+}
 
 // Cancel a plugin instance's 'store:' watch subscriptions. A replaced or
 // failed instance is never destroyed, so without this its handlers would
@@ -390,19 +396,7 @@ export const PluginSystemMethods = {
         if (__DEV__) warnDefinitionCollisions('Plugin', name, metadata);
 
         // Bind methods using the unified entity method binder
-        // Filter out plugin metadata keys that shouldn't become methods
-        const pluginMetadataKeys = new Set(['name', 'version', 'install', 'setup', 'uses', 'methods']);
-        const filteredDef = {};
-        for (const [key, value] of Object.entries(metadata)) {
-            if (!pluginMetadataKeys.has(key)) {
-                filteredDef[key] = value;
-            }
-        }
-        // Also merge in methods block
-        if (metadata.methods) {
-            Object.assign(filteredDef, metadata.methods);
-        }
-        this._bindEntityMethods(filteredDef, context);
+        this._bindEntityMethods(methodSource(metadata), context);
 
         // Add computed properties; bind to context proxy so this.X shorthand works
         if (metadata.computed) {
@@ -497,8 +491,8 @@ export const PluginSystemMethods = {
         this._pluginStates.set(name, context);
         this._createPluginAccessor(name);
 
-        // Set up: a subscription to a computed now takes its baseline when
-        // it is made (see EntityHandle._wireComputedNotifiers).
+        // Set up: from here on, a subscription to a computed takes its
+        // baseline when it is made (see EntityHandle._wireComputedNotifiers).
         stateManager._wireComputedNotifiers();
     },
     /**
@@ -508,19 +502,7 @@ export const PluginSystemMethods = {
     _setupLightweightPluginState(name, metadata)
     {
         const pluginContext = {};
-
-        // Filter out plugin metadata keys, then use unified entity method binder
-        const pluginMetadataKeys = new Set(['name', 'version', 'install', 'setup', 'uses', 'methods']);
-        const filteredDef = {};
-        for (const [key, value] of Object.entries(metadata)) {
-            if (!pluginMetadataKeys.has(key)) {
-                filteredDef[key] = value;
-            }
-        }
-        if (metadata.methods) {
-            Object.assign(filteredDef, metadata.methods);
-        }
-        this._bindEntityMethods(filteredDef, pluginContext);
+        this._bindEntityMethods(methodSource(metadata), pluginContext);
 
         // Store in the plugin states map
         this._pluginStates.set(name, pluginContext);

@@ -3,7 +3,9 @@
  * libraries set a kept text node's value in place): the rows of a
  * server-rendered query list take the server's new values as a new server
  * render, then a catch-up read; anything else the component shows goes back to
- * its state. The framework's own text updates are not taken for a morph.
+ * its state. The framework's own text updates are not taken for a morph. Text is
+ * watched on a page with a server-rendered component or a data query, so each
+ * test's page has one.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest'
 import { loadFramework, resetFramework, hasFeature } from './helpers/load-framework.js'
@@ -37,9 +39,10 @@ function syncElement(from, to) {
     for (let i = fk.length - 1; i >= tk.length; i--) fk[i].remove()
 }
 
-describe('a morph that changes only text in a mounted component', () => {
+describe.skipIf(!hasFeature('ssr'))('a morph that changes only text in a mounted component', () => {
     let wildflower
     let container
+    let otherHost
     let realFetch
     let pending
     let sent
@@ -54,9 +57,17 @@ describe('a morph that changes only text in a mounted component', () => {
         container = document.createElement('div')
         container.style.cssText = 'position:absolute;left:-9999px'
         document.body.appendChild(container)
+        const server = uname('server')
+        wildflower.component(server, { state: {} })
+        const other = document.createElement('div')
+        other.innerHTML = `<div data-component="${server}" data-ssr="true"></div>`
+        container.before(other)
+        wildflower.scan(other)
+        otherHost = other
     })
     afterEach(() => {
         window.fetch = realFetch
+        otherHost.remove()
         if (container && container.parentNode) container.parentNode.removeChild(container)
     })
 

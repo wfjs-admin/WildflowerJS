@@ -32,9 +32,12 @@ export const HookSystemMethods = {
 
         this._hooks.get(hookName).push(handler);
 
-        // The update hooks fire from each component's change dispatch.
-        if (__FEATURE_LISTS__ && (hookName === 'component:beforeUpdate' || hookName === 'component:afterUpdate')
-            && this._markAllDispatchBusy) this._markAllDispatchBusy();
+        // component:onStateChange fires from each component's change dispatch,
+        // which a row's direct writer otherwise skips, and the update pair's
+        // `changes` are collected there.
+        const updates = hookName === 'component:beforeUpdate' || hookName === 'component:afterUpdate';
+        if (__FEATURE_LISTS__ && (updates || hookName === 'component:onStateChange') && this._markAllDispatchBusy) this._markAllDispatchBusy();
+        if (updates) this._watchPaints();
 
         // Return unsubscribe function
         return () => {
@@ -43,6 +46,7 @@ export const HookSystemMethods = {
                 const index = handlers.indexOf(handler);
                 if (index > -1) {
                     handlers.splice(index, 1);
+                    if (updates) this._watchPaints();
                 }
             }
         };

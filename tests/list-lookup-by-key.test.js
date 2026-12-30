@@ -26,7 +26,14 @@ const LOOKUPS = [
     ['marks[0]', (row) => { row.marks[0] = 'new' }],
     ['marks[pos]', (row) => { row.marks[0] = 'new' }],
     ['tags[0].name', (row) => { row.tags[0].name = 'new' }],
-    ['tags[pos].name', (row) => { row.tags[0].name = 'new' }]
+    ['tags[pos].name', (row) => { row.tags[0].name = 'new' }],
+    ['$item[field]', (row) => { row.label = 'new' }],
+    ['$this[field]', (row) => { row.label = 'new' }],
+    ['$item[part][col]', (row) => { row.cells.a = 'new' }],
+    ['$item.cells[col]', (row) => { row.cells.a = 'new' }],
+    [`$item['label']`, (row) => { row.label = 'new' }],
+    ['$item.marks[0]', (row) => { row.marks[0] = 'new' }],
+    ['$item.tags[pos].name', (row) => { row.tags[0].name = 'new' }]
 ]
 
 // [the binding, its markup for a lookup, whether it shows a value]
@@ -61,7 +68,7 @@ describe.skipIf(!hasFeature('lists'))('a row that looks a field up by key', () =
     })
 
     const item = (id) => ({
-        id, key: 'a',
+        id, key: 'a', label: 'old',
         cells: { a: 'old', b: 'b' + id, 'first name': 'old', q1: 'old', q2: 'q' + id, deep: { a: 'old', b: 'd' + id } },
         marks: ['old', 'm' + id],
         tags: [{ name: 'old' }, { name: 't' + id }]
@@ -74,7 +81,7 @@ describe.skipIf(!hasFeature('lists'))('a row that looks a field up by key', () =
         const name = `llk-${++seq}`
         let ctx
         wildflower.component(name, {
-            state: { col: 'a', col2: 'deep', cols: ['a'], n: 1, pos: 0, ...state },
+            state: { col: 'a', col2: 'deep', cols: ['a'], n: 1, pos: 0, field: 'label', part: 'cells', ...state },
             init() { ctx = this }
         })
         host.innerHTML = `<div data-component="${name}"><ul data-list="items" data-key="id"><template>${row}</template></ul></div>`
@@ -82,6 +89,34 @@ describe.skipIf(!hasFeature('lists'))('a row that looks a field up by key', () =
         await settle()
         return ctx
     }
+
+    it('follows the row\'s own cells in a list of arrays', async () => {
+        for (const cell of ['$item[0]', '$item[pos]']) {
+            const name = `llk-${++seq}`
+            let ctx
+            wildflower.component(name, { state: { pos: 0, lines: [['old', 'x'], ['old', 'y']] }, init() { ctx = this } })
+            host.innerHTML = `<div data-component="${name}"><ul data-list="lines"><template><li><b data-bind="${cell}"></b></li></template></ul></div>`
+            wildflower.scan(host)
+            await settle()
+            expect(texts(), cell).toEqual(['old', 'old'])
+            ctx.lines[1][0] = 'new'
+            await settle()
+            expect(texts(), cell).toEqual(['old', 'new'])
+        }
+    })
+
+    it('looks a plain value up in the component\'s map', async () => {
+        const name = `llk-${++seq}`
+        let ctx
+        wildflower.component(name, { state: { picked: { red: 'old' }, items: ['red', 'blue'] }, init() { ctx = this } })
+        host.innerHTML = `<div data-component="${name}"><ul data-list="items"><template><li><b data-bind="picked[$item]"></b></li></template></ul></div>`
+        wildflower.scan(host)
+        await settle()
+        expect(texts()).toEqual(['old', ''])
+        ctx.picked.blue = 'new'
+        await settle()
+        expect(texts()).toEqual(['old', 'new'])
+    })
 
     for (const csp of [false, true]) {
         for (const [kind, markup, shows] of BINDINGS) {

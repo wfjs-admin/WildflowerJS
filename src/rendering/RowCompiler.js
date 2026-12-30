@@ -19,7 +19,7 @@
  * so the compiled output is byte-identical to the generic path by construction.
  */
 
-import { __wf_str, __wf_txt } from '../core/wfUtils.js';
+import { __wf_str } from '../core/wfUtils.js';
 
 /**
  * Runtime mode override (test/validation hook). Unset = auto (compiled path used
@@ -57,10 +57,10 @@ function buildTextEmitters(md) {
         if (b.isExpression || b.isComputed) return null;
         const prop = b.path;
         if (!prop || typeof prop !== 'string') return null;
-        // Pure-data emitter (no per-binding closure): applyRowText/applyRowTextUpdate
-        // iterate this inline. The closure form added a `.apply()` call per binding
-        // per row, measurably heavier on create10k than the inline write the pool
-        // path and the old fast-path loop use.
+        // Pure-data emitter (no per-binding closure): applyRowText
+        // iterates this inline, as the pool path does. A closure per binding
+        // would add a `.apply()` call per binding per row, a cost that shows
+        // when many rows are created.
         // `path` is the target's compiled element path (child hops from the
         // row root) for the create-time write that runs without the row's
         // binding-element array (applyRowTextByPath).
@@ -125,67 +125,6 @@ export function applyRowTextByPath(spec, row, item) {
         }
         if (el) el.textContent = __wf_str(item[e.reads[0]]);
     }
-}
-
-/**
- * Apply one row's text for a changed prop (or every text binding when changedKey
- * is null/__ALL__, the full-row rebind). Uses the no-op-skip writer (update
- * semantics), unlike the create path's direct assign.
- */
-export function applyRowTextUpdate(spec, els, item, row, changedKey) {
-    const emitters = spec.emitters;
-    const all = changedKey == null || changedKey === '__ALL__';
-    for (let j = 0; j < emitters.length; j++) {
-        const e = emitters[j];
-        const prop = e.reads[0];
-        if (!all && prop !== changedKey) continue;
-        if (e.kind === 'rootText') {
-            __wf_txt(row, __wf_str(item[prop]));
-        } else {
-            const el = els[e.elementIndex];
-            if (el) __wf_txt(el, __wf_str(item[prop]));
-        }
-    }
-}
-
-/**
- * Text spec for MIXED templates (hybrid one-sink): emitters for only the
- * text-exclusive leaves (a _computeReactiveGraphPureText map of
- * field -> binding-element index), so applyRowTextUpdate / the dispatcher
- * can own those fields while every other binding kind stays on the per-row
- * effect. Root text never qualifies as pure (the classifier excludes it).
- */
-export function getPureTextSpec(pureTextMap) {
-    const emitters = [];
-    for (const [field, idx] of pureTextMap) {
-        emitters.push({ kind: 'text', elementIndex: idx, reads: [field] });
-    }
-    return emitters.length ? { emitters, rootProp: null } : null;
-}
-
-/**
- * Per-list dispatcher that replaces the per-row update effect for retire-eligible
- * templates. `rows` maps each raw item object to its row element; notifyNode
- * calls `sink(rawItem, changedKey)` for any leaf stamped via setListSink. Detached
- * rows (removed/replaced) are skipped via isConnected.
- */
-export function createListSinkDispatcher(spec, applyRow, stampProps, rowElements) {
-    const rows = new Map(); // rawItem -> rowEl
-    const dispatcher = { rows, spec, stampProps: stampProps || null };
-    // Default applier (pure-text templates): write only the changed text binding.
-    // Class-bearing templates pass an applyRow that also re-applies class via the
-    // existing _applyClassBindingsToRow under untrack. The renderer hands in its
-    // _rowElements accessor (the array is built on a row's first need); without
-    // one, read whichever array the row carries.
-    const apply = applyRow || ((rowEl, rawItem, key) => {
-        applyRowTextUpdate(spec, rowElements ? rowElements(rowEl) : (rowEl._cachedElementsArray || rowEl._bindingElements), rawItem, rowEl, key);
-    });
-    dispatcher.sink = (rawItem, key) => {
-        const rowEl = rows.get(rawItem);
-        if (!rowEl || !rowEl.isConnected) return;
-        apply(rowEl, rawItem, key);
-    };
-    return dispatcher;
 }
 
 /**

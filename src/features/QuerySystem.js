@@ -19,7 +19,7 @@
  *   hard/transient error split.
  */
 
-import { QUERY_ENGINE_WRITE, WF_ERRORS, wfError, mergeData, mergeNested, isPlainObject, wfLocalStorage, errorDocUrl, pathResolver } from '../core/wfUtils.js';
+import { QUERY_ENGINE_WRITE, WF_ERRORS, wfError, mergeData, isPlainObject, wfLocalStorage, errorDocUrl, pathResolver } from '../core/wfUtils.js';
 import { toRaw as rgToRaw, isObserved as rgIsObserved } from '../state/reactive-graph/core.js';
 
 const QUERY_STATE = () => ({
@@ -603,16 +603,33 @@ function landConfirm(controller, store, synced) {
     }
 }
 
-// Whether a declared fresh:N window, counted from `at` (ms), is open. Doubt
-// wins: a stale store is never inside it. The age must be a real elapsed
-// span: a device clock that moved backward makes it negative, which says
-// the clock moved, not that the data is fresh, so the window does not
-// apply (the persist restore gate refuses a negative age for the same
-// reason).
-function freshFor(controller, store, at) {
+// The flags when a full answer lands (new rows, or a 304). The load is over
+// either way. While writes pend the rows still show values no server has
+// confirmed, so freshness waits for the last of them (landConfirm), and
+// `source` is kept to say what the held answer was.
+function landSync(controller, store, source) {
+    const held = controller.pendingWrites > 0;
+    controller.deferredConfirm = held && source;
+    store.isLoading = false;
+    store.error = null;
+    if (held) return;
+    store.isStale = false;
+    store.syncError = null;
+    store.lastSync = Date.now();
+}
+
+// Whether `at` (ms) is inside the declared fresh:N window. The age must be a
+// real elapsed span: a device clock that moved backward makes it negative,
+// which says nothing about the data (the persist restore refuses a negative
+// age for the same reason).
+function inFreshWindow(controller, at) {
     const age = Date.now() - at;
-    return controller.rungs.freshSecs > 0 && at > 0 && !!store && !store.isStale &&
-        age >= 0 && age < controller.rungs.freshSecs * 1000;
+    return at > 0 && age >= 0 && age < controller.rungs.freshSecs * 1000;
+}
+
+// The same for a store's rows: a stale store is never fresh.
+function freshFor(controller, store, at) {
+    return !!store && !store.isStale && inFreshWindow(controller, at);
 }
 
 // Whether the page is being reloaded from history by Back or Forward (not
@@ -735,6 +752,36 @@ const QUERY_CONFIG_KEYS = ['from', 'key', 'refresh', 'params', 'initial', 'strea
 // Dev-only members, spread into QuerySystemMethods under __DEV__ (absent from
 // production files; every caller is inside an `if (__DEV__ ...)` block).
 const QuerySystemDevMethods = {
+    /**
+     * Warn about options of the wrong shape, which are otherwise ignored or
+     * coerced in silence.
+     */
+    _queryCheckConfig(name, config, rungs) {
+        if (config.initial != null && !Array.isArray(config.initial)) {
+            wfError(WF_ERRORS.QUERY_INITIAL_SHAPE, {
+                warn: true,
+                context: `Query "${name}": \`initial\` is ${typeof config.initial}, not an array; the seed is ignored`,
+                suggestion: "initial: [{ ...row }] — a record query's seed is a one-element array"
+            });
+        }
+        // { max: 3 }, the shape other libraries take, coerces to 0.
+        if (config.retry != null && (typeof config.retry !== 'number' || !Number.isFinite(config.retry))) {
+            const eff = Math.max(0, Math.min(10, config.retry | 0));
+            wfError(WF_ERRORS.QUERY_RETRY_SHAPE, {
+                warn: true,
+                context: `Query "${name}": \`retry\` is ${typeof config.retry === 'number' ? String(config.retry) : JSON.stringify(config.retry)}, not a usable number; it coerces to ${eff}${eff === 0 ? ' — retry is DISABLED' : ''}`,
+                suggestion: 'retry: 3 — a plain attempt count (clamped 0-10, fixed doubling backoff). Policy objects like { max: 3 } are not a shape retry takes'
+            });
+        }
+        if (rungs.pollSecs > 0 && rungs.pollSecs < 1) {
+            wfError(WF_ERRORS.QUERY_POLL_SUBSECOND, {
+                warn: true,
+                context: `Query "${name}": poll rung of ${rungs.pollSecs}s is sub-second, which is ${Math.round(1000 / (rungs.pollSecs * 1000) * 1000)} requests/minute against the source`,
+                suggestion: 'Poll values are SECONDS; a typo like 0.5 for "every 30s" is the common cause'
+            });
+        }
+    },
+
     /**
      * data-expect declaration parser (dev-only; §4b scope: field presence
      * and primitive type, nothing else). "id:number, name:string, active"
@@ -1029,43 +1076,8 @@ export const QuerySystemMethods = {
             });
         }
 
-        // initial: takes an ARRAY of rows and nothing else. The two consumers
-        // below are Array.isArray-gated with no else, so any other shape was
-        // a silent drop — and the natural record-query seed IS
-        // an object, so the likeliest author writes initial: { name: '…' }
-        // and gets no seed, no warn, and the loading flash the option exists
-        // to remove. Same guard class as persist's WF-968 above.
-        if (__DEV__ && config.initial != null && !Array.isArray(config.initial)) {
-            wfError(WF_ERRORS.QUERY_INITIAL_SHAPE, {
-                warn: true,
-                context: `Query "${name}": \`initial\` is ${typeof config.initial}, not an array; the seed is ignored`,
-                suggestion: "initial: [{ ...row }] — a record query's seed is a one-element array"
-            });
-        }
-
-        // retry: is a plain count and nothing else. The `| 0` coercion below
-        // swallows every other shape silently — `{ max: 3 }` (the shape every
-        // peer library uses) becomes 0, which DISABLES retry, and the
-        // misdeclaration only surfaces under a network failure the author
-        // can't reproduce on demand. Same guard class as persist's WF-968
-        // above.
-        if (__DEV__ && config.retry != null && (typeof config.retry !== 'number' || !Number.isFinite(config.retry))) {
-            const eff = Math.max(0, Math.min(10, config.retry | 0));
-            wfError(WF_ERRORS.QUERY_RETRY_SHAPE, {
-                warn: true,
-                context: `Query "${name}": \`retry\` is ${typeof config.retry === 'number' ? String(config.retry) : JSON.stringify(config.retry)}, not a usable number; it coerces to ${eff}${eff === 0 ? ' — retry is DISABLED' : ''}`,
-                suggestion: 'retry: 3 — a plain attempt count (clamped 0-10, fixed doubling backoff). Policy objects like { max: 3 } are not a shape retry takes'
-            });
-        }
-
         const rungs = parseRungs(config.refresh, name);
-        if (__DEV__ && rungs.pollSecs > 0 && rungs.pollSecs < 1) {
-            wfError(WF_ERRORS.QUERY_POLL_SUBSECOND, {
-                warn: true,
-                context: `Query "${name}": poll rung of ${rungs.pollSecs}s is sub-second, which is ${Math.round(1000 / (rungs.pollSecs * 1000) * 1000)} requests/minute against the source`,
-                suggestion: 'Poll values are SECONDS; a typo like 0.5 for "every 30s" is the common cause'
-            });
-        }
+        if (__DEV__) this._queryCheckConfig(name, config, rungs);
         const controller = {
             name,
             config,
@@ -1175,6 +1187,7 @@ export const QuerySystemMethods = {
             _ssrAt: null,
         };
         this._queryControllers.set(name, controller);
+        this._watchText();
 
         const wf = this;
         const initial = QUERY_STATE();
@@ -1869,21 +1882,9 @@ export const QuerySystemMethods = {
                 ? rows.find((r) => String(r[controller.key]) === String(k)) : rows[0];
         };
 
-        const SIMPLE = /^[a-zA-Z_]\w*(\.[a-zA-Z_]\w*)*$/;
         const CONTAINERS = this._attrSelector('list') + ',' + this._attrSelector('query');
         const BIND_SEL = this._attrSelector('bind') + ',' + this._attrSelector('model') + ',' + this._attrSelector('bind-html');
         const RECORD_PREFIX = '$' + controller.name + '.rows.0.';
-        const setPath = (obj, path, value) => {
-            const parts = path.split('.');
-            // `__proto__.x` would walk into Object.prototype and write there.
-            if (parts.includes('__proto__')) return;
-            let cur = obj;
-            for (let i = 0; i < parts.length - 1; i++) {
-                if (cur[parts[i]] == null || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
-                cur = cur[parts[i]];
-            }
-            cur[parts[parts.length - 1]] = value;
-        };
         const readSeed = (node) => {
             const raw = this._getAttr(node, 'seed');
             if (!raw) return null;
@@ -1939,26 +1940,19 @@ export const QuerySystemMethods = {
                 // The same read as a server-rendered component's bindings:
                 // plain paths only, and a final .length last, as a field only
                 // where the row holds an object at its parent.
-                if (sm) {
-                    const path = sm._statePath(field);
-                    if (path === null) continue;
-                    if (path.endsWith('.length')) lengths.push([path, n]);
-                    else write(path, n);
-                    continue;
-                }
-                if (!SIMPLE.test(field)) continue;
-                const type = this._getAttr(n, 'type');
-                const text = n.textContent.trim();
-                setPath(into, field, type === 'number' ? Number(text)
-                    : type === 'boolean' ? text === 'true'
-                    : text);
+                const path = sm._statePath(field);
+                if (path === null) continue;
+                if (path.endsWith('.length')) lengths.push([path, n]);
+                else write(path, n);
             }
             for (const [path, n] of lengths) {
                 if (!sm._isDerivedLength(path, into, seed)) write(path, n);
             }
             // As a component's: the seed wins over text, a control over the seed.
-            if (seed) sm ? sm._mergeSeed(into, seed, rankOf) : mergeNested(into, seed);
-            if (seed && track) for (const name in seed) track.seeded.add(name);
+            if (seed) {
+                sm._mergeSeed(into, seed, rankOf);
+                if (track) for (const name in seed) track.seeded.add(name);
+            }
             return into;
         };
 
@@ -2058,20 +2052,20 @@ export const QuerySystemMethods = {
             }
             // A component computed bound bare in a row is not a field of the
             // row, as in a data-list row.
-            if (sm) sm._dropComputedFields({ rowsOf: parsed.map((p) => p[1]), ...track }, def);
+            sm._dropComputedFields({ rowsOf: parsed.map((p) => p[1]), ...track }, def);
             for (const [child, row] of parsed) {
                 // A row with no field or seed of its own has no key: a keyed
                 // query does not adopt it.
                 if (keyed && Object.keys(row).length === 0) continue;
                 // Its nested lists are parsed into it (a path its fields or
                 // seed already set keeps that value).
-                if (__FEATURE_SSR__ && sm) sm._parseQueryRowLists(child, el, row, inst);
+                sm._parseQueryRowLists(child, el, row, inst);
                 if (Object.keys(row).length > 0) {
                     rows.push(row);
                     if (row[keyProp] !== undefined) adoptedByKey.set(row[keyProp], child);
                 }
             }
-            if (__DEV__ && sm) {
+            if (__DEV__) {
                 sm._warnListStructure(el, sm._rowsOf(el));
                 for (const [child, row] of parsed) sm._warnRowFields(child, el, row, def, 'data-query="' + controller.name + '"');
             }
@@ -2099,7 +2093,7 @@ export const QuerySystemMethods = {
             const record = readFields(el, {});
             // A list in the record that reads the record's field gives it
             // its rows.
-            if (__FEATURE_SSR__ && sm) sm._parseQueryRowLists(el, el, record, inst, true);
+            sm._parseQueryRowLists(el, el, record, inst, true);
             if (viewAfter) {
                 // After another view of the same render: its fields the row
                 // lacks join the row (a held record view's, until a list of
@@ -2534,31 +2528,10 @@ export const QuerySystemMethods = {
                     if (nextRows && nextRows.length > 0) store.isLoading = false;
                 }
             } else if (!seed) {
-                if (controller.pendingWrites > 0) {
-                    // A full sync while writes pend cannot report fresh:
-                    // claim-honored fields still carry unconfirmed
-                    // optimistic values (the reconcile arm's rationale,
-                    // applied to arrivals). Hold the confirm. Loading
-                    // ends and a hard first-load error is over — data is
-                    // present — but freshness waits for the drain.
-                    //
-                    // The held confirm REMEMBERS ITS SOURCE (truthy either
-                    // way): the drain-by-rejection landing persists the
-                    // held arrival's rows, and only a FETCH-sourced
-                    // deferral leaves controller.etag vouching for them —
-                    // a stream push never updates the validator, so pairing
-                    // it there is the d6bd925e class by the drain route.
-                    controller.deferredConfirm = source || 'stream';
-                    store.isLoading = false;
-                    store.error = null;
-                } else {
-                    controller.deferredConfirm = false; // a full sync subsumes any held confirm
-                    store.isLoading = false;
-                    store.isStale = false;
-                    store.error = null;
-                    store.syncError = null;
-                    store.lastSync = Date.now();
-                }
+                // The source matters when the confirm is held: if the last
+                // write is then refused, these rows are persisted, and only
+                // rows a fetch brought may be saved with the etag.
+                landSync(controller, store, source || 'stream');
             }
             if (__DEV__) assertRowsAreRaw(nextRows, '_queryIngest');
             store.rows = nextRows;
@@ -3199,13 +3172,7 @@ export const QuerySystemMethods = {
             // focus rung's rule. No token = 0 = every reopen catches up.
             // The window runs from the later of the last sync and the
             // adoption of server markup, as the event rungs' does.
-            const freshSecs = controller.rungs.freshSecs;
-            const at = s ? Math.max(s.lastSync, controller._ssrAt) : 0;
-            const age = Date.now() - at;   // negative = clock moved, not fresh
-            if (freshSecs > 0 && !staleBeforeError && at > 0 &&
-                age >= 0 && age < freshSecs * 1000) {
-                return;
-            }
+            if (s && !staleBeforeError && inFreshWindow(controller, Math.max(s.lastSync, controller._ssrAt))) return;
             this._queryFetch(controller, { conditional: true }); // catch up on missed events
         };
     },
@@ -3838,39 +3805,10 @@ export const QuerySystemMethods = {
                     controller.retryAttempt = 0; // a 304 is a successful sync
                     controller.missedArrival = false; // server-confirmed current
                     controller.readError = null;
-                    if (controller.pendingWrites > 0) {
-                        // Same deferral as a full sync: "nothing changed"
-                        // cannot report fresh over pending optimistic state.
-                        // And the same flag hygiene as that twin:
-                        // the load is answered even though the confirm is
-                        // held, so a spinner armed by this fetch must drop.
-                        engineWrite(() => {
-                            store.isLoading = false;
-                            store.error = null;
-                        });
-                        // A 304 carries no body, so it cannot un-taint rows
-                        // an earlier held arrival moved: keep the standing
-                        // source, and record 'fetch' only when this is the
-                        // first deferral (rows untouched since the last
-                        // confirmed state the validator vouches for).
-                        controller.deferredConfirm = controller.deferredConfirm || 'fetch';
-                        return;
-                    }
-                    controller.deferredConfirm = false;
-                    engineWrite(() => {
-                        // isLoading: a 304 is a completed load. Only the
-                        // ingest cleared this flag before, so a
-                        // 304 landing before any successful sync — a
-                        // misbehaving server, or a validator stored while a
-                        // write superseded the first load — left isLoading
-                        // true forever: lastSync gets stamped below, so no
-                        // later fetch would ever re-arm OR clear it.
-                        store.isLoading = false;
-                        store.isStale = false;
-                        store.error = null;
-                        store.syncError = null;
-                        store.lastSync = Date.now();
-                    });
+                    // A 304 has no body, so the rows are still those of an
+                    // answer already held, if there is one: its source stays.
+                    engineWrite(() => landSync(controller, store, controller.deferredConfirm || 'fetch'));
+                    if (controller.pendingWrites > 0) return;
                     // An unchanged answer still moves the rows on screen to
                     // this URL, so the cache has to learn that or the next
                     // visit repaints a snapshot over identical rows. First,
@@ -4405,20 +4343,40 @@ export const QuerySystemMethods = {
             if (rc && rc.w === writeId) controller.rowClaims.delete(sk);
         };
 
-        const onResolve = (result) => {
+        // Both outcomes start here: the write is no longer pending. Returns
+        // whether the query's first load never completed, which decides
+        // recovery at the end, and so is read before anything below stamps
+        // lastSync. A confirm held by an arrival that landed mid-write
+        // (deferredConfirm) is a sync that has not stamped lastSync yet:
+        // after refresh({ clear: true }) reset the stamp, reading null alone
+        // would refetch and clear a rejection's syncError on the way.
+        const settle = () => {
             if (__DEV__ && pendingWarnTimer !== null) clearTimeout(pendingWarnTimer);
-            // Captured before the reconcile can stamp lastSync: "the first
-            // load never completed" decides recovery at the end.
-            // A confirm held by an arrival that landed mid-write (deferredConfirm)
-            // is a sync that has not stamped lastSync yet: after
-            // refresh({ clear: true }) reset the stamp, reading null alone
-            // would mistake the interrupted-first-load case and refetch,
-            // clearing the rejection's syncError on the way.
-            const neverSynced = store.lastSync === null && !controller.deferredConfirm;
             controller.pendingWrites--;
-            engineWrite(() => { store.pendingWrites = controller.pendingWrites; });
             controller.inflightWrites.delete(writeId);
             releaseRowClaim();
+            return store.lastSync === null && !controller.deferredConfirm;
+        };
+        // Whether refresh({ clear: true }) emptied the list while this write
+        // was in flight: there is then no row to confirm or restore.
+        const rowWasCleared = () => !!controller._clearedWrites && controller._clearedWrites.delete(writeId);
+        // A refused create leaves its row to a later write that claimed
+        // fields on it. When that write is refused too and no other is in
+        // flight on the row, the server never created it, so the row goes.
+        const dropUnacknowledgedRow = () => {
+            const rk = String(kk());
+            if (!keyed || !controller.unackedRows || !controller.unackedRows.has(rk)) return false;
+            for (const prevs of controller.inflightWrites.values()) {
+                for (const claim of prevs.keys()) if (claim.startsWith(rk + CLAIM_SEP)) return false;
+            }
+            controller.unackedRows.delete(rk);
+            wf._queryRemoveRow(controller, kk());
+            return true;
+        };
+
+        const onResolve = (result) => {
+            const neverSynced = settle();
+            engineWrite(() => { store.pendingWrites = controller.pendingWrites; });
             // A confirmed delete keeps the row gone, so its saved position has
             // nothing left to restore. Dropped here or the map grows one entry
             // per successful delete for the life of the query.
@@ -4560,7 +4518,7 @@ export const QuerySystemMethods = {
                     controller.keyAliases.set(String(oldK), rk);
                 }
             }
-            if (controller._clearedWrites && controller._clearedWrites.delete(writeId)) {
+            if (rowWasCleared()) {
                 // The row this write confirmed was cleared with its list
                 // (refresh({ clear: true })), so the confirmation must not
                 // re-append it into the list now on screen. Only the drain
@@ -4598,18 +4556,7 @@ export const QuerySystemMethods = {
         };
 
         const onReject = (err) => {
-            if (__DEV__ && pendingWarnTimer !== null) clearTimeout(pendingWarnTimer);
-            // Captured at entry: the deferred-confirm landing below stamps
-            // lastSync, and recovery must not be fooled by that stamp.
-            // A confirm held by an arrival that landed mid-write (deferredConfirm)
-            // is a sync that has not stamped lastSync yet: after
-            // refresh({ clear: true }) reset the stamp, reading null alone
-            // would mistake the interrupted-first-load case and refetch,
-            // clearing the rejection's syncError on the way.
-            const neverSynced = store.lastSync === null && !controller.deferredConfirm;
-            controller.pendingWrites--;
-            controller.inflightWrites.delete(writeId);
-            releaseRowClaim();
+            const neverSynced = settle();
             // Flags before rows (standing ordering): syncError lands ahead
             // of the rollback's row write.
             engineWrite(() => {
@@ -4651,34 +4598,9 @@ export const QuerySystemMethods = {
                 // so it names a slot in the order currently on screen.
                 const pos = controller.deletePositions && controller.deletePositions.get(writeId);
                 if (controller.deletePositions) controller.deletePositions.delete(writeId);
-                // A delete is a perfectly ordinary way for a second write to
-                // claim an optimistic row, so this branch can inherit an
-                // unacknowledged-create debt too. Restoring the row would put
-                // back something the server never created, so the debt is
-                // settled BEFORE the restore: if nobody is left who could make
-                // the server answer for the row, there is nothing to restore.
-                let orphaned = false;
-                if (keyed && controller.unackedRows && controller.unackedRows.has(String(kk()))) {
-                    const rowPrefix = String(kk()) + CLAIM_SEP;
-                    let stillClaimed = false;
-                    for (const [wid, keys] of controller.inflightWrites) {
-                        if (wid === writeId) continue;
-                        for (const ck2 of keys.keys()) {
-                            if (ck2.indexOf(rowPrefix) === 0) { stillClaimed = true; break; }
-                        }
-                        if (stillClaimed) break;
-                    }
-                    if (!stillClaimed) {
-                        orphaned = true;
-                        controller.unackedRows.delete(String(kk()));
-                        wf._queryRemoveRow(controller, kk());
-                    }
-                }
-                // Skipped only when the row was removed as an orphan, or when
-                // the list it belonged to was cleared while this delete was
-                // in flight (refresh({ clear: true }): there is nothing to
-                // restore into); the claim hand-back below still runs either way.
-                if (!orphaned && !(controller._clearedWrites && controller._clearedWrites.delete(writeId))) {
+                // Before the restore, which would put back a row the server
+                // never created. The claim hand-back below runs either way.
+                if (!dropUnacknowledgedRow() && !rowWasCleared()) {
                     wf._queryIngest(controller, restore, {
                         patch: true,
                         source: 'write',
@@ -4717,35 +4639,15 @@ export const QuerySystemMethods = {
                         if (succ) succ.set(ckf, prev);
                     }
                 }
-                // A row cleared with its list while this write was in flight
-                // (refresh({ clear: true })) has nothing to revert into, and
-                // a keyed revert would append it to the list now on screen.
-                if (any && !(controller._clearedWrites && controller._clearedWrites.delete(writeId))) {
+                // A keyed revert of a cleared row would append it to the list
+                // now on screen.
+                if (any && !rowWasCleared()) {
                     wf._queryIngest(controller,
                         keyed ? Object.assign({ [key]: kk() }, reverted) : reverted,
                         { patch: true, source: 'write' });
                 }
-                // Inherited create debt: this row was introduced optimistically,
-                // the create that introduced it was refused, and this write took
-                // ownership by claiming its fields. With this rejection too, no
-                // write remains that could make the server acknowledge it, so
-                // the row goes. Checked after the revert so the removal is the
-                // last word.
-                if (keyed && controller.unackedRows && controller.unackedRows.has(String(kk()))) {
-                    const rowPrefix = String(kk()) + CLAIM_SEP;
-                    let stillClaimed = false;
-                    for (const [wid, keys] of controller.inflightWrites) {
-                        if (wid === writeId) continue;
-                        for (const ck2 of keys.keys()) {
-                            if (ck2.indexOf(rowPrefix) === 0) { stillClaimed = true; break; }
-                        }
-                        if (stillClaimed) break;
-                    }
-                    if (!stillClaimed) {
-                        controller.unackedRows.delete(String(kk()));
-                        wf._queryRemoveRow(controller, kk());
-                    }
-                }
+                // After the revert, so the removal is the last word.
+                dropUnacknowledgedRow();
             }
             // Hand each still-owned claim back to the most recent still-
             // pending earlier writer of that field, so ITS rollback can

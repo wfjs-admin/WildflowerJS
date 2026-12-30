@@ -484,12 +484,8 @@ describeIfLists('render it twice: lists', () => {
         expect(host.querySelectorAll('.va .tb, .vb .ta').length).toBe(0)
     })
 
-    // data-render on the row ROOT, with ONE list. Not currently supported; dev
-    // builds warn (WF-517) and the docs point to data-show or a filtering
-    // computed. Full support
-    // needs the list reconciler to follow a hidden row's placeholder. These
-    // pin today's behaviour: it.fails passes while it is broken and fails
-    // once it works; flip to it() then.
+    // data-render on the row's own element, with one list (the rest is in
+    // list-row-root-render.test.js).
     const rootRender = async (name, row) => {
         wildflower.component(name, {
             state: { items: [{ id: 1, name: 'A', on: true }, { id: 2, name: 'B', on: true }] },
@@ -508,10 +504,10 @@ describeIfLists('render it twice: lists', () => {
         await settle()
         expect(texts('.ra')).toEqual(['Z', 'B'])
     }
-    it.fails('X01 known: a row hidden by data-render on its root comes back (child text binding)', async () => {
+    it('X01: a row hidden by data-render on its root comes back (child text binding)', async () => {
         await rootRender('rt-root1', '<li data-render="on"><span class="ra" data-bind="name"></span></li>')
     })
-    it.fails('X02 known: a row hidden by data-render on its root comes back with edits made while hidden (root text binding)', async () => {
+    it('X02: a row hidden by data-render on its root comes back with edits made while hidden (root text binding)', async () => {
         await rootRender('rt-root2', '<li class="ra" data-render="on" data-bind="name"></li>')
     })
 

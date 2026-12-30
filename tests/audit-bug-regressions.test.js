@@ -1,12 +1,9 @@
 /**
  * WildflowerJS Audit Bug Regression Tests - Vitest Browser Mode
  *
- * Regression tests for bugs identified in the verified codebase audit
- * (2026-03-01) and fixed in sprint 1.
- *
- * Bug 1: _cleanupSlotTemplates never called — memory leak on slot component destruction
- * Bug 3: PropsSystem bracket notation on Map — unnecessary re-evaluations
- * Bug 5: _componentMightBeAffected always-true fallback — defeated render filtering
+ * - a destroyed component releases its slots
+ * - a prop is evaluated again only when its value changes
+ * - a write renders only the components it affects
  */
 
 import { describe, it, expect, beforeEach, afterEach, beforeAll } from 'vitest'
@@ -100,22 +97,17 @@ describe.skipIf(isMinifiedBuild())('Audit Bug Regressions', () => {
       const childInstance = wildflower.componentInstances.get(childId)
       expect(childInstance).toBeTruthy()
 
-      // Verify slot contexts and cleanups were created
-      const hadSlotContexts = !!(childInstance._slotContexts && childInstance._slotContexts.size > 0)
-      const hadSlotCleanups = !!(childInstance._slotCleanups && childInstance._slotCleanups.length > 0)
-      expect(hadSlotContexts || hadSlotCleanups).toBe(true)
+      expect(childInstance._slotContexts.size).toBe(1)
+      const [{ draw }] = childInstance._slotContexts.values()
+      expect(draw._effect.disposed).toBe(false)
 
       // Destroy the child component
       wildflower.destroyComponent(childId)
       await waitForUpdate(50)
 
       // Verify slot subscriptions were cleaned up (not leaked)
-      if (childInstance._slotContexts) {
-        expect(childInstance._slotContexts.size).toBe(0)
-      }
-      if (childInstance._slotCleanups) {
-        expect(childInstance._slotCleanups.length).toBe(0)
-      }
+      expect(childInstance._slotContexts.size).toBe(0)
+      expect(draw._effect.disposed).toBe(true)
     })
 
     itSlots('cleans up rendered slot DOM elements on destruction', async () => {

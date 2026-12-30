@@ -9,9 +9,10 @@
  * @module
  */
 
+import { nameRow, rowPath } from '../core/ExpressionEvaluator.js';
 import { listBoundElements } from '../core/DomMetadata.js';
 import { getContextMethod } from '../state/ContextProxy.js';
-import { pathResolver, __wf_str, __wf_txt } from '../core/wfUtils.js';
+import { __wf_str, __wf_txt } from '../core/wfUtils.js';
 import { applyShow, applyClass, applyModel } from '../core/BindingWriters.js';
 import { rowPathElement } from './TemplateSystem.js';
 
@@ -30,74 +31,19 @@ const _reusableBindCtx = {
     textPainted: false
 };
 
-// Dev-only members, spread into ListItemBindingMethods under __DEV__ (absent
-// from production files; the caller is inside an `if (__DEV__)` block).
-const ListItemBindingDevMethods = {
-    /**
-     * Dev-only differential oracle for _collectStandaloneExternalBindings.
-     *
-     * Collects the same bindings by selector and filter
-     * (five whole-subtree queries, per-match parent-chain `isInsideList`) and
-     * asserts the pruning walk retained the same elements in the same order,
-     * per kind. Both run on identical DOM in the same tick, so any divergence
-     * is a real characterization error rather than a timing artifact.
-     *
-     * Emits a console.error rather than throwing: a divergence must be loud and
-     * must fail a test asserting a clean console, but must not take down an app
-     * running a dev build. Stripped entirely from production.
-     * @private
-     */
-    _assertStandaloneCollectorsAgree(el, walked) {
-        const isInsideList = (element) => {
-            let parent = element.parentElement;
-            while (parent && parent !== el) {
-                if (this._getAttr(parent, 'list')) return true;
-                parent = parent.parentElement;
-            }
-            return false;
-        };
-        const legacyFor = (selector, attr) => {
-            const out = [];
-            const found = el.querySelectorAll(selector);
-            for (let i = 0; i < found.length; i++) {
-                const node = found[i];
-                const expr = this._getAttr(node, attr);
-                if (expr && this._hasExternalRefExpr(expr) && !isInsideList(node)) out.push(node);
-            }
-            return out;
-        };
-        const legacy = {
-            attr: legacyFor('[data-bind-attr],[data-wf-bind-attr]', 'bind-attr'),
-            bind: legacyFor('[data-bind],[data-wf-bind]', 'bind'),
-            cls: legacyFor('[data-bind-class],[data-wf-bind-class]', 'bind-class'),
-            style: legacyFor('[data-bind-style],[data-wf-bind-style]', 'bind-style'),
-            html: legacyFor('[data-bind-html],[data-wf-bind-html]', 'bind-html'),
-        };
-        const kinds = ['attr', 'bind', 'cls', 'style', 'html'];
-        for (let k = 0; k < kinds.length; k++) {
-            const kind = kinds[k];
-            const a = walked[kind], b = legacy[kind];
-            let same = a.length === b.length;
-            if (same) {
-                for (let i = 0; i < a.length; i++) {
-                    if (a[i] !== b[i]) { same = false; break; }
-                }
-            }
-            if (!same) {
-                console.error('[WF standalone-external collector divergence] kind=' + kind +
-                    ' walk=' + a.length + ' legacy=' + b.length +
-                    ' — the pruning walk and the legacy selector filter disagree; ' +
-                    'the retained-set characterization is incomplete. Component:', el);
-            }
-        }
-    },
-};
+/**
+ * Whether a compiled binding reads the item field `key`. Asked only for a
+ * template whose every read is a flat item field and that names no computed
+ * (_computeReactiveGraphFastTouch), so its own path or identifiers answer it.
+ */
+export const bindingReads = (spec, key) => (spec.isExpression
+    ? !!spec.expressionVars && spec.expressionVars.includes(key)
+    : rowPath(spec.path) === key);
 
 /**
  * Methods to be mixed into ListRendererMethods (and ultimately WildflowerJS.prototype)
  */
 export const ListItemBindingMethods = {
-    ...(__DEV__ ? ListItemBindingDevMethods : {}),
     /**
      * The row's binding-element array, built on first need. A bulk-created
      * row of a plain text template carries none until something reads it
@@ -150,7 +96,7 @@ export const ListItemBindingMethods = {
      * Bind using compiled metadata (fast path)
      * @private
      */
-    _bindWithCompiledMetadata(itemEl, item, compiledMetadata, listContext, itemIndex, context) {
+    _bindWithCompiledMetadata(itemEl, item, compiledMetadata, listContext, itemIndex, context, key = null) {
         // Get or build cached elements array
         let allElementsArray = itemEl._cachedElementsArray;
 
@@ -173,7 +119,8 @@ export const ListItemBindingMethods = {
         ctx.listLength = liveLength !== undefined ? liveLength : (listContext?.data?.length || 0);
         ctx.listContext = listContext;
         ctx.propsData = componentInstance?._propsData;
-        ctx.textPainted = itemEl._textPainted === true;
+        // A field just written is shown as it is, undefined included.
+        ctx.textPainted = key !== null || itemEl._textPainted === true;
 
         // Paint text/html/model/show via the applier program (S3): one engine
         // pass over the compiled record list. This is FILTER_ALL — every
@@ -187,24 +134,22 @@ export const ListItemBindingMethods = {
         // paint nothing if a future caller arrives without one.
         const program = compiledMetadata._appProgram;
         if (program) {
-            this._runAppliersAll(allElementsArray, item, program, ctx);
+            this._runAppliersAll(allElementsArray, item, program, ctx, key);
         }
 
         return allElementsArray;
     },
     /**
-     * Applier-program execution engine — full (FILTER_ALL) variant (S3). Paints
-     * a row by iterating the compiled _appProgram record list over the
-     * text-family kinds (TEXT/HTML/MODEL/SHOW): the initial-bind / same-key
-     * replace path, where every text-family record is repainted. CLASS/STYLE/
-     * ATTR (owned by _applyRowDecor) and RENDER (conditional-context path) are
-     * skipped here; the targeted counterpart is _runAppliersKeyed (FILTER_KEY).
+     * Paint a row's text, html, model, and show bindings from the compiled
+     * _appProgram record list: every one, or with a `key` only those that read
+     * that item field. CLASS/STYLE/ATTR (owned by _applyRowDecor) and RENDER
+     * (conditional-context path) are skipped here.
      * `spec` is the per-type binding object; each write path is the canonical
      * BindingWriters kernel so the DOM output is byte-identical with the
      * component path.
      * @private
      */
-    _runAppliersAll(elements, item, program, ctx) {
+    _runAppliersAll(elements, item, program, ctx, key) {
         for (let i = 0; i < program.length; i++) {
             const rec = program[i];
             const kind = rec.kind;
@@ -213,6 +158,7 @@ export const ListItemBindingMethods = {
             const el = elements[rec.elementIndex];
             if (!el) continue;
             const spec = rec.spec;
+            if (key !== null && !bindingReads(spec, key)) continue;
 
             if (kind === 'TEXT') {
                 let value;
@@ -254,77 +200,8 @@ export const ListItemBindingMethods = {
                 el._wfHtmlValue = htmlStr;   // what the element shows (read by the position sweep)
                 el.innerHTML = this._sanitizeOrPassHTML(htmlStr);
             } else if (kind === 'MODEL') {
-                const value = this._getValueFromItem(item, spec.path);
-                if (this._applyCustomElementAdapter(el, value)) continue;
-                applyModel(el, value, spec.type);
-            } else if (kind === 'SHOW') {
-                const rawValue = this._resolveCompiledBinding(spec, item, ctx);
-                const value = spec.negate ? !rawValue : Boolean(rawValue);
-                applyShow(el, value);
-            }
-        }
-    },
-    /**
-     * Applier-program execution engine — targeted (FILTER_KEY) variant (S3).
-     * Repaints the row's HTML/MODEL/SHOW records for a single changed key,
-     * the update-path counterpart to _runAppliersAll. TEXT is excluded (row
-     * text targeting is owned by RowCompiler's applyRowTextUpdate); CLASS/
-     * STYLE/ATTR (decor) and RENDER are painted on their own paths.
-     *
-     * `key` is the changed item prop (always flat here — the dispatcher's smh
-     * arm keys are fast-touch reads, so prop === root); a record matches when
-     * its dep set includes the key, OR — for HTML/SHOW only — it references a
-     * component computed by name (the bypass MODEL deliberately lacks: a model
-     * value is item-only, so a computed-name collision must not repaint it).
-     * That single per-kind rule replaces the three divergent _targetedProp
-     * filter bodies the typed executors used to carry. `key === null` repaints
-     * every HTML/MODEL/SHOW record (the applyAll case). Writes mirror
-     * _runAppliersAll verbatim, so the DOM output is byte-identical.
-     * @private
-     */
-    _runAppliersKeyed(elements, item, program, ctx, key) {
-        if (!program) return;
-        let hasComputeds = false, computeds = null;
-        if (key !== null) {
-            const componentInstance = ctx?.componentInstance;
-            hasComputeds = this._instanceHasComputeds(componentInstance);
-            computeds = hasComputeds ? componentInstance.stateManager.computed : null;
-        }
-        for (let i = 0; i < program.length; i++) {
-            const rec = program[i];
-            const kind = rec.kind;
-            if (kind !== 'HTML' && kind !== 'MODEL' && kind !== 'SHOW') continue;
-            const el = elements[rec.elementIndex];
-            if (!el) continue;
-            const spec = rec.spec;
-
-            if (key !== null) {
-                let m = spec.isExpression
-                    ? (spec.expressionVars && spec.expressionVars.indexOf(key) !== -1)
-                    : (spec.path === key);
-                // Computed-name bypass: HTML/SHOW may read the changed prop
-                // transitively through a computed; MODEL is item-only and never
-                // bypasses (omitting this once froze per-row data-show on an
-                // item-level computed when component state mutated — RS-33).
-                if (!m && hasComputeds && kind !== 'MODEL') {
-                    if (spec.isExpression && spec.expressionVars) {
-                        for (let v = 0; v < spec.expressionVars.length; v++) {
-                            if (computeds[spec.expressionVars[v]]) { m = true; break; }
-                        }
-                    } else if (spec.path && computeds[spec.path]) {
-                        m = true;
-                    }
-                }
-                if (!m) continue;
-            }
-
-            if (kind === 'HTML') {
-                const value = this._resolveCompiledBinding(spec, item, ctx);
-                const htmlStr = value == null ? '' : value;
-                el._wfHtmlValue = htmlStr;   // what the element shows (read by the position sweep)
-                el.innerHTML = this._sanitizeOrPassHTML(htmlStr);
-            } else if (kind === 'MODEL') {
-                const value = this._getValueFromItem(item, spec.path);
+                const from = ctx.listContext?.slot ? this._slotModelTarget(el, spec.path, item, ctx.componentInstance) : item;
+                const value = this._getValueFromItem(from, spec.path);
                 if (this._applyCustomElementAdapter(el, value)) continue;
                 applyModel(el, value, spec.type);
             } else if (kind === 'SHOW') {
@@ -402,71 +279,39 @@ export const ListItemBindingMethods = {
                 }
                 listBoundElements.add(el);
             } else {
-                let rawValue;
-                // A bare position token (data-show="_last") is left a non-expression
-                // path by the compiler, so the path resolver returns undefined;
-                // resolve it straight off the frame like the render pass (the old
-                // sweep did this implicitly by evaluating it against a merged-state
-                // proxy). Compound expressions (data-show="_index > 2") carry
-                // isExpression and resolve through the engine's own frame switch.
-                if (!spec.isExpression && spec.path && this._listContextVars.has(spec.path)) {
-                    switch (spec.path) {
-                        case '_index': rawValue = ctx.itemIndex; break;
-                        case '_length': rawValue = ctx.listLength; break;
-                        case '_first': rawValue = ctx.itemIndex === 0; break;
-                        case '_last': rawValue = ctx.itemIndex === ctx.listLength - 1; break;
-                    }
-                } else {
-                    rawValue = this._resolveCompiledBinding(spec, item, ctx);
-                }
+                const rawValue = this._resolveCompiledBinding(spec, item, ctx);
                 applyShow(el, spec.negate ? !rawValue : Boolean(rawValue));
             }
         }
     },
     /**
      * Positional/computed re-eval of a row's data-render conditionals from the
-     * onComplete sweep. A render whose token is a bare position frame value
-     * (_index/_first/_last/_length) is resolved from the frame directly; one that
-     * resolves through an item-level computed goes through the canonical resolver.
-     * Either way the row's stored render context toggles only on a real change,
+     * onComplete sweep, for those that read the row's position. The row's stored render context toggles only on a real change,
      * unifying the two former render sweep bodies. Render targets the context
      * (insert/remove), not the elements array, so it stays out of the record loop.
+     * @returns {boolean} whether one toggled
      * @private
      */
     _runRenderContextsIndexed(renderContexts, item, ctx, computed) {
-        if (!renderContexts) return;
-        const listContextVars = this._listContextVars;
-        const index = ctx.itemIndex;
-        const listLength = ctx.listLength;
+        let changed = false;
+        if (!renderContexts) return changed;
         for (let r = 0; r < renderContexts.length; r++) {
             const rc = renderContexts[r];
             if (!rc || !rc.context || !rc.binding) continue;
             const b = rc.binding;
             if (__FEATURE_SSR__ && rc.context._ownerItemEl?._ssrLate && this._ssrRowWaits(rc.context._ownerItemEl, b.path)) continue;
-            let shouldRender;
-            if (b.path && listContextVars.has(b.path)) {
-                let fv;
-                switch (b.path) {
-                    case '_index': fv = index; break;
-                    case '_length': fv = listLength; break;
-                    case '_first': fv = index === 0; break;
-                    case '_last': fv = index === listLength - 1; break;
-                }
-                shouldRender = b.negate ? !fv : !!fv;
-            } else if ((computed && this._conditionalRefsComputed(b, computed))
-                // A token inside an expression (data-render="_index > 0"):
-                // resolved like any other expression, against this row's
-                // frame.
-                || (b.isExpression && this._expressionUsesListContext(b.path))) {
-                const raw = this._resolveCompiledBinding(b, item, ctx);
-                shouldRender = b.negate ? !raw : Boolean(raw);
-            } else {
-                continue;
-            }
+            // A position token, alone or in an expression, or a computed that
+            // can read the position.
+            if (!b.isListContextVar && !(computed && this._conditionalRefsComputed(b, computed))
+                && !(b.isExpression && this._expressionUsesListContext(b.path))) continue;
+            const raw = this._resolveCompiledBinding(b, item, ctx);
+            const shouldRender = b.negate ? !raw : Boolean(raw);
             if (shouldRender !== rc.context.isRendered) {
                 rc.context._updateConditionalElement(shouldRender);
+                changed = true;
             }
         }
+        return changed;
     },
     /**
      * Check if element is a custom element and apply its adapter.
@@ -578,7 +423,7 @@ export const ListItemBindingMethods = {
      */
     _bindRootElementModelShow(itemEl, item, ds, itemIndex, context) {
         if (ds.model) {
-            const value = this._getValueFromItem(item, ds.model);
+            const value = this._getValueFromItem(item, rowPath(nameRow(this, ds.model)));
             if (itemEl.tagName === 'INPUT' || itemEl.tagName === 'TEXTAREA' || itemEl.tagName === 'SELECT') {
                 applyModel(itemEl, value, itemEl.type);
             }
@@ -614,7 +459,7 @@ export const ListItemBindingMethods = {
     _ensureItemContexts(itemEl) {
 
         // Skip if contexts already created or no data available
-        if (!itemEl._needsContexts || !itemEl._itemData) {
+        if (!itemEl._needsContexts || itemEl._itemData === null || itemEl._itemData === undefined) {
             return;
         }
 
@@ -651,39 +496,8 @@ export const ListItemBindingMethods = {
         // FALLBACK: Attribute-based context creation (for cloneNode path)
         // ============================================================
 
-        // IMPORTANT: Sort elements to ensure parent contexts are created before children
-        // This helps with establishing proper hierarchical relationships
-        const sortedElements = this._sortElementsForContextCreation(allElements);
+        const createdContexts = new Map(); // element -> its action context
 
-        // First pass: create all non-action contexts.
-        const createdContexts = new Map(); // Track contexts by element
-
-        for (let i = 0; i < sortedElements.length; i++) {
-            const el = sortedElements[i];
-
-            // Skip action elements for now (handled separately)
-            if (this._hasAttr(el, 'action')) continue;
-
-            // Per-row data-bind binding contexts are not created; the per-item
-            // effect (_executeBindings) paints list-item text/value from the row
-            // item proxy; the binding context was created and never read.
-
-            // Per-row data-model contexts are not created here; the metadata path
-            // (_ensureItemContextsFromMetadata via _executeModels) handles list-item
-            // models functionally without a context, and write-back routes through
-            // the document-level _handleInputChange off the row item proxy. The
-            // fallback's model-context block was vestigial: never reached (0 hits
-            // across the full suite) and its only consumer (_setupModelEventHandling)
-            // no longer exists in the modular source.
-
-            // Per-row data-show conditional contexts are not created here. The
-            // per-item effect (_executeShows) paints initial + data-driven
-            // visibility, and the reconcile re-eval sweeps handle position-frame
-            // changes. The fallback show Context was write-only (never read) once
-            // RC:400's _updateConditionals sweep was removed.
-        }
-
-        // Second pass: create action contexts after the others.
         // PERF: Filter out undefined/null elements that may exist in sparse arrays
         const actionElements = Array.from(allElements).filter(el =>
             el != null && this._hasAttr(el, 'action')
@@ -749,24 +563,8 @@ export const ListItemBindingMethods = {
                 }
 
                 // Create action context
-                const actionContext = this._contextRecords.createActionContext(
-                    methodName,
-                    componentInstance,
-                    actionEl,
-                    methodName,
-                    eventType,
-                    verifiedListContext  // CRITICAL: parent relationship
-                );
-
-                if (actionContext) {
-                    // Note: _parentIndex must be set here - createActionContext doesn't take parentIndex param
-                    actionContext._parentIndex = itemIndex;
-                    // Store parsed action args on the context
-                    if (actionArgs && actionArgs.length > 0) {
-                        actionContext.data.actionArgs = actionArgs;
-                    }
-                    createdContexts.set(actionEl, actionContext);
-                }
+                createdContexts.set(actionEl, this._contextRecords.createActionContext(
+                    methodName, componentInstance, actionEl, eventType, actionArgs, verifiedListContext, itemIndex));
             }
         }
 
@@ -881,25 +679,11 @@ export const ListItemBindingMethods = {
 
                     // PERF: Pass itemIndex to skip .closest() DOM query inside createActionContext
                     const actionContext = this._contextRecords.createActionContext(
-                        methodName,
-                        componentInstance,
-                        actionEl,
-                        methodName,
-                        eventType,
-                        verifiedListContext,
-                        itemIndex
-                    );
-
-                    if (actionContext) {
-                        // Store parsed action args on the context
-                        if (actionArgs && actionArgs.length > 0) {
-                            actionContext.data.actionArgs = actionArgs;
-                        }
-                        // The compiled action this record is for (its options
-                        // are shared by every row; EventSystem._actionOptions)
-                        actionContext.data.meta = action;
-                        createdContexts.set(actionEl, actionContext);
-                    }
+                        methodName, componentInstance, actionEl, eventType, actionArgs, verifiedListContext, itemIndex);
+                    // The compiled action this record is for (its options
+                    // are shared by every row; EventSystem._actionOptions)
+                    actionContext.data.meta = action;
+                    createdContexts.set(actionEl, actionContext);
                 }
             }
         }
@@ -911,376 +695,5 @@ export const ListItemBindingMethods = {
         itemEl._needsContexts = false;
 
         return createdContexts;
-    },
-    /**
-     * Sort elements for context creation to ensure proper parent-child relationships
-     * @param {NodeList|Array} elements - Elements to sort
-     * @returns {Array} - Sorted elements
-     */
-    _sortElementsForContextCreation(elements) {
-        // PERF: Filter out undefined/null elements that may exist in sparse arrays
-        const elementsArray = Array.from(elements).filter(el => el != null);
-
-        // Sort by hierarchy level (parent elements before children)
-        return elementsArray.sort((a, b) => {
-            // Get nesting depth
-            const depthA = this._getElementDepth(a);
-            const depthB = this._getElementDepth(b);
-
-            // Sort by depth (ascending)
-            return depthA - depthB;
-        });
-    },
-    /**
-     * Get the nesting depth of an element within its container
-     * @param {HTMLElement} element - The element to check
-     * @returns {number} - Depth level
-     */
-    _getElementDepth(element) {
-        let depth = 0;
-        let current = element;
-
-        // Traverse up until we hit the list item
-        while (current && current._listIndex === undefined) {
-            depth++;
-            current = current.parentElement;
-        }
-
-        return depth;
-    },
-
-    /**
-     * Refresh bindings containing external() in a list item when external state changes
-     * This is called when a component that provides external() data has its state updated
-     * @param {HTMLElement} itemEl - The list item element
-     * @param {Object} item - The item data
-     * @param {number} itemIndex - Index of the item in the list
-     * @param {Object} listContext - The list context
-     * @private
-     */
-    _refreshListItemExternalBindings(itemEl, item, itemIndex, listContext) {
-        if (!itemEl) return;
-
-        // Helper to detect external dependencies: both external() and $store.path shorthand.
-        // $item and $this name the row's own value, not a store.
-        const hasExternalRef = (expr) => expr.includes('external(') || /\$(?!(?:item|this)\b)[a-zA-Z]/.test(expr);
-
-        // Check for nested lists and filter them out to prevent cross-contamination
-        const hasNestedLists = itemEl.querySelector(this._attrSelector('list')) !== null;
-
-        // Find all text bindings that might contain external refs (excluding nested list elements)
-        const textBindingsRaw = itemEl.querySelectorAll('[data-bind],[data-wf-bind]');
-        const textBindings = this._filterOutNestedListElements(textBindingsRaw, itemEl, hasNestedLists);
-        textBindings.forEach(el => {
-            const bindPath = this._getAttr(el, 'bind');
-            if (bindPath && hasExternalRef(bindPath)) {
-                const isInput = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
-                this._executeFallbackBind(el, item, bindPath, isInput, listContext, itemIndex);
-            }
-        });
-
-        // Also check the item element itself
-        const itemBindPath = this._getAttr(itemEl, 'bind');
-        if (itemBindPath && hasExternalRef(itemBindPath)) {
-            const isInput = itemEl.tagName === 'INPUT' || itemEl.tagName === 'TEXTAREA' || itemEl.tagName === 'SELECT';
-            this._executeFallbackBind(itemEl, item, itemBindPath, isInput, listContext, itemIndex);
-        }
-
-        // Find all class bindings that might contain external refs (excluding nested list elements)
-        const classBindingsRaw = itemEl.querySelectorAll('[data-bind-class],[data-wf-bind-class]');
-        const classBindings = this._filterOutNestedListElements(classBindingsRaw, itemEl, hasNestedLists);
-        classBindings.forEach(el => {
-            const expr = this._getAttr(el, 'bind-class');
-            if (expr && hasExternalRef(expr)) {
-                this._processOptimizedClassBinding(el, item, expr, itemIndex, listContext);
-            }
-        });
-
-        // Also check the item element itself for class binding
-        const itemClassExpr = this._getAttr(itemEl, 'bind-class');
-        if (itemClassExpr && hasExternalRef(itemClassExpr)) {
-            this._processOptimizedClassBinding(itemEl, item, itemClassExpr, itemIndex, listContext);
-        }
-
-        // Find all style bindings that might contain external refs (excluding nested list elements)
-        const styleBindingsRaw = itemEl.querySelectorAll('[data-bind-style],[data-wf-bind-style]');
-        const styleBindings = this._filterOutNestedListElements(styleBindingsRaw, itemEl, hasNestedLists);
-        styleBindings.forEach(el => {
-            const styleExpr = this._getAttr(el, 'bind-style');
-            if (styleExpr && hasExternalRef(styleExpr)) {
-                this._processStyleBinding(el, item, styleExpr, itemIndex, listContext);
-            }
-        });
-
-        // Also check the item element itself for style binding
-        const itemStyleExpr = this._getAttr(itemEl, 'bind-style');
-        if (itemStyleExpr && hasExternalRef(itemStyleExpr)) {
-            this._processStyleBinding(itemEl, item, itemStyleExpr, itemIndex, listContext);
-        }
-
-        // Find all HTML bindings that might contain external refs (excluding nested list elements)
-        const htmlBindingsRaw = itemEl.querySelectorAll('[data-bind-html],[data-wf-bind-html]');
-        const htmlBindings = this._filterOutNestedListElements(htmlBindingsRaw, itemEl, hasNestedLists);
-        htmlBindings.forEach(el => {
-            const htmlPath = this._getAttr(el, 'bind-html');
-            if (htmlPath && hasExternalRef(htmlPath)) {
-                this._executeFallbackBindHtml(el, item, htmlPath, listContext, itemIndex);
-            }
-        });
-
-        // Also check the item element itself for HTML binding
-        const itemHtmlPath = this._getAttr(itemEl, 'bind-html');
-        if (itemHtmlPath && hasExternalRef(itemHtmlPath)) {
-            this._executeFallbackBindHtml(itemEl, item, itemHtmlPath, listContext, itemIndex);
-        }
-
-        // Find all attr bindings that might contain external refs (excluding nested list elements)
-        const attrBindingsRaw = itemEl.querySelectorAll('[data-bind-attr],[data-wf-bind-attr]');
-        const attrBindings = this._filterOutNestedListElements(attrBindingsRaw, itemEl, hasNestedLists);
-        attrBindings.forEach(el => {
-            const attrExpr = this._getAttr(el, 'bind-attr');
-            if (attrExpr && hasExternalRef(attrExpr)) {
-                this._processAttrBinding(el, item, attrExpr, itemIndex, listContext);
-            }
-        });
-
-        // Also check the item element itself for attr binding
-        const itemAttrExpr = this._getAttr(itemEl, 'bind-attr');
-        if (itemAttrExpr && hasExternalRef(itemAttrExpr)) {
-            this._processAttrBinding(itemEl, item, itemAttrExpr, itemIndex, listContext);
-        }
-    },
-    /**
-     * Refresh list item bindings that use item-level computed properties.
-     * Called when a store that the component depends on changes.
-     * This re-evaluates all computed bindings in list items that have parameterized computeds.
-     *
-     * @param {Element} itemEl - The list item element
-     * @param {Object} item - The item data
-     * @param {number} itemIndex - Index of the item in the list
-     * @param {Object} listContext - The list context
-     * @param {Object} instance - The component instance
-     * @private
-     */
-    _refreshListItemComputedBindings(itemEl, item, itemIndex, listContext, instance) {
-        if (!itemEl || !instance || !item) return;
-
-        // Ensure stateManager and original computed functions exist
-        if (!instance.stateManager || !instance.stateManager._originalComputedFunctions) return;
-
-        // Check for nested lists and filter them out to prevent cross-contamination
-        const hasNestedLists = itemEl.querySelector(this._attrSelector('list')) !== null;
-
-        // Helper to check if a computed is item-level (has parameters)
-        const isItemLevelComputed = (computedName) => {
-            const originalFn = instance?.stateManager?._originalComputedFunctions?.get(computedName);
-            return originalFn && originalFn.length > 0;
-        };
-
-        // Find all text bindings that use computed: prefix (excluding nested list elements)
-        const textBindingsRaw = itemEl.querySelectorAll('[data-bind],[data-wf-bind]');
-        const textBindings = this._filterOutNestedListElements(textBindingsRaw, itemEl, hasNestedLists);
-        textBindings.forEach(el => {
-            const bindPath = this._getAttr(el, 'bind');
-            if (bindPath && bindPath.startsWith('computed:')) {
-                const computedName = bindPath.substring(9); // Remove 'computed:' prefix
-                if (isItemLevelComputed(computedName)) {
-                    // Re-evaluate using _evaluateComputedInListContext
-                    const value = this._evaluateComputedInListContext(instance, computedName, item, itemIndex, listContext);
-                    el.textContent = value != null ? String(value) : '';
-                }
-            }
-        });
-
-        // Also check the item element itself
-        const itemBindPath = this._getAttr(itemEl, 'bind');
-        if (itemBindPath && itemBindPath.startsWith('computed:')) {
-            const computedName = itemBindPath.substring(9);
-            if (isItemLevelComputed(computedName)) {
-                const value = this._evaluateComputedInListContext(instance, computedName, item, itemIndex, listContext);
-                itemEl.textContent = value != null ? String(value) : '';
-            }
-        }
-
-        // Find all conditional bindings (data-show) that use computed: prefix
-        const showBindingsRaw = itemEl.querySelectorAll('[data-show],[data-wf-show]');
-        const showBindings = this._filterOutNestedListElements(showBindingsRaw, itemEl, hasNestedLists);
-        showBindings.forEach(el => {
-            const showExpr = this._getAttr(el, 'show');
-            if (showExpr && showExpr.startsWith('computed:')) {
-                const computedName = showExpr.substring(9);
-                if (isItemLevelComputed(computedName)) {
-                    const value = this._evaluateComputedInListContext(instance, computedName, item, itemIndex, listContext);
-                    applyShow(el, value);
-                }
-            }
-        });
-
-        // Also check the item element itself for data-show
-        const itemShowExpr = this._getAttr(itemEl, 'show');
-        if (itemShowExpr && itemShowExpr.startsWith('computed:')) {
-            const computedName = itemShowExpr.substring(9);
-            if (isItemLevelComputed(computedName)) {
-                const value = this._evaluateComputedInListContext(instance, computedName, item, itemIndex, listContext);
-                applyShow(itemEl, value);
-            }
-        }
-
-        // Find all class bindings that use computed: prefix
-        const classBindingsRaw = itemEl.querySelectorAll('[data-bind-class],[data-wf-bind-class]');
-        const classBindings = this._filterOutNestedListElements(classBindingsRaw, itemEl, hasNestedLists);
-        classBindings.forEach(el => {
-            const classExpr = this._getAttr(el, 'bind-class');
-            if (classExpr && classExpr.startsWith('computed:')) {
-                const computedName = classExpr.substring(9);
-                if (isItemLevelComputed(computedName)) {
-                    const value = this._evaluateComputedInListContext(instance, computedName, item, itemIndex, listContext);
-                    // Diff-track via the kernel: preserves static/non-bound classes
-                    // (el.className = value previously wiped them) and removes object
-                    // keys that drop out (classList.toggle previously left them).
-                    applyClass(el, value);
-                }
-            }
-        });
-
-        // Also check the item element itself for class binding
-        const itemClassExpr = this._getAttr(itemEl, 'bind-class');
-        if (itemClassExpr && itemClassExpr.startsWith('computed:')) {
-            const computedName = itemClassExpr.substring(9);
-            if (isItemLevelComputed(computedName)) {
-                const value = this._evaluateComputedInListContext(instance, computedName, item, itemIndex, listContext);
-                applyClass(itemEl, value);
-            }
-        }
-    },
-    /**
-     * Refresh standalone (non-list) elements that have external() in their bindings.
-     * Called when external store state changes to update dependent component elements.
-     * @param {Object} instance - The component instance
-     * @private
-     */
-    _refreshStandaloneExternalBindings(instance) {
-        if (!instance || !instance.element) return;
-
-        // GATE: Effect system handles all bindings including external store refs
-        if (instance._renderEffect) return;
-
-        const el = instance.element;
-
-        const buckets = this._collectStandaloneExternalBindings(el);
-
-        if (__DEV__) {
-            // Differential oracle: a selector-and-filter collection, run
-            // alongside the pruning walk on identical DOM in the same tick.
-            // Divergence in membership OR order means the retained set the
-            // walk is built on is incomplete. Dev-only; stripped from
-            // production builds.
-            this._assertStandaloneCollectorsAgree(el, buckets);
-        }
-
-        // Application order is load-bearing: attr, root attr,
-        // bind, class, style, html. Collecting up front is only equivalent
-        // because _executeFallbackBindHtml is the sole structure-mutating
-        // application and runs last, so no earlier pass can alter what a later
-        // query would have matched.
-        for (let i = 0; i < buckets.attr.length; i++) {
-            const bindEl = buckets.attr[i];
-            // Standalone element - pass null for list-specific context
-            this._processAttrBinding(bindEl, instance.state, this._getAttr(bindEl, 'bind-attr'), 0, null);
-        }
-
-        // Also check the component root element itself. NOTE: only bind-attr is
-        // checked on the root — a root carrying data-bind/-class/-style/-html
-        // with an external ref has never been refreshed here. That asymmetry is
-        // preserved deliberately; adding the missing kinds is a behavior change
-        // and must not ride along with a walk-equivalence refactor.
-        const rootAttrExpr = this._getAttr(el, 'bind-attr');
-        if (rootAttrExpr && this._hasExternalRefExpr(rootAttrExpr)) {
-            this._processAttrBinding(el, instance.state, rootAttrExpr, 0, null);
-        }
-
-        for (let i = 0; i < buckets.bind.length; i++) {
-            const bindEl = buckets.bind[i];
-            const isInput = bindEl.tagName === 'INPUT' || bindEl.tagName === 'TEXTAREA' || bindEl.tagName === 'SELECT';
-            this._executeFallbackBind(bindEl, instance.state, this._getAttr(bindEl, 'bind'), isInput, null, 0);
-        }
-
-        for (let i = 0; i < buckets.cls.length; i++) {
-            const bindEl = buckets.cls[i];
-            this._processOptimizedClassBinding(bindEl, instance.state, this._getAttr(bindEl, 'bind-class'), 0, null);
-        }
-
-        for (let i = 0; i < buckets.style.length; i++) {
-            const bindEl = buckets.style[i];
-            this._processStyleBinding(bindEl, instance.state, this._getAttr(bindEl, 'bind-style'), 0, null);
-        }
-
-        for (let i = 0; i < buckets.html.length; i++) {
-            const bindEl = buckets.html[i];
-            this._executeFallbackBindHtml(bindEl, instance.state, this._getAttr(bindEl, 'bind-html'), null, 0);
-        }
-    },
-    /**
-     * True when a binding expression references external state, by either
-     * spelling: `external(...)` or the `$store.path` shorthand.
-     * @private
-     */
-    _hasExternalRefExpr(expr) {
-        return expr.includes('external(') || /\$[a-zA-Z]/.test(expr);
-    },
-    /**
-     * Collect the standalone (non-list-interior) external bindings under a
-     * component root, one pre-order walk, five buckets in document order.
-     *
-     * The walk prunes at each list, so a store write costs nothing per list
-     * row; a whole-subtree querySelectorAll would match every row's bindings
-     * only to discard them.
-     *
-     * The retained set:
-     * descendants of `el` carrying the binding attribute, whose expression
-     * references external state, and with no element STRICTLY BETWEEN the node
-     * and `el` carrying a `list` attribute. Two consequences the walk must
-     * honor, both load-bearing:
-     *   - A node is TESTED BEFORE its subtree is pruned. A list root that also
-     *     carries a binding
-     *     (`<ul data-list="rows" data-bind-class="external(theme)">`) is itself
-     *     retained: only its interior belongs to the list. Pruning before
-     *     testing — what a TreeWalker with FILTER_REJECT would do — silently
-     *     stops refreshing it.
-     *   - The walk is seeded from `el.children`, never `el` itself, so `el`'s
-     *     own list attribute is not consulted. A component root that is itself
-     *     a list has its descendants refreshed.
-     * `_getAttr` is used rather than an attribute selector so both attribute
-     * prefixes are read by the same rule as elsewhere. `.children` excludes
-     * `<template>` content, matching querySelectorAll.
-     * @private
-     */
-    _collectStandaloneExternalBindings(el) {
-        const buckets = { attr: [], bind: [], cls: [], style: [], html: [] };
-        const stack = [];
-        // Seed in reverse so the stack pops in document order.
-        for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]);
-
-        while (stack.length > 0) {
-            const node = stack.pop();
-
-            const attrExpr = this._getAttr(node, 'bind-attr');
-            if (attrExpr && this._hasExternalRefExpr(attrExpr)) buckets.attr.push(node);
-            const bindExpr = this._getAttr(node, 'bind');
-            if (bindExpr && this._hasExternalRefExpr(bindExpr)) buckets.bind.push(node);
-            const clsExpr = this._getAttr(node, 'bind-class');
-            if (clsExpr && this._hasExternalRefExpr(clsExpr)) buckets.cls.push(node);
-            const styleExpr = this._getAttr(node, 'bind-style');
-            if (styleExpr && this._hasExternalRefExpr(styleExpr)) buckets.style.push(node);
-            const htmlExpr = this._getAttr(node, 'bind-html');
-            if (htmlExpr && this._hasExternalRefExpr(htmlExpr)) buckets.html.push(node);
-
-            // Prune AFTER testing: this node's own bindings still count, its
-            // descendants are list interior and belong to the sibling walk.
-            if (this._getAttr(node, 'list')) continue;
-
-            for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
-        }
-        return buckets;
     },
 };
