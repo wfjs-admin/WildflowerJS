@@ -134,4 +134,47 @@ describe('update hooks after init() and for props', () => {
         expect(host.querySelectorAll('li').length).toBe(2);
         expect(host.querySelectorAll('li[data-wired]').length).toBe(2);
     });
+
+    // A frame may come before the timer that mounts a new component's lists,
+    // as it can on a slow device.
+    for (const place of ['on its own', 'in a section opened later']) {
+        it.skipIf(!hasFeature('lists'))(`has the rows of a list init() filled when a frame comes first, ${place}`, async () => {
+            const seen = [];
+            const { name } = chart({
+                init() { this.data = [{ id: 1 }, { id: 2 }]; },
+                onUpdate() { seen.push(this.element.querySelectorAll('li').length); }
+            });
+            const markup = `<div data-component="${name}"><ul data-list="data" data-key="id"><template><li></li></template></ul></div>`;
+            const parent = `init-props-${++n}`;
+            wildflower.component(parent, { state: { open: false } });
+            host.innerHTML = place === 'on its own' ? markup
+                : `<div data-component="${parent}"><section data-render="open">${markup}</section></div>`;
+            const { requestAnimationFrame: frame, setTimeout: timer } = window;
+            // Each timer runs a while after the one before it, with time for
+            // a frame between the two.
+            const slowTimers = () => {
+                let last = performance.now();
+                window.requestAnimationFrame = (run) => timer(() => run(performance.now()), 2);
+                window.setTimeout = (run, ms = 0, ...args) => {
+                    last = Math.max(last, performance.now()) + 40;
+                    return timer(run, ms + last - performance.now(), ...args);
+                };
+            };
+            try {
+                if (place === 'on its own') slowTimers();
+                wildflower.scan();
+                await new Promise((done) => timer(done, 500));
+                if (place !== 'on its own') {
+                    slowTimers();
+                    wildflower.getComponent(parent).open = true;
+                    await new Promise((done) => timer(done, 500));
+                }
+            } finally {
+                window.requestAnimationFrame = frame;
+                window.setTimeout = timer;
+            }
+            expect(host.querySelectorAll('li').length).toBe(2);
+            expect(seen).toEqual([2]);
+        });
+    }
 });

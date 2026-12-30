@@ -74,7 +74,7 @@ boundaries, and CSP-safe mode. Pick the smallest build whose features you need;
 | mini-pool | `wildflower.mini-pool.min.js` | pools (per-frame entities), still no `data-list` | 52 KB |
 | mini | `wildflower.mini.min.js` | `data-list` rendering (in place of pools) | 76 KB |
 | lite | `wildflower.lite.min.js` | lists and pools together | 82 KB |
-| core | `wildflower.min.js` | plugins, portals, transitions | 85 KB |
+| core | `wildflower.min.js` | plugins, portals, transitions | 86 KB |
 | spa | `wildflower.spa.min.js` | routing | 90 KB |
 | full | `wildflower.full.min.js` | data-query, SSR | 107 KB |
 

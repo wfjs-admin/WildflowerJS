@@ -1001,7 +1001,13 @@ export const ComponentLifecycleMethods = {
             this._triggerHook('component:beforeUpdate', instance, info);
         }
         this._callBeforeUpdateHook(instance);
-        requestAnimationFrame(() => {
+        const after = () => {
+            // A new component's lists mount in a timer (_scheduleInitialRender),
+            // and a frame can come before it: the hook runs once they have.
+            if (__FEATURE_LISTS__ && this._initialRenderScheduled) {
+                setTimeout(after, 0);
+                return;
+            }
             instance._wfPainting = false;
             instance._wfFrameChanges = null;
             if (!this.componentInstances.has(id) || !instance.element.isConnected) return;
@@ -1012,7 +1018,8 @@ export const ComponentLifecycleMethods = {
                 if (info.path === null && first) { info.path = first.path; info.newValue = first.newValue; info.oldValue = first.oldValue; }
                 this._triggerHook('component:afterUpdate', instance, info);
             }
-        });
+        };
+        requestAnimationFrame(after);
     },
     /**
      * Call the beforeDestroy lifecycle hook (before cleanup starts)
